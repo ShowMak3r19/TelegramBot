@@ -77,6 +77,7 @@
     { id: "moduleAutoForward", label: "自动转发", icon: "auto_forward", category: "媒体与效率", moduleId: "auto_forward" },
     { id: "moduleMagnetImport", label: "磁力数据导入", icon: "magnet_import", category: "同步与导入", moduleId: "magnet_import" },
     { id: "moduleRexWidgetSync", label: "Rex 模块同步", icon: "rex_widget_sync", category: "同步与导入", moduleId: "rex_widget_sync" },
+    { id: "moduleNonoAvatarSync", label: "NONO 头像同步", icon: "nono_avatar_sync", category: "同步与导入", moduleId: "nono_avatar_sync" },
     { id: "sidebarArrange", label: "编排", icon: "arrange", category: "设置中心" },
     { id: "settings", label: "系统配置", icon: "settings", category: "设置中心" },
     { id: "aiServices", label: "AI 服务", icon: "aiServices", category: "设置中心" },
@@ -91,7 +92,7 @@
       { id: "g_interactive", title: "互动与红包", items: ["moduleRedPacket", "moduleSendRedPacket", "moduleChatGames"] },
       { id: "g_ai", title: "AI 能力", items: ["moduleAiReply", "moduleUserProfile", "moduleAiImage", "moduleAiDecrypt"] },
       { id: "g_media", title: "媒体与效率", items: ["moduleGif", "moduleWordCloud", "moduleQuote", "moduleCheckin", "moduleAutoForward"] },
-      { id: "g_sync", title: "同步与导入", items: ["moduleMagnetImport", "moduleRexWidgetSync"] },
+      { id: "g_sync", title: "同步与导入", items: ["moduleMagnetImport", "moduleRexWidgetSync", "moduleNonoAvatarSync"] },
       { id: "g_system", title: "设置中心", items: ["sidebarArrange", "settings", "aiServices", "aiUsage"] },
     ];
   }
@@ -2566,6 +2567,44 @@
                 ignoreCount ? `忽略 ${ignoreCount} 个 key` : "",
               ],
               sectionIdx: 0,
+            })}
+          </div>
+        </div>
+      `;
+      bindSummaryHubClicks(host, sections, viewId);
+      return;
+    }
+
+    if (viewId === "moduleNonoAvatarSync") {
+      const mainCol = viewEl.querySelector(".workspace-main");
+      if (!mainCol) return;
+      const sections = Array.from(mainCol.querySelectorAll(":scope > .section-card"));
+      sections.forEach((s) => s.classList.add("modal-card-source"));
+      const host = ensureSummaryHost(mainCol, sections[0], "moduleNonoAvatarSync");
+      const schedOn = Boolean(formVal("nonoAvatarSyncSettingsForm", "schedule_enabled"));
+      const syncFirst = Boolean(formVal("nonoAvatarSyncSettingsForm", "sync_actors_before_scan"));
+      const cronVal = formVal("nonoAvatarSyncSettingsForm", "cron") || "30 4 * * *";
+
+      host.innerHTML = `
+        <div class="summary-hub-group">
+          <div class="summary-hub-label"><span>NONO 连接与定时扫描</span><small class="hint">点击卡片在弹窗中编辑 NONO 服务地址、凭据与 Cron 计划</small></div>
+          <div class="summary-card-grid">
+            ${makeSummaryCardHtml({
+              icon: "nono_avatar_sync",
+              title: "NONO 演员头像同步配置",
+              desc: "定时扫描神秘分享源：已有记录自动建基线，新演员自动补齐，上游换图（SHA256 变更）自动更新。",
+              pillText: schedOn ? cronVal : "定时已暂停",
+              pillKind: schedOn ? "ok" : "warn",
+              chips: [
+                clipText(formVal("nonoAvatarSyncSettingsForm", "base_url") || "未填 NONO 地址", 34),
+                syncFirst ? "扫前同步 Emby" : "跳过 Emby 同步",
+                `间隔 ${formVal("nonoAvatarSyncSettingsForm", "request_delay_seconds") || 0}s`,
+              ],
+              sectionIdx: 0,
+              actionButtonsHtml: `
+                <button type="button" data-proxy-click="nonoAvatarDryRun">预览检测</button>
+                <button type="button" data-proxy-click="nonoAvatarIncrementalScan">立即增量扫描</button>
+              `,
             })}
           </div>
         </div>

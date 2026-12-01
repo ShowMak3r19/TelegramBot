@@ -18,6 +18,7 @@ from .chat_games import ChatGamesModule
 from .checkin import CheckinModule
 from .gif import GifModule
 from .magnet_import import MagnetImportModule
+from .nono_avatar_sync import NonoAvatarSyncModule
 from .red_packet import RedPacketModule
 from .quote import QuoteModule
 from .rex_widget_sync import RexWidgetSyncModule
@@ -103,6 +104,19 @@ def create_default_registry(
                 enabled=config.modules.rex_widget_sync,
             ),
             config.rex_widget_sync,
+            project_root,
+        )
+    )
+    registry.register(
+        NonoAvatarSyncModule(
+            ModuleCard(
+                id="nono_avatar_sync",
+                name="NONO 头像同步",
+                description="定期扫描 NONO 演员库与神秘分享候选源，自动补齐新可替换演员并随上游新图增量更新。",
+                category="automation",
+                enabled=config.modules.nono_avatar_sync,
+            ),
+            config.nono_avatar_sync,
             project_root,
         )
     )

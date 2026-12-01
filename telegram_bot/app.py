@@ -41,12 +41,14 @@ _MODULE_CONFIG_ATTRS: dict[str, str] = {
     "chat_games": "chat_games",
     "magnet_import": "magnet_import",
     "rex_widget_sync": "rex_widget_sync",
+    "nono_avatar_sync": "nono_avatar_sync",
 }
 _AI_SUBCONFIG_MODULES = frozenset({"ai_reply", "ai_image"})
 _EXPORTABLE_MODULE_IDS = frozenset(_MODULE_CONFIG_ATTRS) | _AI_SUBCONFIG_MODULES
 _MODULE_SECRET_FIELDS: dict[str, frozenset[str]] = {
     "magnet_import": frozenset({"api_password"}),
     "rex_widget_sync": frozenset({"hub_password"}),
+    "nono_avatar_sync": frozenset({"password"}),
 }
 
 
@@ -366,6 +368,16 @@ class TelegramBotApplication:
 
         return asyncio.run_coroutine_threadsafe(_request(), self.loop).result(timeout=10)
 
+    def request_nono_avatar_scan(self, *, dry_run: bool = False, force: bool = False) -> bool:
+        module = self.modules.get("nono_avatar_sync")
+        if not self.loop or module is None or not hasattr(module, "request_scan"):
+            return False
+
+        async def _request() -> bool:
+            return module.request_scan(dry_run=dry_run, force=force)
+
+        return asyncio.run_coroutine_threadsafe(_request(), self.loop).result(timeout=10)
+
     def request_magnet_avdb_run(self, force: bool, rebuild: bool, update_existing: bool = False) -> bool:
         module = self.modules.get("magnet_import")
         if not self.loop or module is None or not hasattr(module, "request_avdb_run"):
@@ -441,6 +453,8 @@ class TelegramBotApplication:
                 self.config.magnet_import = module.config
             if module_id == "rex_widget_sync" and hasattr(module, "config"):
                 self.config.rex_widget_sync = module.config
+            if module_id == "nono_avatar_sync" and hasattr(module, "config"):
+                self.config.nono_avatar_sync = module.config
 
         self.config.save(self.config_path)
         logger.info("Module updated: %s", module_id)

@@ -95,6 +95,8 @@ const BADGE_ICONS = {
     '<path class="ico-soft" d="M6 5.2v6a6 6 0 0 0 12 0v-6h-3.6v6a2.4 2.4 0 0 1-4.8 0v-6z"/><rect class="ico-solid" x="6" y="4.5" width="3.6" height="3.2" rx="1"/><rect class="ico-solid" x="14.4" y="4.5" width="3.6" height="3.2" rx="1"/>',
   rex_widget_sync:
     '<rect class="ico-soft" x="4" y="4.2" width="9.2" height="9.2" rx="2.4"/><rect class="ico-solid" x="10.8" y="10.6" width="9.2" height="9.2" rx="2.4"/><path class="ico-line" d="M16 5.4a4.5 4.5 0 0 1 3.4 3.4M8 18.6a4.5 4.5 0 0 1-3.4-3.4"/>',
+  nono_avatar_sync:
+    '<circle class="ico-solid" cx="9.8" cy="8.4" r="3.2"/><path class="ico-soft" d="M3.8 19.2c.65-3.1 2.9-5 6-5s5.35 1.9 6 5a1.15 1.15 0 0 1-1.13 1.3H4.93a1.15 1.15 0 0 1-1.13-1.3z"/><path class="ico-line" d="M16 5.2a4.3 4.3 0 0 1 4.2 3.3M20.2 5.2v3.3h-3.3"/>',
   command:
     '<rect class="ico-soft" x="9" y="9" width="6" height="6" rx="1"/><path class="ico-line" d="M18 3.6a2.6 2.6 0 0 0-2.6 2.6v11.6a2.6 2.6 0 1 0 2.6-2.6H6a2.6 2.6 0 1 0 2.6 2.6V6.2A2.6 2.6 0 1 0 6 8.8h12a2.6 2.6 0 0 0 0-5.2z"/>',
   spark:
@@ -146,6 +148,7 @@ const MODULE_CATEGORY_KEYS = {
   auto_forward: "media",
   magnet_import: "sync",
   rex_widget_sync: "sync",
+  nono_avatar_sync: "sync",
 };
 
 const CATEGORY_LABELS = {
@@ -170,6 +173,7 @@ const viewIconMap = {
   moduleAutoForward: "auto_forward",
   moduleMagnetImport: "magnet_import",
   moduleRexWidgetSync: "rex_widget_sync",
+  moduleNonoAvatarSync: "nono_avatar_sync",
   moduleQuote: "quote",
   moduleChatGames: "chat_games",
   aiServices: "aiServices",
@@ -197,6 +201,7 @@ const titles = {
   moduleAutoForward: ["自动转发", "回复转发 · ,re 快速回传"],
   moduleMagnetImport: ["磁力数据导入", "监听 CSV 分享 · 自动导入 MagnetBoard"],
   moduleRexWidgetSync: ["Rex 模块同步", "监听模块分享频道 · 自动更新 Hub 合集"],
+  moduleNonoAvatarSync: ["NONO 头像同步", "定期扫描神秘分享库 · 新图自动更新与补齐"],
   moduleQuote: ["语录贴纸", "回复消息 · 生成语录贴纸"],
   moduleChatGames: ["聊天小游戏", "幸运词 · Emoji 图谜 · 乱码解码"],
   aiServices: ["AI 服务配置", "连接服务 · 提供商类型和模型"],
@@ -219,6 +224,7 @@ const moduleViewMap = {
   auto_forward: "moduleAutoForward",
   magnet_import: "moduleMagnetImport",
   rex_widget_sync: "moduleRexWidgetSync",
+  nono_avatar_sync: "moduleNonoAvatarSync",
   quote: "moduleQuote",
   chat_games: "moduleChatGames",
 };
@@ -346,6 +352,7 @@ bindSaveButton("saveGifConfig", saveGifConfig, "GIF 配置已保存");
 bindSaveButton("saveAutoForwardConfig", saveAutoForwardConfig, "自动转发配置已保存");
 bindSaveButton("saveMagnetImportConfig", saveMagnetImportConfig, "磁力数据导入配置已保存");
 bindSaveButton("saveRexWidgetSyncConfig", saveRexWidgetSyncConfig, "Rex 模块同步配置已保存");
+bindSaveButton("saveNonoAvatarSyncConfig", saveNonoAvatarSyncConfig, "NONO 头像同步配置已保存");
 bindSaveButton("saveWordCloudConfig", saveWordCloudConfig, "词云配置已保存");
 bindSaveButton("saveQuoteConfig", saveQuoteConfig, "语录配置已保存");
 bindSaveButton("saveChatGamesConfig", saveChatGamesConfig, "小游戏配置已保存");
@@ -520,6 +527,7 @@ function moduleIconKey(moduleId) {
     auto_forward: "auto_forward",
     magnet_import: "magnet_import",
     rex_widget_sync: "rex_widget_sync",
+    nono_avatar_sync: "nono_avatar_sync",
     quote: "quote",
     chat_games: "chat_games",
   }[moduleId] || "modules";
@@ -575,6 +583,10 @@ function prepareView(viewId) {
   if (viewId === "moduleRexWidgetSync") {
     const module = findModule("rex_widget_sync");
     if (module) fillRexWidgetSyncSettings(module);
+  }
+  if (viewId === "moduleNonoAvatarSync") {
+    const module = findModule("nono_avatar_sync");
+    if (module) fillNonoAvatarSyncSettings(module);
   }
   if (viewId === "moduleQuote") {
     const module = findModule("quote");
@@ -694,7 +706,7 @@ function renderDashboardKpis(data) {
   if (sidebarDot) sidebarDot.className = `pulse-dot ${connected ? "online" : "offline"}`;
   if (sidebarState) sidebarState.textContent = connected ? "Telegram 已连接" : "Telegram 未连接";
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.1.4";
+    const versionText = project.version ? `v${project.version}` : "v1.2.0";
     topbarVersion.textContent = versionText;
     topbarVersion.title = `${project.name || "Telebot"} ${versionText}`;
   }
@@ -950,6 +962,9 @@ async function toggleModuleEnabled(moduleId, enabled) {
   }
   if (moduleId === "rex_widget_sync" && document.getElementById("moduleRexWidgetSync").classList.contains("active")) {
     fillRexWidgetSyncSettings(result.module, enabled ? "模块已启用并实时生效" : "模块已禁用并实时生效");
+  }
+  if (moduleId === "nono_avatar_sync" && document.getElementById("moduleNonoAvatarSync").classList.contains("active")) {
+    fillNonoAvatarSyncSettings(result.module, enabled ? "模块已启用并实时生效" : "模块已禁用并实时生效");
   }
   if (moduleId === "word_cloud" && document.getElementById("moduleWordCloud").classList.contains("active")) {
     fillWordCloudSettings(result.module, enabled ? "模块已启用并实时生效" : "模块已禁用并实时生效");
@@ -2219,6 +2234,207 @@ async function startRexWidgetScan(full) {
 
 document.getElementById("rexWidgetFullScan").addEventListener("click", () => startRexWidgetScan(true));
 document.getElementById("rexWidgetCatchUp").addEventListener("click", () => startRexWidgetScan(false));
+
+const NONO_AVATAR_STATUS = {
+  completed: "完成",
+  partial: "部分失败",
+  dry_run: "预览",
+  failed: "失败",
+  cancelled: "已取消",
+};
+let nonoAvatarPollTimer = null;
+
+function updateNonoAvatarCronPreview() {
+  const form = document.getElementById("nonoAvatarSyncSettingsForm");
+  const preview = document.getElementById("nonoAvatarCronPreview");
+  if (!form || !preview) return true;
+  const input = form.elements.cron;
+  const value = String(input?.value || "").trim() || "30 4 * * *";
+  try {
+    const desc = describeCronSchedule(value).replace(/发送/g, "扫描");
+    preview.textContent = `当前计划：${desc}`;
+    preview.className = "cron-summary valid";
+    if (input) {
+      input.setCustomValidity("");
+      input.setAttribute("aria-invalid", "false");
+    }
+    return true;
+  } catch (error) {
+    preview.textContent = `Cron 配置有误：${error.message}`;
+    preview.className = "cron-summary invalid";
+    if (input) {
+      input.setCustomValidity(error.message);
+      input.setAttribute("aria-invalid", "true");
+    }
+    return false;
+  }
+}
+
+function scheduleNonoAvatarPoll(running) {
+  if (nonoAvatarPollTimer) {
+    window.clearTimeout(nonoAvatarPollTimer);
+    nonoAvatarPollTimer = null;
+  }
+  const section = document.getElementById("moduleNonoAvatarSync");
+  if (!running || !section || !section.classList.contains("active")) return;
+  nonoAvatarPollTimer = window.setTimeout(async () => {
+    nonoAvatarPollTimer = null;
+    if (!section.classList.contains("active")) return;
+    try {
+      const updated = await getJson("/api/modules/nono_avatar_sync");
+      if (updated && updated.id === "nono_avatar_sync") {
+        const index = state.modules.findIndex((item) => item.id === "nono_avatar_sync");
+        if (index >= 0) state.modules[index] = updated;
+        renderNonoAvatarRuntime(updated);
+      }
+    } catch (_err) {
+      // 忽略单次轮询网络抖动
+    }
+  }, 2000);
+}
+
+function renderNonoAvatarRuntime(module) {
+  const config = module.config || {};
+  const metrics = module.metrics || {};
+  const stateTag = document.getElementById("nonoAvatarModuleState");
+  if (stateTag) {
+    stateTag.textContent = module.enabled ? "模块已启用" : "模块未启用";
+    stateTag.className = `tag ${module.enabled ? "enabled" : "disabled"}`;
+  }
+  const passwordTag = document.getElementById("nonoAvatarPasswordState");
+  if (passwordTag) {
+    passwordTag.textContent = config.has_password ? "已配置密码" : "未配置密码";
+    passwordTag.className = `tag ${config.has_password ? "enabled" : "disabled"}`;
+  }
+  const countsTag = document.getElementById("nonoAvatarCounts");
+  if (countsTag) {
+    countsTag.textContent = `新替换 ${metrics.replaced || 0} · 更新 ${metrics.updated || 0} · 跟踪 ${metrics.tracked || 0} 位`;
+  }
+  const scheduleTag = document.getElementById("nonoAvatarScheduleTag");
+  if (scheduleTag) {
+    const desc = config.schedule_description || config.cron || "30 4 * * *";
+    scheduleTag.textContent = config.schedule_enabled === false ? "定时已暂停" : desc;
+    scheduleTag.className = `tag ${config.schedule_enabled === false ? "disabled" : ""}`;
+  }
+  const progressEl = document.getElementById("nonoAvatarProgress");
+  const progress = metrics.progress || {};
+  if (progressEl) {
+    if (metrics.running) {
+      const ratio = progress.total ? `（${progress.current || 0}/${progress.total}）` : "";
+      progressEl.textContent = `运行中：${progress.stage || "正在扫描…"}${ratio}`;
+      progressEl.classList.remove("hidden");
+    } else {
+      progressEl.textContent = "";
+      progressEl.classList.add("hidden");
+    }
+  }
+  const last = metrics.last || {};
+  const lastEl = document.getElementById("nonoAvatarLast");
+  if (lastEl) {
+    lastEl.textContent = last.status
+      ? `最近：${last.at || ""} · ${NONO_AVATAR_STATUS[last.status] || last.status} · ${last.title || ""} · ${last.detail || ""}`
+      : "暂无扫描记录";
+  }
+  const history = document.getElementById("nonoAvatarHistory");
+  if (history) {
+    history.replaceChildren(
+      ...(metrics.history || []).slice(0, 12).map((item) => {
+        const line = document.createElement("div");
+        line.textContent = `${item.at || ""} · ${NONO_AVATAR_STATUS[item.status] || item.status} · ${item.title || ""} · ${item.detail || ""}`;
+        return line;
+      }),
+    );
+  }
+  const busy = Boolean(metrics.running) || !module.enabled;
+  const dryRunBtn = document.getElementById("nonoAvatarDryRun");
+  const incBtn = document.getElementById("nonoAvatarIncrementalScan");
+  const forceBtn = document.getElementById("nonoAvatarForceScan");
+  if (dryRunBtn) dryRunBtn.disabled = busy;
+  if (incBtn) {
+    incBtn.disabled = busy;
+    incBtn.textContent = metrics.running ? "扫描中…" : "立即增量扫描";
+  }
+  if (forceBtn) forceBtn.disabled = busy;
+  scheduleNonoAvatarPoll(Boolean(metrics.running));
+}
+
+function fillNonoAvatarSyncSettings(module, notice = "") {
+  const config = module.config || {};
+  const form = document.getElementById("nonoAvatarSyncSettingsForm");
+  if (!form) return;
+  setFormValue(form, "base_url", config.base_url || "");
+  setFormValue(form, "username", config.username || "admin");
+  setFormValue(form, "password", "");
+  resetSecretInput(form.elements.password);
+  setFormValue(form, "cron", config.cron || "30 4 * * *");
+  form.elements.schedule_enabled.checked = config.schedule_enabled !== false;
+  form.elements.sync_actors_before_scan.checked = config.sync_actors_before_scan !== false;
+  form.elements.bypass_proxy.checked = config.bypass_proxy !== false;
+  setFormValue(form, "request_delay_seconds", config.request_delay_seconds ?? 0.3);
+  setFormValue(form, "request_timeout_seconds", config.request_timeout_seconds ?? 45);
+  setFormValue(form, "sync_timeout_seconds", config.sync_timeout_seconds ?? 300);
+  updateNonoAvatarCronPreview();
+  renderNonoAvatarRuntime(module);
+  const noticeEl = document.getElementById("nonoAvatarSyncSaveState");
+  if (noticeEl) noticeEl.textContent = notice || "保存后定时任务与手动扫描会实时使用新配置。";
+}
+
+function collectNonoAvatarSyncSettings() {
+  const form = document.getElementById("nonoAvatarSyncSettingsForm");
+  const data = {
+    base_url: form.elements.base_url.value.trim(),
+    username: form.elements.username.value.trim() || "admin",
+    cron: form.elements.cron.value.trim() || "30 4 * * *",
+    schedule_enabled: form.elements.schedule_enabled.checked,
+    sync_actors_before_scan: form.elements.sync_actors_before_scan.checked,
+    bypass_proxy: form.elements.bypass_proxy.checked,
+    request_delay_seconds: Number(form.elements.request_delay_seconds.value || 0),
+    request_timeout_seconds: Number(form.elements.request_timeout_seconds.value || 45),
+    sync_timeout_seconds: Number(form.elements.sync_timeout_seconds.value || 300),
+  };
+  const password = form.elements.password.value;
+  if (password) data.password = password;
+  return data;
+}
+
+async function saveNonoAvatarSyncConfig() {
+  if (!updateNonoAvatarCronPreview()) {
+    throw new Error("请先修正 Cron 表达式");
+  }
+  const result = await putJson("/api/modules/nono_avatar_sync", { config: collectNonoAvatarSyncSettings() });
+  const index = state.modules.findIndex((module) => module.id === "nono_avatar_sync");
+  if (index >= 0) state.modules[index] = result.module;
+  fillNonoAvatarSyncSettings(result.module, result.ok ? "已保存，定时任务与手动扫描会使用新配置。" : "保存失败");
+  await refreshModules();
+  return result;
+}
+
+async function startNonoAvatarScan({ dryRun = false, force = false } = {}) {
+  let question = "立即执行增量扫描？将同步 Emby 演员库（若已开启），对新演员/新增候选自动替换，并在神秘分享图更新时自动覆盖。";
+  if (dryRun) {
+    question = "执行只读预览检测（Dry-Run）？不会修改任何头像或本地状态，仅统计可新替换与可更新数量。";
+  } else if (force) {
+    question = "确认执行强制全量重刷？将无视本地基线与历史记录，把所有存在神秘分享候选的演员头像重新应用一遍（耗时约数分钟）。";
+  }
+  if (!window.confirm(question)) return;
+  const notice = document.getElementById("nonoAvatarSyncSaveState");
+  try {
+    const result = await postJson("/api/modules/nono_avatar_sync/scan", { dry_run: dryRun, force });
+    const index = state.modules.findIndex((module) => module.id === "nono_avatar_sync");
+    if (index >= 0 && result.module) state.modules[index] = result.module;
+    if (result.module) {
+      renderNonoAvatarRuntime(result.module);
+      if (notice) notice.textContent = dryRun ? "预览检测已开始，正在自动刷新进度…" : "扫描任务已开始，正在自动刷新进度…";
+    }
+  } catch (error) {
+    if (notice) notice.textContent = error.message;
+  }
+}
+
+document.getElementById("nonoAvatarDryRun")?.addEventListener("click", () => startNonoAvatarScan({ dryRun: true }));
+document.getElementById("nonoAvatarIncrementalScan")?.addEventListener("click", () => startNonoAvatarScan({ dryRun: false, force: false }));
+document.getElementById("nonoAvatarForceScan")?.addEventListener("click", () => startNonoAvatarScan({ dryRun: false, force: true }));
+document.querySelector('#nonoAvatarSyncSettingsForm [name="cron"]')?.addEventListener("input", updateNonoAvatarCronPreview);
 
 const CRON_FIELD_SPECS = [
   ["分钟", 0, 59],

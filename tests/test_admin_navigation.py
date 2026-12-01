@@ -227,6 +227,25 @@ def test_admin_mobile_drawer_stacking_above_backdrop() -> None:
     assert "setMobileNavOpen" in app_js
 
 
+def test_nono_avatar_sync_admin_view_and_controls_present() -> None:
+    admin_static = ROOT / "telegram_bot" / "admin" / "static"
+    app_js = (admin_static / "app.js").read_text(encoding="utf-8")
+    index_html = (admin_static / "index.html").read_text(encoding="utf-8")
+    ui_studio = (admin_static / "ui_studio.js").read_text(encoding="utf-8")
+
+    assert 'nono_avatar_sync: "moduleNonoAvatarSync"' in app_js
+    assert 'moduleNonoAvatarSync: "nono_avatar_sync"' in app_js
+    assert 'data-view="moduleNonoAvatarSync"' in index_html
+    assert 'id="moduleNonoAvatarSync"' in index_html
+    assert 'id="nonoAvatarSyncSettingsForm"' in index_html
+    assert 'id="nonoAvatarDryRun"' in index_html
+    assert 'id="nonoAvatarIncrementalScan"' in index_html
+    assert 'id="nonoAvatarForceScan"' in index_html
+    assert 'id="saveNonoAvatarSyncConfig"' in index_html
+    assert '"/api/modules/nono_avatar_sync/scan"' in app_js
+    assert 'id: "moduleNonoAvatarSync"' in ui_studio
+
+
 def test_admin_sections_are_balanced_and_panels_belong_to_views() -> None:
     from html.parser import HTMLParser
 

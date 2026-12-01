@@ -175,6 +175,7 @@ def test_module_config_export_excludes_system_ai_services_and_passwords(tmp_path
     config.ai.image.size = "2K"
     config.magnet_import.api_password = "magnet_secret_password"
     config.rex_widget_sync.hub_password = "rex_secret_password"
+    config.nono_avatar_sync.password = "nono_secret_password"
     config.modules.red_packet = True
     config.red_packet.send_delay_ms = 900
 
@@ -196,6 +197,7 @@ def test_module_config_export_excludes_system_ai_services_and_passwords(tmp_path
         "gpt-image-2.5",
         "magnet_secret_password",
         "rex_secret_password",
+        "nono_secret_password",
     ):
         assert forbidden not in dumped
 
@@ -203,6 +205,7 @@ def test_module_config_export_excludes_system_ai_services_and_passwords(tmp_path
     assert exported["modules"]["ai_image"]["config"]["size"] == "2K"
     assert "api_password" not in exported["modules"]["magnet_import"]["config"]
     assert "hub_password" not in exported["modules"]["rex_widget_sync"]["config"]
+    assert "password" not in exported["modules"]["nono_avatar_sync"]["config"]
     assert exported["modules"]["red_packet"]["enabled"] is True
     assert exported["modules"]["red_packet"]["config"]["send_delay_ms"] == 900
 
@@ -224,9 +227,11 @@ def test_module_config_import_is_isolated_preserves_passwords_and_respects_flags
     source_cfg.magnet_import.api_password = "source_password_should_not_export"
     source_cfg.rex_widget_sync.collection_slug = "imported_slug"
     source_cfg.rex_widget_sync.hub_password = "source_hub_pw_should_not_export"
+    source_cfg.nono_avatar_sync.cron = "15 5 * * *"
+    source_cfg.nono_avatar_sync.password = "source_nono_pw_should_not_export"
 
     source_app = TelegramBotApplication(source_cfg, tmp_path / "src.json", project_root=tmp_path / "src")
-    bundle = source_app.export_modules_config(["red_packet", "ai_reply", "magnet_import", "rex_widget_sync"])
+    bundle = source_app.export_modules_config(["red_packet", "ai_reply", "magnet_import", "rex_widget_sync", "nono_avatar_sync"])
     # 模拟恶意/手工注入系统与 AI 服务字段
     bundle["admin"] = {"username": "hacker", "password": "pw"}
     bundle["telegram"] = {"api_hash": "hijacked"}
@@ -242,6 +247,7 @@ def test_module_config_import_is_isolated_preserves_passwords_and_respects_flags
     target_cfg.ai.image_provider.model = "gpt-image-2.5"
     target_cfg.magnet_import.api_password = "keep_target_magnet_pw"
     target_cfg.rex_widget_sync.hub_password = "keep_target_hub_pw"
+    target_cfg.nono_avatar_sync.password = "keep_target_nono_pw"
     target_cfg.modules.red_packet = False
     target_cfg.modules.ai_reply = False
 
@@ -251,10 +257,10 @@ def test_module_config_import_is_isolated_preserves_passwords_and_respects_flags
     # 1) 仅导入参数不改开关（apply_enabled=False）且仅选 3 个模块
     res1 = target_app.import_modules_config(
         bundle,
-        module_ids=["ai_reply", "magnet_import", "rex_widget_sync"],
+        module_ids=["ai_reply", "magnet_import", "rex_widget_sync", "nono_avatar_sync"],
         apply_enabled=False,
     )
-    assert set(res1["imported"]) == {"ai_reply", "magnet_import", "rex_widget_sync"}
+    assert set(res1["imported"]) == {"ai_reply", "magnet_import", "rex_widget_sync", "nono_avatar_sync"}
     assert "admin" in res1["ignored"]
     assert target_app.config.modules.ai_reply is False
     assert target_app.config.modules.magnet_import is False
@@ -264,6 +270,8 @@ def test_module_config_import_is_isolated_preserves_passwords_and_respects_flags
     assert target_app.config.magnet_import.api_password == "keep_target_magnet_pw"
     assert target_app.config.rex_widget_sync.collection_slug == "imported_slug"
     assert target_app.config.rex_widget_sync.hub_password == "keep_target_hub_pw"
+    assert target_app.config.nono_avatar_sync.cron == "15 5 * * *"
+    assert target_app.config.nono_avatar_sync.password == "keep_target_nono_pw"
     # 系统配置和 AI 服务连接绝对未被修改
     assert target_app.config.admin.username == "keep_admin"
     assert target_app.config.admin.password == "keep_admin_pw"

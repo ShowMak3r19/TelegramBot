@@ -89,6 +89,7 @@ class ModuleSwitchConfig:
     chat_games: bool = False
     magnet_import: bool = False
     rex_widget_sync: bool = False
+    nono_avatar_sync: bool = False
 
 
 @dataclass
@@ -282,6 +283,22 @@ class RexWidgetSyncConfig:
     max_file_size_mb: int = 25
     request_timeout_seconds: float = 120.0
     state_store: str = "runtime/data/rex_widget_sync_state.json"
+
+
+@dataclass
+class NonoAvatarSyncConfig:
+    # 定期扫描 NONO 演员库与神秘分享候选源，自动替换新可替换演员并更新上游新图
+    base_url: str = ""
+    username: str = "admin"
+    password: str = ""
+    schedule_enabled: bool = True
+    cron: str = "30 4 * * *"
+    sync_actors_before_scan: bool = True
+    request_delay_seconds: float = 0.3
+    request_timeout_seconds: float = 45.0
+    sync_timeout_seconds: float = 300.0
+    bypass_proxy: bool = True
+    state_store: str = "runtime/data/nono_avatar_sync_state.json"
 
 
 @dataclass
@@ -506,6 +523,7 @@ class AppConfig:
     chat_games: ChatGamesConfig = field(default_factory=ChatGamesConfig)
     magnet_import: MagnetImportConfig = field(default_factory=MagnetImportConfig)
     rex_widget_sync: RexWidgetSyncConfig = field(default_factory=RexWidgetSyncConfig)
+    nono_avatar_sync: NonoAvatarSyncConfig = field(default_factory=NonoAvatarSyncConfig)
     ai: AIConfig = field(default_factory=AIConfig)
 
     @classmethod
@@ -576,6 +594,7 @@ class AppConfig:
             chat_games=_chat_games_config_from_dict(data.get("chat_games", {})),
             magnet_import=magnet_import_config_from_dict(data.get("magnet_import", {})),
             rex_widget_sync=rex_widget_sync_config_from_dict(data.get("rex_widget_sync", {})),
+            nono_avatar_sync=nono_avatar_sync_config_from_dict(data.get("nono_avatar_sync", {})),
             gif=GifConfig(**_filter_dataclass_kwargs(GifConfig, data.get("gif", {}))),
             ai=AIConfig(
                 reply_provider=AIProviderConfig(
@@ -611,6 +630,8 @@ class AppConfig:
             data["magnet_import"]["api_password"] = _mask_secret(data["magnet_import"]["api_password"])
         if data["rex_widget_sync"].get("hub_password"):
             data["rex_widget_sync"]["hub_password"] = _mask_secret(data["rex_widget_sync"]["hub_password"])
+        if data["nono_avatar_sync"].get("password"):
+            data["nono_avatar_sync"]["password"] = _mask_secret(data["nono_avatar_sync"]["password"])
         return data
 
 
@@ -851,6 +872,33 @@ def rex_widget_sync_config_from_dict(data: Any) -> RexWidgetSyncConfig:
         lock_title=bool(data.get("lock_title", defaults.lock_title)),
         max_file_size_mb=max(1, min(25, size)),
         request_timeout_seconds=max(10.0, min(600.0, timeout)),
+        state_store=_text("state_store") or defaults.state_store,
+    )
+
+
+def nono_avatar_sync_config_from_dict(data: Any) -> NonoAvatarSyncConfig:
+    defaults = NonoAvatarSyncConfig()
+    if not isinstance(data, dict):
+        return defaults
+
+    def _text(key: str) -> str:
+        value = data.get(key, getattr(defaults, key))
+        return str(value if value is not None else "").strip()
+
+    delay = _float_or_default(data.get("request_delay_seconds"), defaults.request_delay_seconds)
+    req_timeout = _float_or_default(data.get("request_timeout_seconds"), defaults.request_timeout_seconds)
+    sync_timeout = _float_or_default(data.get("sync_timeout_seconds"), defaults.sync_timeout_seconds)
+    return NonoAvatarSyncConfig(
+        base_url=_text("base_url").rstrip("/"),
+        username=_text("username") or defaults.username,
+        password=str(data.get("password", defaults.password) or ""),
+        schedule_enabled=bool(data.get("schedule_enabled", defaults.schedule_enabled)),
+        cron=_text("cron") or defaults.cron,
+        sync_actors_before_scan=bool(data.get("sync_actors_before_scan", defaults.sync_actors_before_scan)),
+        request_delay_seconds=max(0.0, min(10.0, delay)),
+        request_timeout_seconds=max(5.0, min(300.0, req_timeout)),
+        sync_timeout_seconds=max(30.0, min(1800.0, sync_timeout)),
+        bypass_proxy=bool(data.get("bypass_proxy", defaults.bypass_proxy)),
         state_store=_text("state_store") or defaults.state_store,
     )
 

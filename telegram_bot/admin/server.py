@@ -409,6 +409,15 @@ class AdminServer:
                             return
                         module = app.modules.get("rex_widget_sync")
                         self._json({"ok": True, "module": module.card.__dict__ if module else None})
+                    elif parsed.path == "/api/modules/nono_avatar_sync/scan":
+                        body = self._body_json()
+                        dry_run = bool(body.get("dry_run", False))
+                        force = bool(body.get("force", False)) and not dry_run
+                        if not app.request_nono_avatar_scan(dry_run=dry_run, force=force):
+                            self._json({"ok": False, "error": "无法开始：模块未启用，或已有扫描任务在进行"}, HTTPStatus.CONFLICT)
+                            return
+                        module = app.modules.get("nono_avatar_sync")
+                        self._json({"ok": True, "module": module.card.__dict__ if module else None})
                     elif parsed.path == "/api/modules/magnet_import/avdb-run":
                         body = self._body_json()
                         started = app.request_magnet_avdb_run(

@@ -1,6 +1,6 @@
 {
   "project_name": "Telebot",
-  "version": "1.1.4",
+  "version": "1.2.0",
   "admin": {
     "host": "127.0.0.1",
     "port": 8088,
@@ -49,7 +49,8 @@
     "quote": false,
     "chat_games": false,
     "magnet_import": false,
-    "rex_widget_sync": false
+    "rex_widget_sync": false,
+    "nono_avatar_sync": false
   },
   "red_packet": {
     "templates": [],
@@ -404,6 +405,19 @@
     "max_file_size_mb": 25,
     "request_timeout_seconds": 120.0,
     "state_store": "runtime/data/rex_widget_sync_state.json"
+  },
+  "nono_avatar_sync": {
+    "base_url": "",
+    "username": "admin",
+    "password": "",
+    "schedule_enabled": true,
+    "cron": "30 4 * * *",
+    "sync_actors_before_scan": true,
+    "request_delay_seconds": 0.3,
+    "request_timeout_seconds": 45.0,
+    "sync_timeout_seconds": 300.0,
+    "bypass_proxy": true,
+    "state_store": "runtime/data/nono_avatar_sync_state.json"
   },
   "ai": {
     "reply_provider": {

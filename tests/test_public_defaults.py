@@ -27,6 +27,8 @@ def test_default_configuration_has_no_account_bindings():
     assert not config.rex_widget_sync.hub_base_url
     assert not config.rex_widget_sync.hub_password
     assert not config.rex_widget_sync.collection_slug
+    assert not config.nono_avatar_sync.base_url
+    assert not config.nono_avatar_sync.password
     assert not config.ai.reply_provider.api_key
     assert not config.ai.image_provider.api_key
     assert all(not card["enabled"] for card in create_default_registry(config).cards())
