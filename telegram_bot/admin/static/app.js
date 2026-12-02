@@ -9,9 +9,7 @@ const state = {
   groups: [],
   checkinTargets: [],
   modules: [],
-  metricHistory: [],
   lastUsageData: null,
-  chartWindow: "15m",
   logAutoRefresh: true,
   logAutoScroll: true,
   logWordWrap: true,
@@ -35,19 +33,9 @@ const state = {
   groupNameCache: loadGroupNameCache(),
 };
 
-const METRIC_HISTORY_KEY = "telegrambot.dashboard.metricHistory.v1";
 const LOG_REFRESH_INTERVAL_KEY = "telegrambot.logs.refreshIntervalSeconds.v1";
 const DEFAULT_LOG_REFRESH_INTERVAL_SECONDS = 1;
 const MIN_LOG_REFRESH_INTERVAL_SECONDS = 0.1;
-const METRIC_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-const METRIC_MAX_POINTS = 2500;
-const CHART_WINDOWS = {
-  "15m": 15 * 60 * 1000,
-  "30m": 30 * 60 * 1000,
-  "1h": 60 * 60 * 1000,
-  "2h": 2 * 60 * 60 * 1000,
-  all: Infinity,
-};
 
 // 24 core menu & feature module icons: minimal 2-3 shape flat-duotone geometric SVG badges
 const BADGE_ICONS = {
@@ -366,15 +354,6 @@ document.getElementById("addSendRedPacketTemplate").addEventListener("click", ad
 bindSaveButton("saveCheckinConfig", saveCheckinConfig, "自动签到配置已保存并实时生效");
 document.getElementById("refreshUsage").addEventListener("click", refreshAiUsage);
 document.getElementById("usageRange").addEventListener("change", refreshAiUsage);
-document.querySelectorAll("[data-chart-window]").forEach((button) => {
-  button.addEventListener("click", () => {
-    state.chartWindow = button.dataset.chartWindow || "15m";
-    document.querySelectorAll("[data-chart-window]").forEach((item) => {
-      item.classList.toggle("active", item === button);
-    });
-    drawCharts();
-  });
-});
 renderStaticIcons();
 initSecretInputs();
 initThemeControls();
@@ -407,7 +386,6 @@ function applyTheme(theme, persist = false) {
     button.setAttribute("aria-label", label);
     button.setAttribute("title", label);
   }
-  drawCharts();
   if (state.lastUsageData) renderUsage(state.lastUsageData);
 }
 
@@ -433,7 +411,6 @@ function initThemeControls() {
   window.addEventListener("resize", () => {
     if (resizeTimer) window.clearTimeout(resizeTimer);
     resizeTimer = window.setTimeout(() => {
-      drawCharts();
       if (state.lastUsageData) renderUsage(state.lastUsageData);
     }, 120);
   });
@@ -480,9 +457,7 @@ function showView(viewId) {
   syncDirtySaveBar();
   window.scrollTo({ top: 0, behavior: "instant" });
   window.uiStudio?.onViewShown?.(viewId);
-  if (viewId === "dashboard") {
-    window.requestAnimationFrame(() => drawCharts());
-  } else if (viewId === "aiUsage" && state.lastUsageData) {
+  if (viewId === "aiUsage" && state.lastUsageData) {
     window.requestAnimationFrame(() => renderUsage(state.lastUsageData));
   }
 }
@@ -671,13 +646,7 @@ async function refreshStatus() {
   document.getElementById("serviceState").textContent = data.service.state;
   document.getElementById("serviceState").className = `status-pill ${data.service.state}`;
 
-  ingestMetricHistory(data);
-
   renderDashboardKpis(data);
-  renderDevice(data);
-  renderHardware(data);
-  renderStats(data);
-  drawCharts();
 }
 
 function renderDashboardKpis(data) {
@@ -709,7 +678,7 @@ function renderDashboardKpis(data) {
   if (sidebarDot) sidebarDot.className = `pulse-dot ${connected ? "online" : "offline"}`;
   if (sidebarState) sidebarState.textContent = connected ? "Telegram 已连接" : "Telegram 未连接";
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.2.6";
+    const versionText = project.version ? `v${project.version}` : "v1.2.7";
     topbarVersion.textContent = versionText;
     topbarVersion.title = `${project.name || "Telebot"} ${versionText} · 点击查看更新日志`;
     topbarVersion.setAttribute("aria-label", `当前版本 ${versionText}，点击查看更新日志`);
@@ -731,51 +700,6 @@ function renderDashboardKpis(data) {
   if (Array.isArray(data.modules) && data.modules.length) {
     updateModulesOverview(data.modules);
   }
-}
-
-function renderDevice(data) {
-  const device = data.system.device;
-  const list = document.getElementById("deviceInfo");
-  list.innerHTML = "";
-  addKv(list, "主机名", device.hostname);
-  addKv(list, "系统平台", device.system_platform);
-  addKv(list, "运行时间", formatDuration(device.uptime_seconds));
-  addKv(list, "操作系统", device.os);
-  addKv(list, "架构", device.architecture);
-}
-
-function renderHardware(data) {
-  const hardware = data.system.hardware;
-  const list = document.getElementById("hardwareInfo");
-  list.innerHTML = "";
-  addKv(list, "硬件信息", hardware.processor);
-  addKv(list, "核心数", `${hardware.cores} 核心`);
-  addKv(list, "内存", formatBytes(hardware.memory_total_bytes));
-  addKv(list, "硬盘容量", formatBytes(hardware.disk_total_bytes));
-  addKv(list, "硬盘使用率", `${hardware.disk_percent}%`);
-  const pct = Math.min(Number(hardware.disk_percent || 0), 100);
-  document.getElementById("diskMeter").style.width = `${pct}%`;
-  const diskVal = document.getElementById("diskMeterValue");
-  if (diskVal) diskVal.textContent = `${pct.toFixed(1).replace(/\.0$/, "")}%`;
-}
-
-function renderStats(data) {
-  const stats = data.system.stats;
-  const latest = state.metricHistory.at(-1) || {};
-  const list = document.getElementById("statsInfo");
-  list.innerHTML = "";
-  addKv(list, "系统运行时间", formatDuration(data.metrics.uptime_seconds));
-  addKv(list, "总上传流量", formatBytes(stats.upload_bytes));
-  addKv(list, "总下载流量", formatBytes(stats.download_bytes));
-  addKv(list, "当前上传速度", formatBytesPerSecond(latest.uploadRate || 0));
-  addKv(list, "当前下载速度", formatBytesPerSecond(latest.downloadRate || 0));
-  addKv(list, "CPU 使用率", `${Number(data.metrics.cpu_percent || 0).toFixed(1)}%`);
-  addKv(list, "内存使用率", `${Number(stats.memory_percent || 0).toFixed(1)}%`);
-
-  document.getElementById("cpuLegend").textContent = `${Number(data.metrics.cpu_percent || 0).toFixed(1)}%`;
-  document.getElementById("memoryLegend").textContent = `${Number(stats.memory_percent || 0).toFixed(1)}%`;
-  document.getElementById("downloadLegend").textContent = formatBytesPerSecond(latest.downloadRate || 0);
-  document.getElementById("uploadLegend").textContent = formatBytesPerSecond(latest.uploadRate || 0);
 }
 
 async function refreshModules() {
@@ -2509,9 +2433,9 @@ function renderChangelogDialog() {
   if (!listEl || !metaEl) return;
 
   const data = changelogState.data;
-  const fallbackVersion = String(state.status?.project?.version || "1.2.6").replace(/^v/i, "");
+  const fallbackVersion = String(state.status?.project?.version || "1.2.7").replace(/^v/i, "");
   const currentVersion = String(data?.current_version || fallbackVersion).replace(/^v/i, "");
-  const currentTag = currentVersion ? `v${currentVersion}` : "v1.2.6";
+  const currentTag = currentVersion ? `v${currentVersion}` : "v1.2.7";
   if (badgeEl) badgeEl.textContent = `当前 ${currentTag}`;
   if (subtitleEl && data?.intro) subtitleEl.textContent = data.intro;
 
@@ -3980,153 +3904,9 @@ async function saveGroups() {
   return result;
 }
 
-function loadMetricHistory() {
-  try {
-    const data = JSON.parse(localStorage.getItem(METRIC_HISTORY_KEY) || "[]");
-    if (Array.isArray(data)) {
-      state.metricHistory = computeRates(pruneMetricHistory(data.map(normalizeMetricSample).filter(Boolean)));
-    }
-  } catch {
-    state.metricHistory = [];
-  }
-}
-
-function saveMetricHistory() {
-  try {
-    localStorage.setItem(METRIC_HISTORY_KEY, JSON.stringify(state.metricHistory));
-  } catch {
-    // History is nice to keep, but the dashboard should still work if storage is full or blocked.
-  }
-}
-
-function ingestMetricHistory(data) {
-  const incoming = Array.isArray(data.history) && data.history.length ? data.history : [sampleFromStatus(data)];
-  const merged = new Map();
-  state.metricHistory.forEach((sample) => {
-    const normalized = normalizeMetricSample(sample);
-    if (normalized) merged.set(Math.round(normalized.ts / 1000), normalized);
-  });
-  incoming.forEach((sample) => {
-    const normalized = normalizeMetricSample(sample);
-    if (normalized) merged.set(Math.round(normalized.ts / 1000), normalized);
-  });
-  state.metricHistory = computeRates(pruneMetricHistory([...merged.values()]));
-  saveMetricHistory();
-}
-
-function sampleFromStatus(data) {
-  const stats = data.system?.stats || {};
-  return {
-    ts: Date.now(),
-    cpu: Number(data.metrics?.cpu_percent || 0),
-    memory: Number(stats.memory_percent || 0),
-    upload_bytes: Number(stats.upload_bytes || 0),
-    download_bytes: Number(stats.download_bytes || 0),
-  };
-}
-
-function normalizeMetricSample(sample) {
-  if (!sample || typeof sample !== "object") return null;
-  let ts = Number(sample.ts || 0);
-  if (!ts) return null;
-  if (ts < 10_000_000_000) ts *= 1000;
-  return {
-    ts,
-    cpu: Number(sample.cpu || 0),
-    memory: Number(sample.memory || 0),
-    uploadBytes: Number(sample.uploadBytes ?? sample.upload_bytes ?? 0),
-    downloadBytes: Number(sample.downloadBytes ?? sample.download_bytes ?? 0),
-  };
-}
-
-function pruneMetricHistory(samples) {
-  const cutoff = Date.now() - METRIC_MAX_AGE_MS;
-  return samples
-    .filter((sample) => sample.ts >= cutoff)
-    .sort((a, b) => a.ts - b.ts)
-    .slice(-METRIC_MAX_POINTS);
-}
-
-function computeRates(samples) {
-  return samples.map((sample, index) => {
-    const previous = samples[index - 1];
-    if (!previous) return { ...sample, uploadRate: 0, downloadRate: 0 };
-    const seconds = Math.max((sample.ts - previous.ts) / 1000, 1);
-    const uploadDelta = sample.uploadBytes - previous.uploadBytes;
-    const downloadDelta = sample.downloadBytes - previous.downloadBytes;
-    return {
-      ...sample,
-      uploadRate: uploadDelta >= 0 ? uploadDelta / seconds : 0,
-      downloadRate: downloadDelta >= 0 ? downloadDelta / seconds : 0,
-    };
-  });
-}
-
-function visibleMetricHistory() {
-  const windowMs = CHART_WINDOWS[state.chartWindow] ?? CHART_WINDOWS["15m"];
-  if (!Number.isFinite(windowMs)) return state.metricHistory;
-  const newest = state.metricHistory.at(-1)?.ts || Date.now();
-  const cutoff = newest - windowMs;
-  const visible = state.metricHistory.filter((sample) => sample.ts >= cutoff);
-  return visible.length ? visible : state.metricHistory.slice(-2);
-}
-
 function chartToken(name, fallback) {
   const value = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
   return value || fallback;
-}
-
-function drawCharts() {
-  const history = visibleMetricHistory();
-  const timestamps = history.map((item) => item.ts);
-  const speedMax = Math.max(
-    ...history.flatMap((item) => [item.downloadRate || 0, item.uploadRate || 0]),
-    1024,
-  );
-  drawLineChart(document.getElementById("resourceChart"), [
-    {
-      label: "CPU",
-      values: history.map((item) => item.cpu),
-      color: chartToken("--chart-cpu", "#14d4a2"),
-      fillTop: chartToken("--chart-cpu-top", "rgba(20, 212, 162, 0.26)"),
-      fillBottom: chartToken("--chart-cpu-bottom", "rgba(20, 212, 162, 0.01)"),
-      format: (v) => `${Number(v || 0).toFixed(1)}%`,
-    },
-    {
-      label: "内存",
-      values: history.map((item) => item.memory),
-      color: chartToken("--chart-mem", "#38bdf8"),
-      fillTop: chartToken("--chart-mem-top", "rgba(56, 189, 248, 0.22)"),
-      fillBottom: chartToken("--chart-mem-bottom", "rgba(56, 189, 248, 0.01)"),
-      format: (v) => `${Number(v || 0).toFixed(1)}%`,
-    },
-  ], 100, {
-    timestamps,
-    tooltipId: "resourceChartTooltip",
-    formatAxis: (v) => `${Math.round(v)}%`,
-  });
-  drawLineChart(document.getElementById("speedChart"), [
-    {
-      label: "下载",
-      values: history.map((item) => item.downloadRate || 0),
-      color: chartToken("--chart-down", "#38bdf8"),
-      fillTop: chartToken("--chart-down-top", "rgba(56, 189, 248, 0.24)"),
-      fillBottom: chartToken("--chart-down-bottom", "rgba(56, 189, 248, 0.01)"),
-      format: (v) => formatBytesPerSecond(v || 0),
-    },
-    {
-      label: "上传",
-      values: history.map((item) => item.uploadRate || 0),
-      color: chartToken("--chart-up", "#34d399"),
-      fillTop: chartToken("--chart-up-top", "rgba(52, 211, 153, 0.24)"),
-      fillBottom: chartToken("--chart-up-bottom", "rgba(52, 211, 153, 0.01)"),
-      format: (v) => formatBytesPerSecond(v || 0),
-    },
-  ], speedMax, {
-    timestamps,
-    tooltipId: "speedChartTooltip",
-    formatAxis: (v) => formatBytesPerSecond(v),
-  });
 }
 
 function formatChartTime(ts) {
@@ -4395,14 +4175,6 @@ function redirectToLogin() {
   window.location.assign(`/login?next=${encodeURIComponent(window.location.pathname + window.location.search + window.location.hash)}`);
 }
 
-function addKv(list, key, value) {
-  const dt = document.createElement("dt");
-  dt.textContent = key;
-  const dd = document.createElement("dd");
-  dd.textContent = value;
-  list.append(dt, dd);
-}
-
 function formatBytes(value) {
   if (!value) return "0 B";
   const units = ["B", "KB", "MB", "GB", "TB"];
@@ -4413,10 +4185,6 @@ function formatBytes(value) {
     unit += 1;
   }
   return `${size.toFixed(unit ? 1 : 0)} ${units[unit]}`;
-}
-
-function formatBytesPerSecond(value) {
-  return `${formatBytes(value)}/s`;
 }
 
 function formatNumber(value) {
@@ -4515,7 +4283,6 @@ function applyDensity(density, persist = false) {
     btn.classList.toggle("active", btn.dataset.densityOption === normalized);
   });
   window.requestAnimationFrame(() => {
-    drawCharts();
     if (state.lastUsageData) renderUsage(state.lastUsageData);
   });
 }
@@ -4532,7 +4299,6 @@ function toggleSidebarRail() {
   } catch (_e) {}
   window.uiStudio?.onSidebarToggled?.(!collapsed);
   window.setTimeout(() => {
-    drawCharts();
     if (state.lastUsageData) renderUsage(state.lastUsageData);
   }, 240);
 }
@@ -4998,19 +4764,6 @@ function initWorkspaceEnhancements() {
     showToast("已恢复到已保存的配置", "success");
   });
 
-  // High-DPI responsive charts via ResizeObserver
-  if (typeof ResizeObserver !== "undefined") {
-    let obsTimer = null;
-    const ro = new ResizeObserver(() => {
-      if (obsTimer) window.clearTimeout(obsTimer);
-      obsTimer = window.setTimeout(() => {
-        drawCharts();
-        if (state.lastUsageData) renderUsage(state.lastUsageData);
-      }, 80);
-    });
-    document.querySelectorAll(".chart-stage").forEach((el) => ro.observe(el));
-  }
-
   // Auth status & logout button
   void getJson("/api/auth")
     .then((auth) => {
@@ -5369,7 +5122,6 @@ function initModuleTransfer() {
 }
 
 initWorkspaceEnhancements();
-loadMetricHistory();
 refreshAll().catch((error) => showToast(`初始化加载失败：${error.message}`, "error"));
 scheduleStatusLoop();
 scheduleLogRefreshLoop();

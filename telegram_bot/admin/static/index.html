@@ -50,7 +50,7 @@
         } catch (_e) {}
       })();
     </script>
-    <link rel="stylesheet" href="/styles.css?v=20261202d" />
+    <link rel="stylesheet" href="/styles.css?v=20261202e" />
   </head>
   <body>
     <!-- Full-Viewport Ambient Wallpaper & Dynamic Motion Stage -->
@@ -91,7 +91,7 @@
                 <span id="sidebarTgDot" class="pulse-dot" aria-hidden="true"></span>
                 <span id="sidebarTgState">连接中</span>
               </button>
-              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.2.6，点击查看更新日志" aria-haspopup="dialog">v1.2.6</button>
+              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.2.7，点击查看更新日志" aria-haspopup="dialog">v1.2.7</button>
               <div class="service-cluster">
                 <span id="serviceState" class="status-pill">启动中</span>
                 <div id="serviceMenu" class="service-menu">
@@ -332,86 +332,16 @@
             </article>
           </div>
 
-          <div class="dashboard-grid">
-            <section class="panel resource-panel">
-              <div class="panel-head">
-                <div class="panel-title-wrap">
-                  <h2><span class="panel-glyph" data-icon="trend"></span>资源使用趋势</h2>
-                  <p class="panel-caption">进程 CPU 与宿主机内存实时采样</p>
-                </div>
-                <div class="panel-head-right">
-                  <div class="chart-legend">
-                    <span class="legend-item"><i class="swatch swatch-cpu"></i>CPU <b id="cpuLegend">0%</b></span>
-                    <span class="legend-item"><i class="swatch swatch-mem"></i>内存 <b id="memoryLegend">0%</b></span>
-                  </div>
-                  <div class="range-tabs" role="tablist" aria-label="时间范围">
-                    <button class="chip active" data-chart-window="15m">15m</button>
-                    <button class="chip" data-chart-window="30m">30m</button>
-                    <button class="chip" data-chart-window="1h">1h</button>
-                    <button class="chip" data-chart-window="2h">2h</button>
-                    <button class="chip" data-chart-window="all">全部</button>
-                  </div>
-                </div>
+          <section class="panel quick-modules-panel">
+            <div class="panel-head">
+              <div class="panel-title-wrap">
+                <h2><span class="panel-glyph" data-icon="modules"></span>模块运行态速览</h2>
+                <p class="panel-caption">点击任意模块直达配置工作台</p>
               </div>
-              <div class="chart-stage">
-                <canvas id="resourceChart" height="230"></canvas>
-                <div id="resourceChartTooltip" class="chart-tooltip hidden" aria-hidden="true"></div>
-              </div>
-            </section>
-
-            <section class="panel speed-panel">
-              <div class="panel-head">
-                <div class="panel-title-wrap">
-                  <h2><span class="panel-glyph" data-icon="speed"></span>实时网络速率</h2>
-                  <p class="panel-caption">上行与下行吞吐监控</p>
-                </div>
-                <div class="chart-legend">
-                  <span class="legend-item"><i class="swatch swatch-down"></i>下载 <b id="downloadLegend">0 B/s</b></span>
-                  <span class="legend-item"><i class="swatch swatch-up"></i>上传 <b id="uploadLegend">0 B/s</b></span>
-                </div>
-              </div>
-              <div class="chart-stage">
-                <canvas id="speedChart" height="230"></canvas>
-                <div id="speedChartTooltip" class="chart-tooltip hidden" aria-hidden="true"></div>
-              </div>
-            </section>
-
-            <section class="panel device-panel">
-              <div class="panel-head">
-                <h2><span class="panel-glyph" data-icon="device"></span>设备信息</h2>
-              </div>
-              <dl id="deviceInfo" class="kv lines"></dl>
-            </section>
-
-            <section class="panel hardware-panel">
-              <div class="panel-head">
-                <h2><span class="panel-glyph" data-icon="hardware"></span>硬件与存储</h2>
-              </div>
-              <dl id="hardwareInfo" class="kv lines"></dl>
-              <div class="storage-bar-wrap">
-                <div class="storage-bar-label"><span>磁盘占用进度</span><b id="diskMeterValue">0%</b></div>
-                <div class="meter"><span id="diskMeter"></span></div>
-              </div>
-            </section>
-
-            <section class="panel stats-panel">
-              <div class="panel-head">
-                <h2><span class="panel-glyph" data-icon="stats"></span>实时运行统计</h2>
-              </div>
-              <dl id="statsInfo" class="kv stat-lines"></dl>
-            </section>
-
-            <section class="panel quick-modules-panel">
-              <div class="panel-head">
-                <div class="panel-title-wrap">
-                  <h2><span class="panel-glyph" data-icon="modules"></span>模块运行态速览</h2>
-                  <p class="panel-caption">点击任意模块直达配置工作台</p>
-                </div>
-                <button type="button" class="ghost-btn" data-jump-view="modules">查看全部</button>
-              </div>
-              <div id="dashboardQuickModules" class="quick-modules-grid"></div>
-            </section>
-          </div>
+              <button type="button" class="ghost-btn" data-jump-view="modules">查看全部</button>
+            </div>
+            <div id="dashboardQuickModules" class="quick-modules-grid"></div>
+          </section>
         </section>
 
         <!-- ==================== MODULES HUB ==================== -->
@@ -2199,7 +2129,7 @@
             <div>
               <div class="changelog-head-row">
                 <h2 id="changelogDialogTitle">版本更新日志</h2>
-                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.2.6</span>
+                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.2.7</span>
               </div>
               <p id="changelogDialogSubtitle">记录 Telebot 各版本的功能更新、问题修复与架构演进</p>
             </div>
@@ -2237,7 +2167,7 @@
     </div>
 
     <div id="toastHost" class="toast-host" aria-live="polite" aria-atomic="true"></div>
-    <script src="/app.js?v=20261202d"></script>
-    <script src="/ui_studio.js?v=20261202d"></script>
+    <script src="/app.js?v=20261202e"></script>
+    <script src="/ui_studio.js?v=20261202e"></script>
   </body>
 </html>

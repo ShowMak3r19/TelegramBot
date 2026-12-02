@@ -631,9 +631,6 @@
     syncAppearanceModalControls();
     ambientEngine.syncMode();
 
-    if (typeof drawCharts === "function") {
-      window.requestAnimationFrame(() => drawCharts());
-    }
     if (persist) schedulePrefsSave();
   }
 

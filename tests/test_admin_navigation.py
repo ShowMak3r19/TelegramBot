@@ -328,6 +328,27 @@ def test_topbar_version_changelog_dialog_and_docker_copy_present() -> None:
     assert "COPY CHANGELOG.md /app/CHANGELOG.md" in dockerfile
 
 
+def test_dashboard_omits_host_monitor_panels() -> None:
+    admin_static = ROOT / "telegram_bot" / "admin" / "static"
+    index_html = (admin_static / "index.html").read_text(encoding="utf-8")
+    app_js = (admin_static / "app.js").read_text(encoding="utf-8")
+    ui_studio = (admin_static / "ui_studio.js").read_text(encoding="utf-8")
+
+    # 保留首页核心业务板块
+    for dom_id in ("dashboardQuickEntries", "kpiTgValue", "kpiMsgValue", "dashboardQuickModules"):
+        assert f'id="{dom_id}"' in index_html
+
+    # 已移除的五个主机/系统监控板块不应再出现在首页与前端脚本中
+    for removed_id in ("resourceChart", "speedChart", "deviceInfo", "hardwareInfo", "statsInfo"):
+        assert f'id="{removed_id}"' not in index_html
+        assert removed_id not in app_js
+    for removed_title in ("资源使用趋势", "实时网络速率", "设备信息", "硬件与存储", "实时运行统计"):
+        assert removed_title not in index_html
+    for removed_fn in ("renderDevice", "renderHardware", "renderStats", "drawCharts", "ingestMetricHistory"):
+        assert removed_fn not in app_js
+    assert "drawCharts" not in ui_studio
+
+
 def test_admin_sections_are_balanced_and_panels_belong_to_views() -> None:
     from html.parser import HTMLParser
 
