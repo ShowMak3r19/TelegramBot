@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from telegram_bot.admin.changelog import load_changelog
 from telegram_bot.admin.ui_preferences import (
     MAX_SKIN_BODY_BYTES,
     MAX_WALLPAPER_BODY_BYTES,
@@ -272,6 +273,8 @@ class AdminServer:
                 query = urllib.parse.parse_qs(parsed.query)
                 if parsed.path == "/api/status":
                     self._json(app.status_snapshot())
+                elif parsed.path == "/api/changelog":
+                    self._json(load_changelog(app.project_root))
                 elif parsed.path == "/api/modules":
                     self._json({"modules": app.modules.cards()})
                 elif parsed.path == "/api/modules/export":

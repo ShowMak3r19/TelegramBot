@@ -131,6 +131,7 @@ const ICONS = {
   archive: '<rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/>',
   sliders: '<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
   arrowDown: '<path d="M12 5v14"/><polyline points="19 12 12 19 5 12"/>',
+  changelog: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><polyline points="14 3 14 8 19 8"/><line x1="9" y1="13" x2="15" y2="13"/><line x1="9" y1="17" x2="13" y2="17"/>',
 };
 
 const MODULE_CATEGORY_KEYS = {
@@ -301,6 +302,7 @@ document.addEventListener("click", (event) => {
 });
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
+    if (typeof closeChangelogDialog === "function" && closeChangelogDialog()) return;
     if (typeof closeMagnetImportHistoryDialog === "function" && closeMagnetImportHistoryDialog()) return;
     if (window.uiStudio?.handleEscape?.()) return;
     closeServiceMenu();
@@ -707,9 +709,12 @@ function renderDashboardKpis(data) {
   if (sidebarDot) sidebarDot.className = `pulse-dot ${connected ? "online" : "offline"}`;
   if (sidebarState) sidebarState.textContent = connected ? "Telegram 已连接" : "Telegram 未连接";
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.2.5";
+    const versionText = project.version ? `v${project.version}` : "v1.2.6";
     topbarVersion.textContent = versionText;
-    topbarVersion.title = `${project.name || "Telebot"} ${versionText}`;
+    topbarVersion.title = `${project.name || "Telebot"} ${versionText} · 点击查看更新日志`;
+    topbarVersion.setAttribute("aria-label", `当前版本 ${versionText}，点击查看更新日志`);
+    const changelogBadge = document.getElementById("changelogCurrentBadge");
+    if (changelogBadge) changelogBadge.textContent = `当前 ${versionText}`;
   }
 
   const msgValue = document.getElementById("kpiMsgValue");
@@ -2157,6 +2162,7 @@ const magnetHistoryState = {
 
 function syncMagnetHistoryScrollLock() {
   const anyOpen =
+    !document.getElementById("changelogDialog")?.classList.contains("hidden") ||
     !document.getElementById("magnetImportHistoryDialog")?.classList.contains("hidden") ||
     !document.getElementById("moduleExportDialog")?.classList.contains("hidden") ||
     !document.getElementById("moduleImportDialog")?.classList.contains("hidden") ||
@@ -2416,6 +2422,294 @@ document.getElementById("magnetImportHistorySearch")?.addEventListener("input", 
 });
 document.getElementById("magnetImportHistoryRefresh")?.addEventListener("click", () => {
   void refreshMagnetImportHistory(false);
+});
+
+const changelogState = {
+  data: null,
+  loading: false,
+  error: "",
+  version: "all",
+  query: "",
+};
+
+function escapeRegExp(value) {
+  return String(value || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function highlightEscapedText(rawText, query) {
+  const text = String(rawText || "");
+  const q = String(query || "").trim();
+  if (!q) return escapeHtml(text);
+  const re = new RegExp(escapeRegExp(q), "gi");
+  let out = "";
+  let lastIndex = 0;
+  let match;
+  while ((match = re.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      out += escapeHtml(text.slice(lastIndex, match.index));
+    }
+    out += `<mark class="changelog-mark">${escapeHtml(match[0])}</mark>`;
+    lastIndex = match.index + match[0].length;
+    if (!match[0].length) re.lastIndex += 1;
+  }
+  if (lastIndex < text.length) {
+    out += escapeHtml(text.slice(lastIndex));
+  }
+  return out;
+}
+
+function formatChangelogBoldSegment(rawText, query) {
+  const text = String(rawText || "");
+  const parts = text.split(/(\*\*[^*]+\*\*)/g);
+  return parts
+    .map((part) => {
+      if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+        return `<strong>${highlightEscapedText(part.slice(2, -2), query)}</strong>`;
+      }
+      return highlightEscapedText(part, query);
+    })
+    .join("");
+}
+
+function formatChangelogInline(rawText, query = "") {
+  const text = String(rawText || "");
+  const parts = text.split(/(`[^`]+`)/g);
+  return parts
+    .map((part) => {
+      if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+        return `<code class="changelog-code">${highlightEscapedText(part.slice(1, -1), query)}</code>`;
+      }
+      return formatChangelogBoldSegment(part, query);
+    })
+    .join("");
+}
+
+function syncChangelogVersionOptions(releases) {
+  const select = document.getElementById("changelogVersionSelect");
+  if (!select) return;
+  const current = changelogState.version || "all";
+  const options = [`<option value="all">全部版本 (${releases.length})</option>`];
+  releases.forEach((rel) => {
+    const tag = String(rel.tag || `v${rel.version || ""}`);
+    const date = rel.date ? ` · ${rel.date}` : "";
+    options.push(`<option value="${escapeAttr(rel.version || tag)}">${escapeHtml(`${tag}${date}`)}</option>`);
+  });
+  select.innerHTML = options.join("");
+  const valid = current === "all" || releases.some((rel) => (rel.version || rel.tag) === current);
+  select.value = valid ? current : "all";
+  changelogState.version = select.value;
+}
+
+function renderChangelogDialog() {
+  const listEl = document.getElementById("changelogList");
+  const metaEl = document.getElementById("changelogMeta");
+  const footEl = document.getElementById("changelogFootHint");
+  const subtitleEl = document.getElementById("changelogDialogSubtitle");
+  const badgeEl = document.getElementById("changelogCurrentBadge");
+  if (!listEl || !metaEl) return;
+
+  const data = changelogState.data;
+  const fallbackVersion = String(state.status?.project?.version || "1.2.6").replace(/^v/i, "");
+  const currentVersion = String(data?.current_version || fallbackVersion).replace(/^v/i, "");
+  const currentTag = currentVersion ? `v${currentVersion}` : "v1.2.6";
+  if (badgeEl) badgeEl.textContent = `当前 ${currentTag}`;
+  if (subtitleEl && data?.intro) subtitleEl.textContent = data.intro;
+
+  if (changelogState.loading && !data) {
+    metaEl.innerHTML = `<span class="tag">正在加载更新日志…</span>`;
+    listEl.innerHTML = `<div class="empty-state">正在读取各版本更新日志…</div>`;
+    if (footEl) footEl.textContent = "正在从服务端同步 CHANGELOG.md…";
+    return;
+  }
+
+  if (changelogState.error && !data) {
+    metaEl.innerHTML = `<span class="tag disabled">加载失败</span>`;
+    listEl.innerHTML = `
+      <div class="empty-state">
+        <div>无法加载更新日志：${escapeHtml(changelogState.error)}</div>
+        <button type="button" class="ghost-btn compact-btn changelog-retry-btn" id="changelogRetryBtn">重试加载</button>
+      </div>
+    `;
+    document.getElementById("changelogRetryBtn")?.addEventListener("click", () => {
+      void loadChangelogData(true);
+    });
+    if (footEl) footEl.textContent = "请检查服务状态后重试。";
+    return;
+  }
+
+  const releases = Array.isArray(data?.releases) ? data.releases : [];
+  const q = changelogState.query.trim();
+  const qLower = q.toLowerCase();
+  const selectedVersion = changelogState.version || "all";
+
+  const filtered = releases.filter((rel) => {
+    if (selectedVersion !== "all" && String(rel.version || rel.tag) !== selectedVersion) {
+      return false;
+    }
+    if (!qLower) return true;
+    const parts = [rel.tag, rel.version, rel.date];
+    (rel.sections || []).forEach((sec) => {
+      if (sec.title) parts.push(sec.title);
+      (sec.items || []).forEach((item) => {
+        if (item.text) parts.push(item.text);
+        (item.children || []).forEach((child) => parts.push(child));
+      });
+    });
+    return parts.filter(Boolean).join("\n").toLowerCase().includes(qLower);
+  });
+
+  const latestTag = releases[0]?.tag || currentTag;
+  metaEl.innerHTML = `
+    <span class="tag enabled">当前运行 ${escapeHtml(currentTag)}</span>
+    <span class="tag">共 ${releases.length} 个版本</span>
+    ${latestTag && latestTag !== currentTag ? `<span class="tag">日志最新 ${escapeHtml(latestTag)}</span>` : ""}
+    ${q || selectedVersion !== "all" ? `<span class="tag">当前显示 ${filtered.length} 个版本</span>` : ""}
+  `;
+
+  if (footEl) {
+    footEl.textContent = changelogState.loading
+      ? "正在刷新最新更新日志…"
+      : `数据来源：CHANGELOG.md · 按版本号倒序共收录 ${releases.length} 个版本`;
+  }
+
+  if (!releases.length) {
+    const emptyMsg = data && data.raw_available === false
+      ? "未找到更新日志文件（CHANGELOG.md）。"
+      : "暂无可展示的版本更新记录。";
+    listEl.innerHTML = `<div class="empty-state">${escapeHtml(emptyMsg)}</div>`;
+    return;
+  }
+
+  if (!filtered.length) {
+    listEl.innerHTML = `<div class="empty-state">没有找到符合当前筛选条件的版本记录。</div>`;
+    return;
+  }
+
+  const latestVersionKey = releases[0]?.version || "";
+  listEl.innerHTML = filtered
+    .map((rel) => {
+      const ver = String(rel.version || "");
+      const tag = String(rel.tag || (ver ? `v${ver}` : ""));
+      const isCurrent = Boolean(currentVersion && ver && ver === currentVersion);
+      const isLatest = Boolean(latestVersionKey && ver === latestVersionKey);
+      const badges = [];
+      if (isCurrent) {
+        badges.push('<span class="changelog-badge current">当前版本</span>');
+      } else if (isLatest) {
+        badges.push('<span class="changelog-badge latest">最新</span>');
+      }
+
+      const sectionsHtml = (rel.sections || [])
+        .map((sec) => {
+          const titleHtml = sec.title
+            ? `<h3 class="changelog-section-title">${formatChangelogInline(sec.title, q)}</h3>`
+            : "";
+          const itemsHtml = (sec.items || [])
+            .map((item) => {
+              const subHtml = Array.isArray(item.children) && item.children.length
+                ? `<ul class="changelog-subitems">${item.children
+                    .map((child) => `<li>${formatChangelogInline(child, q)}</li>`)
+                    .join("")}</ul>`
+                : "";
+              return `<li class="changelog-item"><div class="changelog-item-text">${formatChangelogInline(item.text, q)}</div>${subHtml}</li>`;
+            })
+            .join("");
+          return `
+            <div class="changelog-section">
+              ${titleHtml}
+              ${itemsHtml ? `<ul class="changelog-items">${itemsHtml}</ul>` : ""}
+            </div>
+          `;
+        })
+        .join("");
+
+      return `
+        <article class="changelog-release ${isCurrent ? "is-current" : ""}" data-version="${escapeAttr(ver)}">
+          <div class="changelog-release-head">
+            <div class="changelog-release-title">
+              <span class="changelog-version-tag">${highlightEscapedText(tag, q)}</span>
+              ${badges.join("")}
+            </div>
+            ${rel.date ? `<time class="changelog-date">${highlightEscapedText(rel.date, q)}</time>` : ""}
+          </div>
+          <div class="changelog-release-body">${sectionsHtml}</div>
+        </article>
+      `;
+    })
+    .join("");
+}
+
+async function loadChangelogData(forceRefresh = false) {
+  if (changelogState.loading) return;
+  if (changelogState.data && !forceRefresh) {
+    renderChangelogDialog();
+    return;
+  }
+  const refreshBtn = document.getElementById("changelogRefreshBtn");
+  changelogState.loading = true;
+  changelogState.error = "";
+  if (refreshBtn) refreshBtn.disabled = true;
+  renderChangelogDialog();
+  try {
+    const payload = await getJson("/api/changelog");
+    changelogState.data = payload;
+    syncChangelogVersionOptions(Array.isArray(payload?.releases) ? payload.releases : []);
+  } catch (error) {
+    changelogState.error = error.message || "请求失败";
+    if (forceRefresh && changelogState.data) {
+      showToast(`刷新更新日志失败：${changelogState.error}`, "error");
+    }
+  } finally {
+    changelogState.loading = false;
+    if (refreshBtn) refreshBtn.disabled = false;
+    renderChangelogDialog();
+  }
+}
+
+function openChangelogDialog() {
+  const dialog = document.getElementById("changelogDialog");
+  if (!dialog) return;
+  changelogState.version = "all";
+  changelogState.query = "";
+  const searchInput = document.getElementById("changelogSearchInput");
+  if (searchInput) searchInput.value = "";
+  const select = document.getElementById("changelogVersionSelect");
+  if (select) select.value = "all";
+  dialog.classList.remove("hidden");
+  const body = dialog.querySelector(".glass-dialog-body");
+  if (body) body.scrollTop = 0;
+  syncMagnetHistoryScrollLock();
+  if (changelogState.data) {
+    syncChangelogVersionOptions(Array.isArray(changelogState.data.releases) ? changelogState.data.releases : []);
+    renderChangelogDialog();
+  }
+  void loadChangelogData(!changelogState.data);
+}
+
+function closeChangelogDialog() {
+  const dialog = document.getElementById("changelogDialog");
+  if (!dialog || dialog.classList.contains("hidden")) return false;
+  dialog.classList.add("hidden");
+  syncMagnetHistoryScrollLock();
+  return true;
+}
+
+document.getElementById("topbarVersion")?.addEventListener("click", openChangelogDialog);
+document.querySelectorAll("[data-close-changelog]").forEach((el) => {
+  el.addEventListener("click", () => closeChangelogDialog());
+});
+document.getElementById("changelogVersionSelect")?.addEventListener("change", (event) => {
+  changelogState.version = event.currentTarget.value || "all";
+  renderChangelogDialog();
+  const body = document.querySelector("#changelogDialog .glass-dialog-body");
+  if (body) body.scrollTop = 0;
+});
+document.getElementById("changelogSearchInput")?.addEventListener("input", (event) => {
+  changelogState.query = event.currentTarget.value || "";
+  renderChangelogDialog();
+});
+document.getElementById("changelogRefreshBtn")?.addEventListener("click", () => {
+  void loadChangelogData(true);
 });
 
 const REX_WIDGET_STATUS = { added: "新增", updated: "更新", skipped: "跳过", failed: "失败", scan: "扫描" };
@@ -4315,6 +4609,15 @@ function buildCommandItems() {
     },
     {
       group: "界面与控制",
+      title: "查看版本更新日志",
+      subtitle: "查看 Telebot 各版本的功能更新、问题修复与架构演进",
+      icon: "changelog",
+      tag: "版本",
+      keywords: "changelog version release history 更新日志 版本 历史 变更".toLowerCase(),
+      run: () => openChangelogDialog(),
+    },
+    {
+      group: "界面与控制",
       title: currentTheme() === "dark" ? "切换为瓷白浅色主题" : "切换为暗夜深色主题",
       subtitle: "立即切换全局深浅配色",
       icon: currentTheme() === "dark" ? "sun" : "moon",
@@ -4759,6 +5062,7 @@ function initModuleTransfer() {
     const anyOpen =
       !exportDialog.classList.contains("hidden") ||
       !importDialog.classList.contains("hidden") ||
+      !document.getElementById("changelogDialog")?.classList.contains("hidden") ||
       !document.getElementById("magnetImportHistoryDialog")?.classList.contains("hidden") ||
       !document.getElementById("appearanceModal")?.classList.contains("hidden") ||
       Boolean(document.querySelector(".is-modal-open"));

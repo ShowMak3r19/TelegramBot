@@ -7,6 +7,7 @@ on:
     paths:
       - "Dockerfile"
       - ".dockerignore"
+      - "CHANGELOG.md"
       - "requirements.txt"
       - "config.example.json"
       - "scripts/avdb/**"

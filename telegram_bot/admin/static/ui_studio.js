@@ -906,7 +906,7 @@
 
   function hasAnyOpenModal() {
     if (studioState.activeModal) return true;
-    for (const id of ["appearanceModal", "moduleExportDialog", "moduleImportDialog", "magnetImportHistoryDialog"]) {
+    for (const id of ["appearanceModal", "moduleExportDialog", "moduleImportDialog", "magnetImportHistoryDialog", "changelogDialog"]) {
       const el = document.getElementById(id);
       if (el && !el.classList.contains("hidden")) return true;
     }

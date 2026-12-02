@@ -298,6 +298,36 @@ def test_magnet_import_history_button_and_modal_present() -> None:
     assert ".magnet-history-list" in styles_css
 
 
+def test_topbar_version_changelog_dialog_and_docker_copy_present() -> None:
+    admin_static = ROOT / "telegram_bot" / "admin" / "static"
+    index_html = (admin_static / "index.html").read_text(encoding="utf-8")
+    app_js = (admin_static / "app.js").read_text(encoding="utf-8")
+    ui_studio = (admin_static / "ui_studio.js").read_text(encoding="utf-8")
+    styles_css = (admin_static / "styles.css").read_text(encoding="utf-8")
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+
+    assert '<button id="topbarVersion"' in index_html
+    for dom_id in (
+        "changelogDialog",
+        "changelogCurrentBadge",
+        "changelogVersionSelect",
+        "changelogSearchInput",
+        "changelogRefreshBtn",
+        "changelogMeta",
+        "changelogList",
+    ):
+        assert f'id="{dom_id}"' in index_html
+
+    assert '"changelogDialog"' in ui_studio
+    assert '"/api/changelog"' in app_js
+    assert "openChangelogDialog" in app_js
+    assert "closeChangelogDialog" in app_js
+    assert "renderChangelogDialog" in app_js
+    assert ".changelog-dialog" in styles_css
+    assert ".changelog-release.is-current" in styles_css
+    assert "COPY CHANGELOG.md /app/CHANGELOG.md" in dockerfile
+
+
 def test_admin_sections_are_balanced_and_panels_belong_to_views() -> None:
     from html.parser import HTMLParser
 

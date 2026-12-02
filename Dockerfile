@@ -31,6 +31,7 @@ COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
 COPY telegram_bot /app/telegram_bot
+COPY CHANGELOG.md /app/CHANGELOG.md
 COPY config.example.json /app/config.example.json
 COPY scripts/avdb/resource_to_csv.sh /app/scripts/avdb/resource_to_csv.sh
 
