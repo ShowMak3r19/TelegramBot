@@ -30,6 +30,7 @@ from telegram_bot.shared.telegram_io import (
     is_edited_event,
     is_outgoing,
     message_text,
+    safe_delete_message,
     safe_edit_message,
     safe_filename_component,
 )
@@ -71,6 +72,7 @@ class MagnetImportModule:
         self._sleep = sleep
         self._lock = asyncio.Lock()
         self._tasks: set[asyncio.Task] = set()
+        self._delete_tasks: set[asyncio.Task] = set()
         self._in_progress: set[str] = set()
         self._state = self._load_state()
         self.channel = ChannelMagnetImporter(
@@ -152,10 +154,11 @@ class MagnetImportModule:
 
     async def stop(self) -> None:
         self._running = False
-        for task in list(self._tasks):
+        pending = list(self._tasks) + list(self._delete_tasks)
+        for task in pending:
             task.cancel()
-        if self._tasks:
-            await asyncio.gather(*self._tasks, return_exceptions=True)
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         await self.channel.stop()
         self.channel.reset_index()  # 重新启用时按库里最新数据重建
         await self.export_job.stop()
@@ -164,8 +167,8 @@ class MagnetImportModule:
         self._refresh_metrics()
 
     async def wait_idle(self) -> None:
-        while self._tasks:
-            await asyncio.gather(*list(self._tasks), return_exceptions=True)
+        while self._tasks or self._delete_tasks:
+            await asyncio.gather(*list(self._tasks), *list(self._delete_tasks), return_exceptions=True)
         await self.channel.wait_idle()
         await self.avdb.wait_idle()
 
@@ -265,7 +268,8 @@ class MagnetImportModule:
 
             if self.config.reply_text.strip() and not skip_reply:
                 try:
-                    await client.send_message(message.chat_id, self.config.reply_text, reply_to=message.id)
+                    sent = await client.send_message(message.chat_id, self.config.reply_text, reply_to=message.id)
+                    self._schedule_reply_delete(sent, name)
                 except asyncio.CancelledError:
                     raise
                 except Exception:
@@ -319,12 +323,30 @@ class MagnetImportModule:
         logger.info("Magnet manual import queued: chat_id=%s message_id=%s file=%s", chat_id, replied.id, name)
         return HandlerResult.handled(self.card.id, "magnet manual import queued", {"file": name})
 
-    async def _notify(self, client: Any, status: Any, message: Any, text: str) -> None:
-        """优先把 /import 消息原地编辑成 text，失败再回复 CSV 发新消息。"""
+    async def _notify(self, client: Any, status: Any, message: Any, text: str) -> Any:
+        """优先把 /import 消息原地编辑成 text，失败再回复 CSV 发新消息，返回最终展示的消息。"""
         if status is not None and await safe_edit_message(status, text, parse_mode=None):
-            return
+            return status
         source = message if message is not None else status
-        await client.send_message(getattr(source, "chat_id", None), text, reply_to=getattr(message, "id", None))
+        return await client.send_message(getattr(source, "chat_id", None), text, reply_to=getattr(message, "id", None))
+
+    def _schedule_reply_delete(self, target: Any, name: str) -> None:
+        delay = int(self.config.reply_delete_after_seconds or 0)
+        if delay <= 0 or target is None or not hasattr(target, "delete"):
+            return
+        task = asyncio.create_task(self._delete_reply_after_delay(target, name, delay))
+        self._delete_tasks.add(task)
+        task.add_done_callback(self._delete_tasks.discard)
+
+    async def _delete_reply_after_delay(self, target: Any, name: str, delay: int) -> None:
+        try:
+            await self._sleep(delay)
+            if await safe_delete_message(target, "magnet_import_reply_auto_delete"):
+                logger.info("Magnet import reply auto-deleted for %s after %ss", name, delay)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("Magnet import reply auto-delete failed for %s", name, exc_info=True)
 
     async def _process_manual(self, client: Any, message: Any, key: str, name: str, status: Any = None) -> None:
         chat_part = safe_filename_component(str(getattr(message, "chat_id", "")), fallback="chat")
@@ -398,12 +420,13 @@ class MagnetImportModule:
                 finally:
                     _remove_temp_files(dest, dest.with_name(dest.name + ".part"), clean)
             target_prefix = "色花综合帖子 " if check.kind == "posts" else ""
-            await self._notify(
+            notified = await self._notify(
                 client,
                 status,
                 message,
                 f"✅ 已导入 {target_prefix}{name}\n校对：{check.describe()}\n导入：{_import_stats_text(payload)}",
             )
+            self._schedule_reply_delete(notified, name)
         except asyncio.CancelledError:
             self._set_last(name, "cancelled", "服务停止，任务已取消")
             raise

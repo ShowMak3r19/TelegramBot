@@ -706,7 +706,7 @@ function renderDashboardKpis(data) {
   if (sidebarDot) sidebarDot.className = `pulse-dot ${connected ? "online" : "offline"}`;
   if (sidebarState) sidebarState.textContent = connected ? "Telegram 已连接" : "Telegram 未连接";
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.2.2";
+    const versionText = project.version ? `v${project.version}` : "v1.2.4";
     topbarVersion.textContent = versionText;
     topbarVersion.title = `${project.name || "Telebot"} ${versionText}`;
   }
@@ -1960,6 +1960,7 @@ function fillMagnetImportSettings(module, notice = "") {
   form.elements.update_existing.checked = Boolean(config.update_existing);
   form.elements.skip_duplicates.checked = config.skip_duplicates !== false;
   setFormValue(form, "reply_text", config.reply_text || "");
+  setFormValue(form, "reply_delete_after_seconds", config.reply_delete_after_seconds ?? 0);
   setFormLines(form, "import_command_prefixes", config.import_command_prefixes || ["/import"]);
   form.elements.channel_enabled.checked = Boolean(config.channel_enabled);
   setFormValue(form, "channel_chat", config.channel_chat || "");
@@ -2042,6 +2043,7 @@ function collectMagnetImportSettings() {
     update_existing: form.elements.update_existing.checked,
     skip_duplicates: form.elements.skip_duplicates.checked,
     reply_text: form.elements.reply_text.value.trim(),
+    reply_delete_after_seconds: Number(form.elements.reply_delete_after_seconds.value || 0),
     import_command_prefixes: splitLines(form.elements.import_command_prefixes.value),
     channel_enabled: form.elements.channel_enabled.checked,
     channel_chat: form.elements.channel_chat.value.trim(),
@@ -4474,10 +4476,20 @@ function initModuleTransfer() {
     importMatchedIds: [],
   };
 
+  function syncTransferScrollLock() {
+    const anyOpen =
+      !exportDialog.classList.contains("hidden") ||
+      !importDialog.classList.contains("hidden") ||
+      !document.getElementById("appearanceModal")?.classList.contains("hidden") ||
+      Boolean(document.querySelector(".is-modal-open"));
+    document.documentElement.classList.toggle("modal-open-body", anyOpen);
+    document.body.classList.toggle("modal-open-body", anyOpen);
+  }
+
   function closeDialog(kind) {
     const dlg = kind === "export" ? exportDialog : importDialog;
     dlg.classList.add("hidden");
-    document.body.classList.remove("modal-open");
+    syncTransferScrollLock();
   }
 
   function renderTransferGroups(container, items, checkboxName) {
@@ -4545,6 +4557,9 @@ function initModuleTransfer() {
     renderTransferGroups(exportList, items, "export_module");
     updateExportSelectionState();
     exportDialog.classList.remove("hidden");
+    const body = exportDialog.querySelector(".glass-dialog-body");
+    if (body) body.scrollTop = 0;
+    syncTransferScrollLock();
   }
 
   function resetImportDialog() {
@@ -4641,6 +4656,9 @@ function initModuleTransfer() {
   document.getElementById("openModuleImportBtn")?.addEventListener("click", () => {
     resetImportDialog();
     importDialog.classList.remove("hidden");
+    const body = importDialog.querySelector(".glass-dialog-body");
+    if (body) body.scrollTop = 0;
+    syncTransferScrollLock();
   });
 
   document.querySelectorAll("[data-close-transfer]").forEach((el) => {

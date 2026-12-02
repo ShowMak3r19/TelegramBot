@@ -2,6 +2,18 @@
 
 本文件记录 Telebot 每次版本升级的主要功能更新、修复与架构变更，按版本号倒序排列。
 
+## v1.2.4 (2026-12-02)
+
+### 磁力导入成功回复支持定时自动删除
+- **新增回复自动删除延时配置**：`magnet_import` 新增 `reply_delete_after_seconds`（默认 `0` 为不自动删除，支持 `0–86400` 秒）并在管理后台开放配置。
+- **保持群聊整洁同时保留排错提示**：导入成功后，自动监听发出的回复消息与手动 `/import` 的成功结果消息会在设定秒数后自动撤回删除；手动 `/import` 的格式校验失败与导入错误提示保持不删除，便于排查。
+
+## v1.2.3 (2026-12-02)
+
+### 修复移动端配置编辑弹窗超出屏幕无法滑动的问题
+- **修复 `.tab-pane` 配置卡片弹窗布局被覆盖**：修正 `openCardModal` 仅对外层祖先 `.tab-pane` 标记 `has-open-modal`，并将样式规则收敛为 `.tab-pane.has-open-modal:not(.is-modal-open)`，彻底避免磁力数据导入、聊天小游戏等自带 `.tab-pane` 的配置卡片弹窗被 `display: block !important` 覆盖弹性布局，修复下方表单项与底部保存栏被截断且无法滚动的问题。
+- **优化手机端弹窗触控滚动与软键盘适配**：为 `.modal-card-body` 与 `.glass-dialog-body` 启用 `flex: 1 1 auto`、`overscroll-behavior: contain`、`-webkit-overflow-scrolling: touch` 及子项防压缩，为遮罩层增加 `touch-action: none` 并同步锁滚 `html`/`body`；移动端打开配置弹窗时不再自动聚焦首输入框抢占键盘，并增加 `visualViewport` 适配以在软键盘弹出时动态收缩弹窗高度并抬升底部操作栏，同时精简手机端弹窗头尾间距并补齐底部安全区留白。
+
 ## v1.2.2 (2026-12-02)
 
 ### 磁力导入模块兼容广播频道 CSV 监听

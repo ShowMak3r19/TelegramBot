@@ -837,8 +837,81 @@
   })();
 
   /* ========================================================================
-     3. Appearance & Background Studio Modal
+     3. Appearance & Background Studio Modal + Mobile Viewport Scroll Lock
      ======================================================================== */
+
+  const modalViewportSync = (() => {
+    let active = false;
+    const root = document.documentElement;
+
+    function clearMetrics() {
+      root.classList.remove("modal-kb-open");
+      root.style.removeProperty("--modal-sheet-bottom");
+      root.style.removeProperty("--modal-sheet-max-h");
+    }
+
+    function update() {
+      if (!active || !window.visualViewport) return;
+      const vv = window.visualViewport;
+      const layoutH = root.clientHeight || window.innerHeight || 0;
+      if (window.innerWidth > 640 || !layoutH || vv.scale > 1.02) {
+        clearMetrics();
+        return;
+      }
+      const kbInset = Math.max(0, Math.round(layoutH - vv.height - vv.offsetTop));
+      if (kbInset > 64) {
+        const availH = Math.max(220, Math.floor(vv.height - 12));
+        root.classList.add("modal-kb-open");
+        root.style.setProperty("--modal-sheet-bottom", `${kbInset}px`);
+        root.style.setProperty("--modal-sheet-max-h", `${availH}px`);
+      } else {
+        clearMetrics();
+      }
+    }
+
+    function setActive(next) {
+      const enabled = Boolean(next);
+      if (active === enabled) {
+        if (active) update();
+        return;
+      }
+      active = enabled;
+      const vv = window.visualViewport;
+      if (active) {
+        update();
+        if (vv) {
+          vv.addEventListener("resize", update);
+          vv.addEventListener("scroll", update);
+        }
+        window.addEventListener("resize", update);
+      } else {
+        if (vv) {
+          vv.removeEventListener("resize", update);
+          vv.removeEventListener("scroll", update);
+        }
+        window.removeEventListener("resize", update);
+        clearMetrics();
+      }
+    }
+
+    return { setActive, update };
+  })();
+
+  function setModalScrollLock(locked) {
+    const enabled = Boolean(locked);
+    document.documentElement.classList.toggle("modal-open-body", enabled);
+    document.body.classList.toggle("modal-open-body", enabled);
+    modalViewportSync.setActive(enabled);
+  }
+
+  function hasAnyOpenModal() {
+    if (studioState.activeModal) return true;
+    for (const id of ["appearanceModal", "moduleExportDialog", "moduleImportDialog"]) {
+      const el = document.getElementById(id);
+      if (el && !el.classList.contains("hidden")) return true;
+    }
+    return false;
+  }
 
   function openAppearanceModal() {
     const modal = document.getElementById("appearanceModal");
@@ -846,14 +919,16 @@
     closeCardModal(false);
     syncAppearanceModalControls();
     modal.classList.remove("hidden");
-    document.body.classList.add("modal-open-body");
+    const body = modal.querySelector(".glass-dialog-body");
+    if (body) body.scrollTop = 0;
+    setModalScrollLock(true);
   }
 
   function closeAppearanceModal() {
     const modal = document.getElementById("appearanceModal");
     if (!modal || modal.classList.contains("hidden")) return false;
     modal.classList.add("hidden");
-    if (!studioState.activeModal) document.body.classList.remove("modal-open-body");
+    if (!hasAnyOpenModal()) setModalScrollLock(false);
     return true;
   }
 
@@ -1789,20 +1864,26 @@
       ancestors.push(cur);
       cur = cur.parentElement;
     }
-    const tabPane = cardEl.closest(".tab-pane");
+    // Only mark an outer ancestor .tab-pane; never mark cardEl itself or display:block overrides display:flex
+    const tabPane = cardEl.parentElement?.closest(".tab-pane") || null;
     if (tabPane) tabPane.classList.add("has-open-modal");
 
     cardEl.classList.add("is-modal-open");
+    const modalBody = cardEl.querySelector(":scope > .modal-card-body");
+    if (modalBody) modalBody.scrollTop = 0;
     document.getElementById("glassModalBackdrop")?.classList.remove("hidden");
-    document.body.classList.add("modal-open-body");
+    setModalScrollLock(true);
 
     studioState.activeModal = { cardEl, viewId, ancestors, stickyAncestors, tabPane, saveBtnId };
 
-    // Focus first editable input softly
-    window.requestAnimationFrame(() => {
-      const firstInput = cardEl.querySelector("input:not([type='hidden']):not([disabled]), textarea:not([disabled]), select:not([disabled])");
-      if (firstInput && typeof firstInput.focus === "function") firstInput.focus({ preventScroll: true });
-    });
+    // Focus first editable input only on fine-pointer desktop so mobile avoids popping up keyboard over the sheet
+    const isTouchOrNarrow = window.innerWidth <= 640 || Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
+    if (!isTouchOrNarrow) {
+      window.requestAnimationFrame(() => {
+        const firstInput = cardEl.querySelector("input:not([type='hidden']):not([disabled]), textarea:not([disabled]), select:not([disabled])");
+        if (firstInput && typeof firstInput.focus === "function") firstInput.focus({ preventScroll: true });
+      });
+    }
   }
 
   function closeCardModal(refreshSummary = true) {
@@ -1813,9 +1894,9 @@
     (active.stickyAncestors || []).forEach((el) => el.classList.remove("modal-sticky-passthrough"));
     if (active.tabPane) active.tabPane.classList.remove("has-open-modal");
     document.getElementById("glassModalBackdrop")?.classList.add("hidden");
-    document.body.classList.remove("modal-open-body");
     const closedViewId = active.viewId;
     studioState.activeModal = null;
+    if (!hasAnyOpenModal()) setModalScrollLock(false);
     if (refreshSummary && closedViewId) {
       renderSummaryHubForView(closedViewId);
     }

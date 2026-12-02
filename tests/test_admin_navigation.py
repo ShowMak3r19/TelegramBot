@@ -246,6 +246,30 @@ def test_nono_avatar_sync_admin_view_and_controls_present() -> None:
     assert 'id: "moduleNonoAvatarSync"' in ui_studio
 
 
+def test_admin_mobile_config_modal_preserves_flex_scroll_for_tab_panes() -> None:
+    admin_static = ROOT / "telegram_bot" / "admin" / "static"
+    styles_css = (admin_static / "styles.css").read_text(encoding="utf-8")
+    ui_studio = (admin_static / "ui_studio.js").read_text(encoding="utf-8")
+
+    # 自带 .tab-pane 的配置卡片（如磁力导入、聊天小游戏）打开为弹窗时，绝不能被 display:block 覆盖 display:flex
+    assert ".tab-pane.has-open-modal:not(.is-modal-open)" in styles_css
+    assert re.search(r"\.tab-pane\.has-open-modal\s*\{", styles_css) is None
+    assert 'cardEl.parentElement?.closest(".tab-pane")' in ui_studio
+    assert 'cardEl.closest(".tab-pane")' not in ui_studio
+
+    for selector in (".modal-card-body", ".glass-dialog-body"):
+        match = re.search(re.escape(selector) + r"\s*\{(?P<body>[^}]*)\}", styles_css, re.S)
+        assert match is not None, f"{selector} rule missing"
+        body = match.group("body")
+        assert "overflow-y: auto" in body
+        assert "min-height: 0" in body
+        assert "overscroll-behavior: contain" in body
+        assert "-webkit-overflow-scrolling: touch" in body
+
+    assert "html.modal-kb-open" in styles_css
+    assert "visualViewport" in ui_studio
+
+
 def test_admin_sections_are_balanced_and_panels_belong_to_views() -> None:
     from html.parser import HTMLParser
 

@@ -50,7 +50,7 @@
         } catch (_e) {}
       })();
     </script>
-    <link rel="stylesheet" href="/styles.css?v=20261202a" />
+    <link rel="stylesheet" href="/styles.css?v=20261202b" />
   </head>
   <body>
     <!-- Full-Viewport Ambient Wallpaper & Dynamic Motion Stage -->
@@ -91,7 +91,7 @@
                 <span id="sidebarTgDot" class="pulse-dot" aria-hidden="true"></span>
                 <span id="sidebarTgState">连接中</span>
               </button>
-              <span id="topbarVersion" class="topbar-meta-pill topbar-version-pill" title="当前版本">v1.2.2</span>
+              <span id="topbarVersion" class="topbar-meta-pill topbar-version-pill" title="当前版本">v1.2.4</span>
               <div class="service-cluster">
                 <span id="serviceState" class="status-pill">启动中</span>
                 <div id="serviceMenu" class="service-menu">
@@ -1093,7 +1093,8 @@
                     <label class="field"><span>导入超时（秒）</span><input name="import_timeout_seconds" type="number" min="30" max="7200" step="30" /></label>
                     <label class="inline-setting toggle-row"><div><span>更新已存在的记录</span></div><input name="update_existing" type="checkbox" /></label>
                     <label class="inline-setting toggle-row span-2"><div><span>跳过重复记录</span></div><input name="skip_duplicates" type="checkbox" /></label>
-                    <label class="field span-all"><span>导入成功后回复</span><input name="reply_text" type="text" placeholder="已自动导入，谢谢老大" /></label>
+                    <label class="field span-2"><span>导入成功后回复</span><input name="reply_text" type="text" placeholder="已自动导入，谢谢老大" /></label>
+                    <label class="field"><span>回复自动删除（秒，0 为不删除）</span><input name="reply_delete_after_seconds" type="number" min="0" max="86400" step="1" /></label>
                     <label class="field span-all"><span>手动导入指令（每行一个；仅自己在监听群回复 .csv 时生效，先校对格式、文件内去重再导入）</span><textarea name="import_command_prefixes" rows="2" class="mono-input" placeholder="/import"></textarea></label>
                   </div>
                 </section>
@@ -2141,7 +2142,7 @@
     </div>
 
     <div id="toastHost" class="toast-host" aria-live="polite" aria-atomic="true"></div>
-    <script src="/app.js?v=20261202a"></script>
-    <script src="/ui_studio.js?v=20261202a"></script>
+    <script src="/app.js?v=20261202b"></script>
+    <script src="/ui_studio.js?v=20261202b"></script>
   </body>
 </html>

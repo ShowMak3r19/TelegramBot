@@ -235,6 +235,8 @@ class MagnetImportConfig:
     update_existing: bool = False
     skip_duplicates: bool = True
     reply_text: str = "已自动导入，谢谢老大"
+    # 导入成功回复后多少秒自动删除（0 表示不自动删除；覆盖自动监听回复与手动 /import 成功消息）
+    reply_delete_after_seconds: int = 0
     # 手动导入：在 watch_chats 里回复 CSV 文件发送该指令（仅本账号）
     import_command_prefixes: list[str] = field(default_factory=lambda: ["/import"])
     download_dir: str = "runtime/tmp/magnet_import"
@@ -934,6 +936,7 @@ def magnet_import_config_from_dict(data: Any) -> MagnetImportConfig:
         update_existing=bool(data.get("update_existing", defaults.update_existing)),
         skip_duplicates=bool(data.get("skip_duplicates", defaults.skip_duplicates)),
         reply_text=str(defaults.reply_text if data.get("reply_text") is None else data.get("reply_text")),
+        reply_delete_after_seconds=_int("reply_delete_after_seconds", 0, 86400),
         import_command_prefixes=_clean_string_list(data.get("import_command_prefixes")) or list(defaults.import_command_prefixes),
         download_dir=str(data.get("download_dir") or defaults.download_dir).strip(),
         download_retries=_int("download_retries", 1, 20),

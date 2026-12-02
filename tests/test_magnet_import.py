@@ -714,3 +714,66 @@ def test_reply_failure_does_not_mark_completed_import_as_failed(tmp_path: Path) 
     assert module.card.metrics["imported"] == 1
     assert module.card.metrics["last"]["status"] == "imported"
     assert list((tmp_path / "runtime/tmp/magnet_import").iterdir()) == []
+
+
+def test_auto_and_manual_success_replies_auto_delete_while_errors_remain(tmp_path: Path) -> None:
+    class DeletableSentMessage:
+        def __init__(self, chat_id: int, text: str) -> None:
+            self.chat_id = chat_id
+            self.text = text
+            self.deleted = False
+
+        async def delete(self) -> None:
+            self.deleted = True
+
+    class TrackingClient(FakeClient):
+        def __init__(self, content: bytes = CONTENT) -> None:
+            super().__init__(content)
+            self.sent_messages: list[DeletableSentMessage] = []
+
+        async def send_message(self, chat_id: int, text: str, **kwargs: object) -> DeletableSentMessage:
+            await super().send_message(chat_id, text, **kwargs)
+            msg = DeletableSentMessage(chat_id, text)
+            self.sent_messages.append(msg)
+            return msg
+
+    parsed = magnet_import_config_from_dict({"reply_delete_after_seconds": -5})
+    assert parsed.reply_delete_after_seconds == 0
+    parsed = magnet_import_config_from_dict({"reply_delete_after_seconds": 999999})
+    assert parsed.reply_delete_after_seconds == 86400
+
+    # 1. 自动监听导入成功：60 秒后自动删除回复
+    importer = FakeImporter()
+    module = make_module(tmp_path, importer, reply_delete_after_seconds=60)
+    client = TrackingClient()
+    assert asyncio.run(_dispatch(module, make_message(message_id=401), client)).status == "handled"
+    assert len(client.sent_messages) == 1
+    assert client.sent_messages[0].deleted is True
+    assert module.sleeps == [60]
+
+    # 2. 手动 /import 成功（原地编辑）：60 秒后自动删除编辑后的结果消息
+    replied = make_message(name="manual.csv", username="someone", message_id=402)
+    cmd_ok = _command(replied)
+    assert asyncio.run(_dispatch(module, cmd_ok, client)).status == "handled"
+    assert cmd_ok.deleted is True
+    assert module.sleeps == [60, 60]
+
+    # 3. 手动 /import 成功（编辑失败回退到另发消息）：60 秒后自动删除回退发送的消息
+    cmd_fallback = _command(replied, edit_fails=True)
+    assert asyncio.run(_dispatch(module, cmd_fallback, client)).status == "handled"
+    assert cmd_fallback.deleted is False
+    assert client.sent_messages[-1].deleted is True
+    assert module.sleeps == [60, 60, 60]
+
+    # 4. 手动 /import 失败（参数错误 / 格式错误）：错误提示必须保留，不自动删除
+    cmd_bad_target = _command(None)
+    assert asyncio.run(_dispatch(module, cmd_bad_target, client)).status == "handled"
+    assert cmd_bad_target.deleted is False
+    assert module.sleeps == [60, 60, 60]
+
+    bad_csv = _csv_bytes(["foo", "bar"], [["1", "2"]])
+    bad_client = TrackingClient(bad_csv)
+    cmd_bad_csv = _command(make_message(name="bad.csv", message_id=403, size=len(bad_csv)))
+    assert asyncio.run(_dispatch(module, cmd_bad_csv, bad_client)).status == "handled"
+    assert cmd_bad_csv.deleted is False
+    assert module.sleeps == [60, 60, 60]
