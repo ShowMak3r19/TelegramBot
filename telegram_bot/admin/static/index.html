@@ -50,7 +50,7 @@
         } catch (_e) {}
       })();
     </script>
-    <link rel="stylesheet" href="/styles.css?v=20261202b" />
+    <link rel="stylesheet" href="/styles.css?v=20261202c" />
   </head>
   <body>
     <!-- Full-Viewport Ambient Wallpaper & Dynamic Motion Stage -->
@@ -91,7 +91,7 @@
                 <span id="sidebarTgDot" class="pulse-dot" aria-hidden="true"></span>
                 <span id="sidebarTgState">连接中</span>
               </button>
-              <span id="topbarVersion" class="topbar-meta-pill topbar-version-pill" title="当前版本">v1.2.4</span>
+              <span id="topbarVersion" class="topbar-meta-pill topbar-version-pill" title="当前版本">v1.2.5</span>
               <div class="service-cluster">
                 <span id="serviceState" class="status-pill">启动中</span>
                 <div id="serviceMenu" class="service-menu">
@@ -1078,6 +1078,9 @@
                     <div>
                       <h3>群聊 / 频道 CSV 监听与 MagnetBoard 连接</h3>
                       <p class="hint">监听指定群内指定用户（或指定广播频道）发送的 CSV 数据文件，分块下载后导入 MagnetBoard「数据交换中心」；群聊成功后回复原消息，广播频道自动跳过回复并删除临时文件。</p>
+                    </div>
+                    <div class="module-actions">
+                      <button id="magnetImportHistoryBtn" type="button">导入记录</button>
                     </div>
                   </div>
                   <div class="setting-form form-grid cols-3">
@@ -2141,8 +2144,53 @@
       </div>
     </div>
 
+    <!-- Magnet CSV Import History Modal -->
+    <div id="magnetImportHistoryDialog" class="glass-dialog-wrap hidden" role="dialog" aria-modal="true" aria-labelledby="magnetImportHistoryTitle">
+      <div class="glass-dialog-backdrop" data-close-magnet-history></div>
+      <div class="glass-dialog magnet-history-dialog">
+        <header class="glass-dialog-head">
+          <div class="glass-dialog-title">
+            <span class="nav-ico dialog-ico" data-icon="magnet_import"></span>
+            <div>
+              <h2 id="magnetImportHistoryTitle">CSV 导入记录</h2>
+              <p id="magnetImportHistorySubtitle">群聊 / 频道 CSV 自动监听与手动 /import 导入历史</p>
+            </div>
+          </div>
+          <button type="button" class="icon-btn dialog-close-btn" data-close-magnet-history aria-label="关闭导入记录">✕</button>
+        </header>
+        <div class="glass-dialog-body">
+          <div class="magnet-history-toolbar">
+            <div class="segmented-bar compact" id="magnetImportHistoryFilter" role="tablist" aria-label="记录状态筛选">
+              <button type="button" class="seg-btn active" data-history-status="all">全部</button>
+              <button type="button" class="seg-btn" data-history-status="imported">成功</button>
+              <button type="button" class="seg-btn" data-history-status="failed">失败</button>
+              <button type="button" class="seg-btn" data-history-status="skipped">跳过</button>
+            </div>
+            <div class="magnet-history-toolbar-right">
+              <div class="search-input-wrap compact">
+                <span class="nav-ico" data-icon="search"></span>
+                <input id="magnetImportHistorySearch" type="search" placeholder="搜索文件名、群组或详情…" autocomplete="off" />
+              </div>
+              <button id="magnetImportHistoryRefresh" type="button" class="ghost-btn compact-btn" title="刷新最新导入记录">
+                <span class="nav-ico mini-ico" data-icon="refresh"></span>
+                <span>刷新</span>
+              </button>
+            </div>
+          </div>
+          <div id="magnetImportHistoryMeta" class="magnet-history-meta"></div>
+          <div id="magnetImportHistoryList" class="magnet-history-list"></div>
+        </div>
+        <footer class="glass-dialog-foot">
+          <span id="magnetImportHistoryFootHint" class="hint">按时间倒序保留最近 200 条 CSV 导入记录。</span>
+          <div class="transfer-foot-actions">
+            <button type="button" class="primary" data-close-magnet-history>关闭</button>
+          </div>
+        </footer>
+      </div>
+    </div>
+
     <div id="toastHost" class="toast-host" aria-live="polite" aria-atomic="true"></div>
-    <script src="/app.js?v=20261202b"></script>
-    <script src="/ui_studio.js?v=20261202b"></script>
+    <script src="/app.js?v=20261202c"></script>
+    <script src="/ui_studio.js?v=20261202c"></script>
   </body>
 </html>

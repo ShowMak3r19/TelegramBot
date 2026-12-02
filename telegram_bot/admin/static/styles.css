@@ -6874,6 +6874,249 @@ svg.ui-badge-svg .ico-line {
     inset 0 0 0 1px rgba(255, 255, 255, 0.45);
 }
 
+/* ---------- Magnet CSV Import History Modal ---------- */
+
+.magnet-history-dialog {
+  width: min(52rem, calc(100vw - 2rem));
+}
+
+.magnet-history-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+}
+
+.magnet-history-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex: 1 1 15rem;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.magnet-history-toolbar-right .search-input-wrap {
+  flex: 1 1 11rem;
+  max-width: 17rem;
+  min-width: 0;
+}
+
+.magnet-history-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.magnet-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.magnet-history-active-banner {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.65rem 0.85rem;
+  border-radius: 0.85rem;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  flex-wrap: wrap;
+}
+
+.magnet-history-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.78rem 0.92rem;
+  border-radius: 0.9rem;
+  border: 1px solid var(--border);
+  background: var(--surface-recessed);
+  transition: border-color 150ms var(--ease-out), background 150ms var(--ease-out);
+}
+
+.magnet-history-item:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+}
+
+.magnet-history-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.magnet-history-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.magnet-history-file {
+  font-family: var(--font-mono);
+  font-size: 0.86rem;
+  font-weight: 650;
+  color: var(--ink);
+  word-break: break-all;
+  line-height: 1.35;
+}
+
+.magnet-history-time {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+  padding-top: 0.1rem;
+}
+
+.magnet-history-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.14rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 650;
+  white-space: nowrap;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  background: var(--surface-hover);
+  color: var(--muted);
+}
+
+.magnet-history-badge.ok {
+  color: var(--emerald);
+  background: var(--emerald-soft);
+  border-color: var(--emerald-border);
+}
+
+.magnet-history-badge.err {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+}
+
+.magnet-history-badge.warn {
+  color: var(--amber);
+  background: var(--amber-soft);
+  border-color: var(--amber-border);
+}
+
+.magnet-history-badge.accent {
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.magnet-history-sub {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.magnet-history-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.12rem 0.48rem;
+  border-radius: 0.45rem;
+  font-size: 0.73rem;
+  color: var(--muted);
+  background: var(--surface-hover);
+  border: 1px solid var(--border-subtle);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.magnet-history-chip.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.magnet-history-stats {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.magnet-history-stat {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.12rem 0.5rem;
+  border-radius: 0.45rem;
+  font-size: 0.73rem;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-hover);
+  color: var(--ink-secondary);
+}
+
+.magnet-history-stat.ok {
+  color: var(--emerald);
+  background: var(--emerald-soft);
+  border-color: var(--emerald-border);
+}
+
+.magnet-history-stat.accent {
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.magnet-history-stat.err {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+}
+
+.magnet-history-detail {
+  margin: 0;
+  font-size: 0.78rem;
+  line-height: 1.48;
+  color: var(--muted);
+  word-break: break-word;
+}
+
+.magnet-history-detail.is-error {
+  color: var(--danger);
+}
+
+@media (max-width: 640px) {
+  .magnet-history-dialog {
+    width: 100%;
+  }
+
+  .magnet-history-toolbar-right {
+    width: 100%;
+    flex: 1 1 100%;
+    justify-content: stretch;
+  }
+
+  .magnet-history-toolbar-right .search-input-wrap {
+    max-width: none;
+  }
+
+  .magnet-history-head {
+    flex-direction: column;
+    gap: 0.3rem;
+  }
+
+  .magnet-history-time {
+    padding-top: 0;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

@@ -197,13 +197,31 @@ class MagnetImportModule:
             return HandlerResult.ignored(self.card.id)
 
         size = document_size(message)
+        mode = "channel" if is_broadcast else "auto"
+        message_id = getattr(message, "id", None)
         if size > self.config.max_file_size_mb * 1024 * 1024:
             logger.warning("Magnet import skipped oversized file %s (%s bytes)", name, size)
-            self._record(key, name, "skipped", f"文件超过 {self.config.max_file_size_mb} MB")
+            self._record(
+                key,
+                name,
+                "skipped",
+                f"文件超过 {self.config.max_file_size_mb} MB",
+                mode=mode,
+                chat_id=chat_id,
+                message_id=message_id,
+            )
             return HandlerResult.handled(self.card.id, "magnet import skipped oversized file")
         if not self.config.api_username or not self.config.api_password:
             logger.warning("Magnet import skipped %s: MagnetBoard username/password not configured", name)
-            self._set_last(name, "failed", "未配置 MagnetBoard 用户名/密码")
+            self._set_last(
+                name,
+                "failed",
+                "未配置 MagnetBoard 用户名/密码",
+                record_history=True,
+                mode=mode,
+                chat_id=chat_id,
+                message_id=message_id,
+            )
             return HandlerResult.handled(self.card.id, "magnet import missing credentials")
 
         client = getattr(event, "client", None)
@@ -218,7 +236,10 @@ class MagnetImportModule:
         return HandlerResult.handled(self.card.id, "magnet import queued", {"file": name, "size": size})
 
     async def _process(self, client: Any, message: Any, key: str, name: str, *, skip_reply: bool = False) -> None:
-        chat_part = safe_filename_component(str(getattr(message, "chat_id", "")), fallback="chat")
+        chat_id = str(getattr(message, "chat_id", "") or "")
+        message_id = getattr(message, "id", None)
+        mode = "channel" if skip_reply else "auto"
+        chat_part = safe_filename_component(chat_id, fallback="chat")
         dest = self._download_dir() / f"{chat_part}_{message.id}_{secrets.token_hex(4)}_{_safe_name(name)}"
         clean = dest.with_name(dest.name + ".clean.csv")
         try:
@@ -240,12 +261,28 @@ class MagnetImportModule:
                         check = await asyncio.to_thread(normalize_import_csv, dest, clean, self._hash_sources())
                     except CsvFormatError as exc:
                         logger.warning("Magnet import format check failed for %s: %s", name, exc)
-                        self._set_last(name, "failed", f"格式校对未通过：{exc}")
+                        self._set_last(
+                            name,
+                            "failed",
+                            f"格式校对未通过：{exc}",
+                            record_history=True,
+                            mode=mode,
+                            chat_id=chat_id,
+                            message_id=message_id,
+                        )
                         return
                     logger.info("Magnet import checked %s: %s", name, check.describe())
                     if check.written == 0:
                         logger.warning("Magnet import has no valid rows for %s: %s", name, check.describe())
-                        self._set_last(name, "failed", f"没有可导入的行：{check.describe()}")
+                        self._set_last(
+                            name,
+                            "failed",
+                            f"没有可导入的行：{check.describe()}",
+                            record_history=True,
+                            mode=mode,
+                            chat_id=chat_id,
+                            message_id=message_id,
+                        )
                         return
 
                     self._set_last(name, "importing", "")
@@ -262,7 +299,7 @@ class MagnetImportModule:
                     )
                     summary = summarize_import_result(payload)
                     logger.info("Magnet import finished %s: %s", name, summary)
-                    self._record(key, name, "imported", summary)
+                    self._record(key, name, "imported", summary, mode=mode, chat_id=chat_id, message_id=message_id)
                 finally:
                     _remove_temp_files(dest, dest.with_name(dest.name + ".part"), clean)
 
@@ -280,11 +317,27 @@ class MagnetImportModule:
                         exc_info=True,
                     )
         except asyncio.CancelledError:
-            self._set_last(name, "cancelled", "服务停止，任务已取消")
+            self._set_last(
+                name,
+                "cancelled",
+                "服务停止，任务已取消",
+                record_history=True,
+                mode=mode,
+                chat_id=chat_id,
+                message_id=message_id,
+            )
             raise
         except Exception as exc:
             logger.exception("Magnet import failed for %s", name)
-            self._set_last(name, "failed", str(exc)[:300])
+            self._set_last(
+                name,
+                "failed",
+                str(exc)[:300],
+                record_history=True,
+                mode=mode,
+                chat_id=chat_id,
+                message_id=message_id,
+            )
         finally:
             self._in_progress.discard(key)
             _remove_temp_files(dest, dest.with_name(dest.name + ".part"), clean)
@@ -349,7 +402,9 @@ class MagnetImportModule:
             logger.warning("Magnet import reply auto-delete failed for %s", name, exc_info=True)
 
     async def _process_manual(self, client: Any, message: Any, key: str, name: str, status: Any = None) -> None:
-        chat_part = safe_filename_component(str(getattr(message, "chat_id", "")), fallback="chat")
+        chat_id = str(getattr(message, "chat_id", "") or "")
+        message_id = getattr(message, "id", None)
+        chat_part = safe_filename_component(chat_id, fallback="chat")
         dest = self._download_dir() / f"{chat_part}_{message.id}_{secrets.token_hex(4)}_{_safe_name(name)}"
         clean = dest.with_name(dest.name + ".clean.csv")
         try:
@@ -372,12 +427,29 @@ class MagnetImportModule:
                         )
                     except CsvFormatError as exc:
                         logger.warning("Magnet manual import format check failed for %s: %s", name, exc)
-                        self._set_last(name, "failed", f"格式校对未通过：{exc}")
+                        self._set_last(
+                            name,
+                            "failed",
+                            f"格式校对未通过：{exc}",
+                            record_history=True,
+                            mode="manual",
+                            chat_id=chat_id,
+                            message_id=message_id,
+                        )
                         await self._notify(client, status, message, f"❌ {name} 格式校对未通过：{exc}")
                         return
                     logger.info("Magnet manual import checked %s (kind=%s): %s", name, check.kind, check.describe())
                     if check.written == 0:
-                        self._set_last(name, "failed", f"没有可导入的行：{check.describe()}")
+                        self._set_last(
+                            name,
+                            "failed",
+                            f"没有可导入的行：{check.describe()}",
+                            record_history=True,
+                            mode="manual",
+                            kind=check.kind,
+                            chat_id=chat_id,
+                            message_id=message_id,
+                        )
                         await self._notify(client, status, message, f"❌ {name} 没有可导入的行\n校对：{check.describe()}")
                         return
 
@@ -416,7 +488,16 @@ class MagnetImportModule:
                         )
                     summary = summarize_import_result(payload)
                     logger.info("Magnet manual import finished %s (kind=%s): %s", name, check.kind, summary)
-                    self._record(f"{key}:manual", name, "imported", summary)
+                    self._record(
+                        f"{key}:manual",
+                        name,
+                        "imported",
+                        summary,
+                        mode="manual",
+                        kind=check.kind,
+                        chat_id=chat_id,
+                        message_id=message_id,
+                    )
                 finally:
                     _remove_temp_files(dest, dest.with_name(dest.name + ".part"), clean)
             target_prefix = "色花综合帖子 " if check.kind == "posts" else ""
@@ -428,11 +509,27 @@ class MagnetImportModule:
             )
             self._schedule_reply_delete(notified, name)
         except asyncio.CancelledError:
-            self._set_last(name, "cancelled", "服务停止，任务已取消")
+            self._set_last(
+                name,
+                "cancelled",
+                "服务停止，任务已取消",
+                record_history=True,
+                mode="manual",
+                chat_id=chat_id,
+                message_id=message_id,
+            )
             raise
         except Exception as exc:
             logger.exception("Magnet manual import failed for %s", name)
-            self._set_last(name, "failed", str(exc)[:300])
+            self._set_last(
+                name,
+                "failed",
+                str(exc)[:300],
+                record_history=True,
+                mode="manual",
+                chat_id=chat_id,
+                message_id=message_id,
+            )
             try:
                 await self._notify(client, status, message, f"❌ {name} 导入失败：{str(exc)[:200]}")
             except Exception:
@@ -530,12 +627,74 @@ class MagnetImportModule:
         except OSError:
             logger.warning("Failed to save magnet import state", exc_info=True)
 
-    def _set_last(self, name: str, status: str, detail: str) -> None:
-        last = {"file": name, "status": status, "detail": detail, "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+    def _set_last(
+        self,
+        name: str,
+        status: str,
+        detail: str,
+        *,
+        record_history: bool = False,
+        mode: str = "auto",
+        kind: str = "magnets",
+        chat_id: str = "",
+        message_id: Any = None,
+    ) -> None:
+        at = time.strftime("%Y-%m-%d %H:%M:%S")
+        last = {"file": name, "status": status, "detail": detail, "at": at}
         self._state["last"] = last
+        if record_history:
+            self._append_history(
+                name,
+                status,
+                detail,
+                mode=mode,
+                kind=kind,
+                chat_id=chat_id,
+                message_id=message_id,
+                at=at,
+            )
         self._refresh_metrics()
         if status not in {"downloading", "importing"}:
             self._save_state()
+
+    def _history_entries(self) -> list[dict[str, Any]]:
+        raw = self._state.get("history")
+        if isinstance(raw, list):
+            return [item for item in raw if isinstance(item, dict)][:_STATE_LIMIT]
+        backfilled = _history_from_processed(self._state)
+        self._state["history"] = backfilled
+        return backfilled
+
+    def _append_history(
+        self,
+        name: str,
+        status: str,
+        detail: str,
+        *,
+        mode: str = "auto",
+        kind: str = "magnets",
+        chat_id: str = "",
+        message_id: Any = None,
+        at: str | None = None,
+    ) -> None:
+        history = list(self._history_entries())
+        entry: dict[str, Any] = {
+            "at": at or time.strftime("%Y-%m-%d %H:%M:%S"),
+            "file": name,
+            "status": status,
+            "mode": mode or "auto",
+            "kind": kind or "magnets",
+            "detail": detail,
+        }
+        if chat_id:
+            entry["chat_id"] = str(chat_id)
+        if message_id not in (None, ""):
+            try:
+                entry["message_id"] = int(message_id)
+            except (TypeError, ValueError):
+                entry["message_id"] = str(message_id)
+        history.insert(0, entry)
+        self._state["history"] = history[:_STATE_LIMIT]
 
     def _sub_state(self, key: str) -> dict[str, Any]:
         if not isinstance(self._state.get(key), dict):
@@ -555,19 +714,110 @@ class MagnetImportModule:
         self.card.metrics = {
             "imported": int(self._state.get("imported", 0)),
             "last": self._state.get("last") or {},
+            "history": list(self._history_entries()),
             "channel": self.channel.snapshot(),
             "channel_export": self.export_job.snapshot(),
             "avdb": self.avdb.snapshot(),
         }
 
-    def _record(self, key: str, name: str, status: str, detail: str) -> None:
+    def _record(
+        self,
+        key: str,
+        name: str,
+        status: str,
+        detail: str,
+        *,
+        mode: str = "auto",
+        kind: str = "magnets",
+        chat_id: str = "",
+        message_id: Any = None,
+    ) -> None:
         processed = self._state.setdefault("processed", {})
         processed[key] = {"file": name, "status": status, "at": time.strftime("%Y-%m-%d %H:%M:%S")}
         while len(processed) > _STATE_LIMIT:
             processed.pop(next(iter(processed)))
         if status == "imported":
             self._state["imported"] = int(self._state.get("imported", 0)) + 1
-        self._set_last(name, status, detail)
+        self._set_last(
+            name,
+            status,
+            detail,
+            record_history=True,
+            mode=mode,
+            kind=kind,
+            chat_id=chat_id,
+            message_id=message_id,
+        )
+
+
+def _parse_processed_key(key: str) -> tuple[str, int | None, str]:
+    parts = key.split(":")
+    mode = "manual" if len(parts) >= 3 and parts[-1] == "manual" else "auto"
+    chat_id = parts[0] if parts else ""
+    message_id: int | None = None
+    if len(parts) >= 2 and parts[1].isdigit():
+        message_id = int(parts[1])
+    return chat_id, message_id, mode
+
+
+def _history_from_processed(state: dict[str, Any]) -> list[dict[str, Any]]:
+    """兼容旧版 state 文件：从 processed（及 last）按时间倒序回填历史导入记录。"""
+    processed = state.get("processed")
+    last = state.get("last") if isinstance(state.get("last"), dict) else {}
+    entries: list[dict[str, Any]] = []
+    last_matched = False
+    if isinstance(processed, dict):
+        for key, raw in processed.items():
+            if not isinstance(raw, dict):
+                continue
+            file_name = str(raw.get("file") or "")
+            status = str(raw.get("status") or "imported")
+            at = str(raw.get("at") or "")
+            detail = str(raw.get("detail") or "")
+            if (
+                not detail
+                and last
+                and last.get("file") == file_name
+                and last.get("at") == at
+                and last.get("status") == status
+            ):
+                detail = str(last.get("detail") or "")
+                last_matched = True
+            chat_id, message_id, mode = _parse_processed_key(str(key))
+            entry: dict[str, Any] = {
+                "at": at,
+                "file": file_name,
+                "status": status,
+                "mode": str(raw.get("mode") or mode),
+                "kind": str(raw.get("kind") or "magnets"),
+                "detail": detail,
+            }
+            if raw.get("chat_id") or chat_id:
+                entry["chat_id"] = str(raw.get("chat_id") or chat_id)
+            if raw.get("message_id") is not None:
+                entry["message_id"] = raw.get("message_id")
+            elif message_id is not None:
+                entry["message_id"] = message_id
+            entries.append(entry)
+    entries.reverse()
+    if (
+        last
+        and not last_matched
+        and last.get("file")
+        and last.get("status") in {"imported", "skipped", "failed", "cancelled"}
+    ):
+        entries.insert(
+            0,
+            {
+                "at": str(last.get("at") or ""),
+                "file": str(last.get("file") or ""),
+                "status": str(last.get("status") or ""),
+                "mode": "auto",
+                "kind": "magnets",
+                "detail": str(last.get("detail") or ""),
+            },
+        )
+    return entries[:_STATE_LIMIT]
 
 
 def _import_stats_text(payload: dict[str, Any]) -> str:

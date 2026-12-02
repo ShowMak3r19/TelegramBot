@@ -301,6 +301,7 @@ document.addEventListener("click", (event) => {
 });
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
+    if (typeof closeMagnetImportHistoryDialog === "function" && closeMagnetImportHistoryDialog()) return;
     if (window.uiStudio?.handleEscape?.()) return;
     closeServiceMenu();
     closeCommandPalette();
@@ -706,7 +707,7 @@ function renderDashboardKpis(data) {
   if (sidebarDot) sidebarDot.className = `pulse-dot ${connected ? "online" : "offline"}`;
   if (sidebarState) sidebarState.textContent = connected ? "Telegram 已连接" : "Telegram 未连接";
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.2.4";
+    const versionText = project.version ? `v${project.version}` : "v1.2.5";
     topbarVersion.textContent = versionText;
     topbarVersion.title = `${project.name || "Telebot"} ${versionText}`;
   }
@@ -2026,6 +2027,9 @@ function fillMagnetImportSettings(module, notice = "") {
     ? `频道：${channelLast.at || ""} · ${MAGNET_IMPORT_STATUS[channelLast.status] || channelLast.status}${channelLast.detail ? ` · ${channelLast.detail}` : ""}`
     : "频道来源暂无记录";
   document.getElementById("magnetImportSaveState").textContent = notice || "保存后新收到的文件会使用新配置。";
+  if (!document.getElementById("magnetImportHistoryDialog")?.classList.contains("hidden")) {
+    renderMagnetImportHistoryList();
+  }
 }
 
 function collectMagnetImportSettings() {
@@ -2138,6 +2142,281 @@ async function startMagnetAvdbRun(rebuild = false, updateExisting = false) {
 document.getElementById("magnetAvdbCheck").addEventListener("click", () => startMagnetAvdbRun(false));
 document.getElementById("magnetAvdbRebuild").addEventListener("click", () => startMagnetAvdbRun(true));
 document.getElementById("magnetAvdbUpdate").addEventListener("click", () => startMagnetAvdbRun(false, true));
+
+const MAGNET_IMPORT_MODE_LABELS = {
+  auto: "群聊自动",
+  channel: "频道 CSV",
+  manual: "手动 /import",
+};
+
+const magnetHistoryState = {
+  status: "all",
+  query: "",
+  loading: false,
+};
+
+function syncMagnetHistoryScrollLock() {
+  const anyOpen =
+    !document.getElementById("magnetImportHistoryDialog")?.classList.contains("hidden") ||
+    !document.getElementById("moduleExportDialog")?.classList.contains("hidden") ||
+    !document.getElementById("moduleImportDialog")?.classList.contains("hidden") ||
+    !document.getElementById("appearanceModal")?.classList.contains("hidden") ||
+    Boolean(document.querySelector(".is-modal-open"));
+  document.documentElement.classList.toggle("modal-open-body", anyOpen);
+  document.body.classList.toggle("modal-open-body", anyOpen);
+}
+
+function formatMagnetImportDetail(detail) {
+  const raw = String(detail || "").trim();
+  if (!raw) return { stats: [], text: "" };
+  if (raw.startsWith("{") && raw.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const data = parsed.data && typeof parsed.data === "object" ? parsed.data : parsed;
+        const stats = [];
+        const pickNum = (...keys) => {
+          for (const key of keys) {
+            if (data[key] === undefined || data[key] === null) continue;
+            if (Array.isArray(data[key])) return data[key].length;
+            const num = Number(data[key]);
+            if (Number.isFinite(num)) return num;
+          }
+          return null;
+        };
+        const total = pickNum("total_records", "total");
+        const imported = pickNum("imported_records", "posts_imported", "imported");
+        const updated = pickNum("updated_records", "posts_updated", "updated");
+        const skipped = pickNum("skipped_records", "posts_skipped", "skipped");
+        const errors = pickNum("error_records", "errors");
+        const elapsed = pickNum("processing_time");
+        if (total !== null) stats.push({ label: `共 ${total} 条`, tone: "neutral" });
+        if (imported !== null) stats.push({ label: `新增 ${imported}`, tone: imported > 0 ? "ok" : "neutral" });
+        if (updated !== null && updated > 0) stats.push({ label: `更新 ${updated}`, tone: "accent" });
+        if (skipped !== null) stats.push({ label: `跳过 ${skipped}`, tone: "neutral" });
+        if (errors !== null && errors > 0) stats.push({ label: `错误 ${errors}`, tone: "err" });
+        if (elapsed !== null) stats.push({ label: `耗时 ${elapsed.toFixed(1)}s`, tone: "neutral" });
+        if (stats.length) return { stats, text: "" };
+      }
+    } catch (_err) {
+      // 非 JSON 或截断的 JSON 回退到纯文本展示
+    }
+  }
+  return { stats: [], text: raw };
+}
+
+function magnetHistoryModeLabel(item) {
+  const base = MAGNET_IMPORT_MODE_LABELS[item.mode] || "自动监听";
+  return item.kind === "posts" ? `${base} · 综合帖子` : base;
+}
+
+function magnetHistoryChatLabel(chatId) {
+  const id = String(chatId || "").trim();
+  if (!id) return "";
+  if (typeof groupMetaForId === "function") {
+    const meta = groupMetaForId(id);
+    if (meta && meta.title && meta.title !== id) return meta.title;
+  }
+  return id;
+}
+
+function magnetHistoryStatusTone(status) {
+  if (status === "imported") return "ok";
+  if (status === "failed") return "err";
+  if (status === "skipped") return "warn";
+  return "muted";
+}
+
+function renderMagnetImportHistoryList() {
+  const listEl = document.getElementById("magnetImportHistoryList");
+  const metaEl = document.getElementById("magnetImportHistoryMeta");
+  const footEl = document.getElementById("magnetImportHistoryFootHint");
+  if (!listEl || !metaEl) return;
+
+  const module = findModule("magnet_import");
+  const metrics = module?.metrics || {};
+  const history = Array.isArray(metrics.history) ? metrics.history : [];
+  const last = metrics.last || {};
+  const totalImported = Number(metrics.imported || 0);
+
+  let okCount = 0;
+  let failCount = 0;
+  let skipCount = 0;
+  history.forEach((item) => {
+    if (item.status === "imported") okCount += 1;
+    else if (item.status === "failed" || item.status === "cancelled") failCount += 1;
+    else if (item.status === "skipped") skipCount += 1;
+  });
+
+  const q = magnetHistoryState.query.trim().toLowerCase();
+  const filtered = history.filter((item) => {
+    const st = String(item.status || "");
+    if (magnetHistoryState.status === "imported" && st !== "imported") return false;
+    if (magnetHistoryState.status === "failed" && st !== "failed" && st !== "cancelled") return false;
+    if (magnetHistoryState.status === "skipped" && st !== "skipped") return false;
+    if (!q) return true;
+    const hay = [
+      item.file,
+      item.at,
+      item.detail,
+      item.chat_id,
+      magnetHistoryChatLabel(item.chat_id),
+      magnetHistoryModeLabel(item),
+      MAGNET_IMPORT_STATUS[st] || st,
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    return hay.includes(q);
+  });
+
+  metaEl.innerHTML = `
+    <span class="tag enabled">累计成功 ${totalImported} 次</span>
+    <span class="tag">已记录 ${history.length} 条</span>
+    ${okCount ? `<span class="tag">成功 ${okCount}</span>` : ""}
+    ${failCount ? `<span class="tag disabled">失败 ${failCount}</span>` : ""}
+    ${skipCount ? `<span class="tag">跳过 ${skipCount}</span>` : ""}
+    ${q || magnetHistoryState.status !== "all" ? `<span class="tag">当前显示 ${filtered.length} 条</span>` : ""}
+  `;
+
+  if (footEl) {
+    footEl.textContent = magnetHistoryState.loading
+      ? "正在从服务端同步最新导入记录…"
+      : "按时间倒序保留最近 200 条 CSV 导入记录。";
+  }
+
+  const activeBanner =
+    last.file && (last.status === "downloading" || last.status === "importing")
+      ? `
+        <div class="magnet-history-active-banner">
+          <span class="magnet-history-badge accent">${escapeHtml(MAGNET_IMPORT_STATUS[last.status] || last.status)}</span>
+          <strong class="magnet-history-file" title="${escapeAttr(last.file)}">${escapeHtml(last.file)}</strong>
+          <span class="magnet-history-time">${escapeHtml(last.at || "")}</span>
+        </div>
+      `
+      : "";
+
+  if (!filtered.length) {
+    const emptyMsg = history.length
+      ? "没有符合当前筛选条件的导入记录。"
+      : "暂无 CSV 导入记录。收到匹配的群聊 / 频道 CSV 文件或执行 /import 后会显示在这里。";
+    listEl.innerHTML = `${activeBanner}<div class="empty-state">${escapeHtml(emptyMsg)}</div>`;
+    return;
+  }
+
+  const rowsHtml = filtered
+    .map((item) => {
+      const status = String(item.status || "");
+      const statusLabel = MAGNET_IMPORT_STATUS[status] || status || "未知";
+      const tone = magnetHistoryStatusTone(status);
+      const file = String(item.file || "未命名文件");
+      const at = String(item.at || "-");
+      const modeLabel = magnetHistoryModeLabel(item);
+      const chatLabel = magnetHistoryChatLabel(item.chat_id);
+      const msgTag = item.message_id ? `#${item.message_id}` : "";
+      const parsed = formatMagnetImportDetail(item.detail);
+      const statsHtml = parsed.stats.length
+        ? `<div class="magnet-history-stats">${parsed.stats
+            .map((s) => `<span class="magnet-history-stat ${s.tone}">${escapeHtml(s.label)}</span>`)
+            .join("")}</div>`
+        : "";
+      const textHtml = parsed.text
+        ? `<p class="magnet-history-detail ${tone === "err" ? "is-error" : ""}">${escapeHtml(parsed.text)}</p>`
+        : "";
+      return `
+        <article class="magnet-history-item">
+          <div class="magnet-history-head">
+            <div class="magnet-history-title-wrap">
+              <span class="magnet-history-badge ${tone}">${escapeHtml(statusLabel)}</span>
+              <strong class="magnet-history-file" title="${escapeAttr(file)}">${escapeHtml(file)}</strong>
+            </div>
+            <time class="magnet-history-time">${escapeHtml(at)}</time>
+          </div>
+          <div class="magnet-history-sub">
+            <span class="magnet-history-chip">${escapeHtml(modeLabel)}</span>
+            ${chatLabel ? `<span class="magnet-history-chip" title="${escapeAttr(String(item.chat_id || ""))}">${escapeHtml(chatLabel)}</span>` : ""}
+            ${msgTag ? `<span class="magnet-history-chip mono">${escapeHtml(msgTag)}</span>` : ""}
+          </div>
+          ${statsHtml}
+          ${textHtml}
+        </article>
+      `;
+    })
+    .join("");
+
+  listEl.innerHTML = `${activeBanner}${rowsHtml}`;
+}
+
+async function refreshMagnetImportHistory(silent = false) {
+  const refreshBtn = document.getElementById("magnetImportHistoryRefresh");
+  magnetHistoryState.loading = true;
+  if (refreshBtn) refreshBtn.disabled = true;
+  renderMagnetImportHistoryList();
+  try {
+    const updated = await getJson("/api/modules/magnet_import");
+    if (updated && updated.id === "magnet_import") {
+      const idx = state.modules.findIndex((item) => item.id === "magnet_import");
+      if (idx >= 0) state.modules[idx] = updated;
+      else state.modules.push(updated);
+      if (document.getElementById("moduleMagnetImport")?.classList.contains("active")) {
+        fillMagnetImportSettings(updated);
+      }
+    }
+  } catch (error) {
+    if (!silent) showToast(`刷新导入记录失败：${error.message}`, "error");
+  } finally {
+    magnetHistoryState.loading = false;
+    if (refreshBtn) refreshBtn.disabled = false;
+    renderMagnetImportHistoryList();
+  }
+}
+
+function openMagnetImportHistoryDialog() {
+  const dialog = document.getElementById("magnetImportHistoryDialog");
+  if (!dialog) return;
+  magnetHistoryState.status = "all";
+  magnetHistoryState.query = "";
+  const searchInput = document.getElementById("magnetImportHistorySearch");
+  if (searchInput) searchInput.value = "";
+  document.querySelectorAll("#magnetImportHistoryFilter .seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.historyStatus === "all");
+  });
+  dialog.classList.remove("hidden");
+  const body = dialog.querySelector(".glass-dialog-body");
+  if (body) body.scrollTop = 0;
+  syncMagnetHistoryScrollLock();
+  renderMagnetImportHistoryList();
+  void refreshMagnetImportHistory(true);
+}
+
+function closeMagnetImportHistoryDialog() {
+  const dialog = document.getElementById("magnetImportHistoryDialog");
+  if (!dialog || dialog.classList.contains("hidden")) return false;
+  dialog.classList.add("hidden");
+  syncMagnetHistoryScrollLock();
+  return true;
+}
+
+document.getElementById("magnetImportHistoryBtn")?.addEventListener("click", openMagnetImportHistoryDialog);
+document.querySelectorAll("[data-close-magnet-history]").forEach((el) => {
+  el.addEventListener("click", () => closeMagnetImportHistoryDialog());
+});
+document.getElementById("magnetImportHistoryFilter")?.addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-history-status]");
+  if (!btn) return;
+  magnetHistoryState.status = btn.dataset.historyStatus || "all";
+  document.querySelectorAll("#magnetImportHistoryFilter .seg-btn").forEach((item) => {
+    item.classList.toggle("active", item === btn);
+  });
+  renderMagnetImportHistoryList();
+});
+document.getElementById("magnetImportHistorySearch")?.addEventListener("input", (event) => {
+  magnetHistoryState.query = event.currentTarget.value || "";
+  renderMagnetImportHistoryList();
+});
+document.getElementById("magnetImportHistoryRefresh")?.addEventListener("click", () => {
+  void refreshMagnetImportHistory(false);
+});
 
 const REX_WIDGET_STATUS = { added: "新增", updated: "更新", skipped: "跳过", failed: "失败", scan: "扫描" };
 
@@ -4480,6 +4759,7 @@ function initModuleTransfer() {
     const anyOpen =
       !exportDialog.classList.contains("hidden") ||
       !importDialog.classList.contains("hidden") ||
+      !document.getElementById("magnetImportHistoryDialog")?.classList.contains("hidden") ||
       !document.getElementById("appearanceModal")?.classList.contains("hidden") ||
       Boolean(document.querySelector(".is-modal-open"));
     document.documentElement.classList.toggle("modal-open-body", anyOpen);

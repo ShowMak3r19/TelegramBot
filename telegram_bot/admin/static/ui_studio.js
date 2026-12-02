@@ -906,7 +906,7 @@
 
   function hasAnyOpenModal() {
     if (studioState.activeModal) return true;
-    for (const id of ["appearanceModal", "moduleExportDialog", "moduleImportDialog"]) {
+    for (const id of ["appearanceModal", "moduleExportDialog", "moduleImportDialog", "magnetImportHistoryDialog"]) {
       const el = document.getElementById(id);
       if (el && !el.classList.contains("hidden")) return true;
     }
@@ -2583,6 +2583,7 @@
                 `上限 ${formVal("magnetImportSettingsForm", "max_file_size_mb") || 0}MB`,
               ],
               sectionIdx: 0,
+              actionButtonsHtml: `<button type="button" data-proxy-click="magnetImportHistoryBtn">导入记录</button>`,
             })}
             ${makeSummaryCardHtml({
               icon: "rex_widget_sync",

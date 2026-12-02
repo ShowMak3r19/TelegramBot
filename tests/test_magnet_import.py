@@ -777,3 +777,77 @@ def test_auto_and_manual_success_replies_auto_delete_while_errors_remain(tmp_pat
     assert asyncio.run(_dispatch(module, cmd_bad_csv, bad_client)).status == "handled"
     assert cmd_bad_csv.deleted is False
     assert module.sleeps == [60, 60, 60]
+
+
+def test_import_history_records_auto_manual_and_failures(tmp_path: Path) -> None:
+    importer = FakeImporter(result={"success": True, "data": {"total_records": 10, "imported_records": 3, "skipped_records": 7}})
+    module = make_module(tmp_path, importer, max_file_size_mb=1)
+    client = FakeClient()
+
+    # 1. 自动导入成功
+    assert asyncio.run(_dispatch(module, make_message(name="x1080x_1.csv", message_id=501), client)).status == "handled"
+    # 2. 超大文件跳过
+    assert asyncio.run(
+        _dispatch(module, make_message(name="x1080x_big.csv", message_id=502, size=2 * 1024 * 1024), client)
+    ).status == "handled"
+    # 3. 手动 /import 成功
+    replied = make_message(name="manual_ok.csv", username="someone", message_id=503)
+    assert asyncio.run(_dispatch(module, _command(replied), client)).status == "handled"
+    # 4. 导入异常失败
+    failing_importer = FakeImporter(RuntimeError("上游超时"))
+    module._importer = failing_importer
+    assert asyncio.run(_dispatch(module, make_message(name="x1080x_err.csv", message_id=504), client)).status == "handled"
+
+    history = module.card.metrics["history"]
+    assert [item["file"] for item in history] == [
+        "x1080x_err.csv",
+        "manual_ok.csv",
+        "x1080x_big.csv",
+        "x1080x_1.csv",
+    ]
+    assert [item["status"] for item in history] == ["failed", "imported", "skipped", "imported"]
+    assert [item["mode"] for item in history] == ["auto", "manual", "auto", "auto"]
+    assert "上游超时" in history[0]["detail"]
+    assert '"imported_records": 3' in history[1]["detail"]
+    assert history[1]["message_id"] == 503
+
+    # 重启后从 state 文件恢复完整历史记录
+    reloaded = make_module(tmp_path, importer)
+    assert [item["file"] for item in reloaded.card.metrics["history"]] == [item["file"] for item in history]
+
+
+def test_import_history_backfills_legacy_processed_state(tmp_path: Path) -> None:
+    state_path = tmp_path / "runtime/data/magnet_import_state.json"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_state = {
+        "processed": {
+            f"{CHAT_ID}:10": {"file": "x1080x_old.csv", "status": "imported", "at": "2026-10-23 15:24:31"},
+            f"{CHAT_ID}:20:manual": {"file": "manual_old.csv", "status": "imported", "at": "2026-11-30 12:00:00"},
+            f"{CHAT_ID}:30": {"file": "x1080x_latest.csv", "status": "imported", "at": "2026-12-02 20:30:38"},
+        },
+        "imported": 3,
+        "last": {
+            "file": "x1080x_latest.csv",
+            "status": "imported",
+            "detail": '{"imported_records": 46, "skipped_records": 100}',
+            "at": "2026-12-02 20:30:38",
+        },
+    }
+    state_path.write_text(json.dumps(legacy_state, ensure_ascii=False), encoding="utf-8")
+
+    module = make_module(tmp_path, FakeImporter())
+    history = module.card.metrics["history"]
+    assert [item["file"] for item in history] == ["x1080x_latest.csv", "manual_old.csv", "x1080x_old.csv"]
+    assert history[0]["detail"] == '{"imported_records": 46, "skipped_records": 100}'
+    assert history[1]["mode"] == "manual"
+    assert history[2]["mode"] == "auto"
+    assert history[2]["message_id"] == 10
+
+    # 追加新导入时保留旧回填历史并将新记录放在顶部
+    assert asyncio.run(_dispatch(module, make_message(name="x1080x_new.csv", message_id=40), FakeClient())).status == "handled"
+    assert [item["file"] for item in module.card.metrics["history"]] == [
+        "x1080x_new.csv",
+        "x1080x_latest.csv",
+        "manual_old.csv",
+        "x1080x_old.csv",
+    ]

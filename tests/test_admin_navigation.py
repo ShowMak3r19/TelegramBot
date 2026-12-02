@@ -270,6 +270,34 @@ def test_admin_mobile_config_modal_preserves_flex_scroll_for_tab_panes() -> None
     assert "visualViewport" in ui_studio
 
 
+def test_magnet_import_history_button_and_modal_present() -> None:
+    admin_static = ROOT / "telegram_bot" / "admin" / "static"
+    index_html = (admin_static / "index.html").read_text(encoding="utf-8")
+    app_js = (admin_static / "app.js").read_text(encoding="utf-8")
+    ui_studio = (admin_static / "ui_studio.js").read_text(encoding="utf-8")
+    styles_css = (admin_static / "styles.css").read_text(encoding="utf-8")
+
+    for dom_id in (
+        "magnetImportHistoryBtn",
+        "magnetImportHistoryDialog",
+        "magnetImportHistoryFilter",
+        "magnetImportHistorySearch",
+        "magnetImportHistoryRefresh",
+        "magnetImportHistoryMeta",
+        "magnetImportHistoryList",
+    ):
+        assert f'id="{dom_id}"' in index_html
+
+    assert 'data-proxy-click="magnetImportHistoryBtn"' in ui_studio
+    assert '"magnetImportHistoryDialog"' in ui_studio
+    assert "openMagnetImportHistoryDialog" in app_js
+    assert "closeMagnetImportHistoryDialog" in app_js
+    assert "renderMagnetImportHistoryList" in app_js
+    assert '"/api/modules/magnet_import"' in app_js
+    assert ".magnet-history-dialog" in styles_css
+    assert ".magnet-history-list" in styles_css
+
+
 def test_admin_sections_are_balanced_and_panels_belong_to_views() -> None:
     from html.parser import HTMLParser
 
