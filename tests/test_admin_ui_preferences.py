@@ -199,7 +199,7 @@ def test_mvskin_import_update_export_and_delete(tmp_path: Path) -> None:
     skins_dir = tmp_path / "ui_skins"
     raw = _make_sample_mvskin("存存测试")
 
-    res = import_mvskin_bytes(skins_dir, "存存测试.mvskin", raw, skin_id="mv_test")
+    res = import_mvskin_bytes(skins_dir, "存存测试.tgskin", raw, skin_id="mv_test")
     skin = res["skin"]
     assert skin["id"] == "mv_test"
     assert skin["name"] == "存存测试"
@@ -215,14 +215,22 @@ def test_mvskin_import_update_export_and_delete(tmp_path: Path) -> None:
     exported = export_mvskin_bytes(skins_dir, "mv_test")
     assert exported is not None
     dl_name, dl_bytes = exported
-    assert dl_name.endswith(".mvskin")
+    assert dl_name.endswith(".tgskin")
     with zipfile.ZipFile(io.BytesIO(dl_bytes)) as zf:
         assert "skin.json" in zf.namelist()
         exported_meta = json.loads(zf.read("skin.json").decode("utf-8"))
         assert exported_meta["accent_index"] == 4
 
+    # 静默兼容导入 .mvskin 皮肤包，导出统一使用 .tgskin
+    compat = import_mvskin_bytes(skins_dir, "旧版兼容.mvskin", _make_sample_mvskin("旧版兼容"), skin_id="mv_compat")
+    assert compat["skin"]["name"] == "旧版兼容"
+    compat_exported = export_mvskin_bytes(skins_dir, "mv_compat")
+    assert compat_exported is not None
+    assert compat_exported[0].endswith(".tgskin")
+
+    delete_skin(skins_dir, "mv_compat")
     remaining = delete_skin(skins_dir, "mv_test")
-    assert remaining == []
+    assert [item["id"] for item in remaining] == ["builtin_xiaotian", "builtin_cuncun"]
     assert resolve_skin_asset(skins_dir, "mv_test", "background") is None
 
 
@@ -243,7 +251,7 @@ def test_admin_server_mvskin_http_endpoints(tmp_path: Path) -> None:
         raw_b64 = base64.b64encode(_make_sample_mvskin("小田测试")).decode("ascii")
         imp_req = urllib.request.Request(
             f"{base}/api/ui/skins/import",
-            data=json.dumps({"filename": "小田测试.mvskin", "data_b64": raw_b64}).encode("utf-8"),
+            data=json.dumps({"filename": "小田测试.tgskin", "data_b64": raw_b64}).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )
@@ -258,6 +266,9 @@ def test_admin_server_mvskin_http_endpoints(tmp_path: Path) -> None:
 
         with urllib.request.urlopen(f"{base}/api/ui/skins/{skin_id}/export") as resp:
             assert resp.headers.get("Content-Type") == "application/zip"
+            disposition = resp.headers.get("Content-Disposition") or ""
+            assert 'filename="skin.tgskin"' in disposition
+            assert ".tgskin" in disposition
             assert zipfile.is_zipfile(io.BytesIO(resp.read()))
 
         upd_req = urllib.request.Request(
@@ -280,9 +291,67 @@ def test_admin_server_mvskin_http_endpoints(tmp_path: Path) -> None:
         with urllib.request.urlopen(del_req) as resp:
             del_res = json.loads(resp.read().decode("utf-8"))
             assert del_res["ok"] is True
-            assert del_res["skins"] == []
+            assert [item["id"] for item in del_res["skins"]] == ["builtin_xiaotian", "builtin_cuncun"]
+
+        # 内置皮肤通过 HTTP 禁止删除
+        builtin_del_req = urllib.request.Request(
+            f"{base}/api/ui/skins/delete",
+            data=json.dumps({"id": "builtin_xiaotian"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(builtin_del_req)
+            assert False, "Expected 400 when deleting builtin skin"
+        except urllib.error.HTTPError as err:
+            assert err.code == 400
     finally:
         server.stop()
+
+
+def test_builtin_skins_defaults_override_protection_and_legacy_dedup(tmp_path: Path) -> None:
+    prefs_path = tmp_path / "ui_preferences.json"
+    wp_dir = tmp_path / "ui_wallpapers"
+    skins_dir = tmp_path / "ui_skins"
+
+    initial = load_ui_preferences(prefs_path, wp_dir, skins_dir)
+    assert initial["appearance"]["wallpaperType"] == "skin"
+    assert initial["appearance"]["skinId"] == "builtin_xiaotian"
+    assert [item["id"] for item in initial["skins"]] == ["builtin_xiaotian", "builtin_cuncun"]
+    assert all(item["builtin"] is True for item in initial["skins"])
+    assert initial["skins"][0]["name"] == "小田"
+    assert initial["skins"][1]["name"] == "存存"
+
+    # 切换内置皮肤色板：仅在本地目录写入增量 skin.json 覆盖，不复制背景图
+    updated = update_skin_meta(skins_dir, "builtin_xiaotian", {"accent_index": 4})
+    assert updated["skin"]["accent_index"] == 4
+    assert updated["skin"]["builtin"] is True
+    assert (skins_dir / "builtin_xiaotian" / "skin.json").is_file()
+    assert not any((skins_dir / "builtin_xiaotian").glob("background.*"))
+
+    # 导出内置皮肤应为 .tgskin 且携带更新后的色板索引
+    exported = export_mvskin_bytes(skins_dir, "builtin_xiaotian")
+    assert exported is not None
+    dl_name, dl_bytes = exported
+    assert dl_name == "小田.tgskin"
+    with zipfile.ZipFile(io.BytesIO(dl_bytes)) as zf:
+        exported_meta = json.loads(zf.read("skin.json").decode("utf-8"))
+        assert exported_meta["accent_index"] == 4
+
+    # 内置皮肤（及旧别名）不可删除
+    for protected_id in ("builtin_xiaotian", "builtin_cuncun", "mv_xiaotian"):
+        try:
+            delete_skin(skins_dir, protected_id)
+            raise AssertionError(f"Expected ValueError deleting {protected_id}")
+        except ValueError as exc:
+            assert "不可删除" in str(exc)
+
+    # 本地若残留旧 mv_xiaotian 副本，不会出现重复卡片且旧 ID 解析无缝回退到内置皮肤
+    import_mvskin_bytes(skins_dir, "旧小田.mvskin", _make_sample_mvskin("小田"), skin_id="mv_xiaotian")
+    reloaded = load_ui_preferences(prefs_path, wp_dir, skins_dir)
+    assert [item["id"] for item in reloaded["skins"]] == ["builtin_xiaotian", "builtin_cuncun"]
+    assert resolve_skin_asset(skins_dir, "mv_xiaotian", "background") is not None
+    assert resolve_skin_asset(skins_dir, "mv_cuncun", "avatar") is not None
 
 
 def test_admin_server_static_cache_revalidation(tmp_path: Path) -> None:
@@ -340,6 +409,7 @@ def test_sidebar_layout_strips_logs_and_survives_partial_updates(tmp_path: Path)
         {"theme": "light", "appearance": {"skinId": "mv_xiaotian"}},
     )
     assert after_theme["theme"] == "light"
+    assert after_theme["appearance"]["skinId"] == "builtin_xiaotian"
     assert after_theme["sidebarLayout"] == [
         {"id": "g1", "title": "常用", "items": ["dashboard", "moduleAiReply"]},
     ]
@@ -349,3 +419,5 @@ def test_sidebar_layout_strips_logs_and_survives_partial_updates(tmp_path: Path)
     assert 'data-view="logs"' not in index_html
     assert 'id="topbarLogsBtn"' in index_html
     assert 'id="toggleLogAutoScrollBtn"' in index_html
+    assert '<h3>自定义皮肤（.tgskin）</h3>' in index_html
+    assert 'accept=".tgskin,.mvskin,.zip,application/zip"' in index_html

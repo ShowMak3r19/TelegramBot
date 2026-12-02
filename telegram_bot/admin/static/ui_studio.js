@@ -109,10 +109,10 @@
   function defaultAppearance() {
     return {
       accent: "crimson",
-      wallpaperType: "preset",
+      wallpaperType: "skin",
       wallpaperPreset: "warm-dusk",
       wallpaperUrl: "",
-      skinId: "",
+      skinId: "builtin_xiaotian",
       showSkinAvatar: true,
       wallpaperOpacity: 68,
       glassOpacity: 56,
@@ -363,7 +363,7 @@
   }
 
   /* ========================================================================
-     2. Appearance Application, .mvskin Palette Engine & Ambient Motion
+     2. Appearance Application, .tgskin Palette Engine & Ambient Motion
      ======================================================================== */
 
   const SKIN_OVERRIDE_PROPS = [
@@ -436,10 +436,19 @@
     return `#${[r, g, b].map((n) => Math.max(0, Math.min(255, n)).toString(16).padStart(2, "0")).join("")}`;
   }
 
+  const LEGACY_BUILTIN_SKIN_ALIASES = {
+    mv_xiaotian: "builtin_xiaotian",
+    mv_cuncun: "builtin_cuncun",
+  };
+
   function activeCustomSkin() {
     const app = studioState.prefs.appearance;
     if (app.wallpaperType !== "skin" || !app.skinId) return null;
-    return (studioState.prefs.skins || []).find((s) => s.id === app.skinId) || null;
+    const skins = studioState.prefs.skins || [];
+    const direct = skins.find((s) => s.id === app.skinId);
+    if (direct) return direct;
+    const mappedId = LEGACY_BUILTIN_SKIN_ALIASES[app.skinId];
+    return mappedId ? skins.find((s) => s.id === mappedId) || null : null;
   }
 
   function clearCustomSkinPalette() {
@@ -902,7 +911,7 @@
     const skins = studioState.prefs.skins || [];
     const active = activeCustomSkin();
     if (!skins.length) {
-      grid.innerHTML = '<div class="empty-state">尚未导入 .mvskin 皮肤包。点击右上角「导入 .mvskin 皮肤」即可一键加载 Muvyo 皮肤的背景图与配色。</div>';
+      grid.innerHTML = '<div class="empty-state">尚未导入 .tgskin 皮肤包。点击右上角「导入 .tgskin 皮肤」即可一键加载皮肤的背景图与配色。</div>';
       return;
     }
     grid.innerHTML = skins
@@ -922,9 +931,10 @@
               <div class="custom-skin-meta">
                 <div class="custom-skin-title-row">
                   <strong>${escapeHtml(skin.name)}</strong>
+                  ${skin.builtin ? '<span class="custom-skin-builtin-tag">内置</span>' : ""}
                   ${isCurrent ? '<span class="custom-skin-active-tag">当前启用</span>' : ""}
                 </div>
-                <small>${escapeHtml(skin.description || "Muvyo .mvskin 自定义皮肤")}</small>
+                <small>${escapeHtml(skin.description || ".tgskin 自定义皮肤")}</small>
               </div>
             </div>
             <div class="skin-swatch-row">
@@ -933,8 +943,8 @@
             </div>
             <div class="custom-skin-actions">
               <button type="button" class="${isCurrent ? "primary" : ""}" data-apply-skin="${escapeAttr(skin.id)}">${isCurrent ? "已启用" : "应用皮肤"}</button>
-              <a class="skin-action-link" href="${escapeAttr(skin.export_url)}" download="${escapeAttr(skin.name)}.mvskin">导出</a>
-              <button type="button" class="danger" data-delete-skin="${escapeAttr(skin.id)}">删除</button>
+              <a class="skin-action-link" href="${escapeAttr(skin.export_url)}" download="${escapeAttr(skin.name)}.tgskin">导出</a>
+              ${skin.builtin ? "" : `<button type="button" class="danger" data-delete-skin="${escapeAttr(skin.id)}">删除</button>`}
             </div>
           </article>
         `;
@@ -964,7 +974,7 @@
         banner.style.backgroundPosition = "center";
       }
     }
-    if (eyebrow) eyebrow.textContent = skin ? "CUSTOM SKIN · MVSKIN" : "LIVE GLASS PREVIEW";
+    if (eyebrow) eyebrow.textContent = skin ? "CUSTOM SKIN · TGSKIN" : "LIVE GLASS PREVIEW";
     if (title) title.textContent = currentWallpaperLabel();
     if (desc) {
       if (skin && skin.description) {
@@ -1056,7 +1066,7 @@
           reader.onerror = () => reject(new Error("读取皮肤文件失败"));
           reader.readAsDataURL(file);
         });
-        showToast("正在解析并导入 .mvskin 皮肤...", "success");
+        showToast("正在解析并导入 .tgskin 皮肤...", "success");
         const res = await postJson("/api/ui/skins/import", { filename: file.name, data_b64: dataUrl });
         if (!res?.ok || !res?.skin?.id) throw new Error(res?.error || "导入失败");
         studioState.prefs.skins = res.skins || [];

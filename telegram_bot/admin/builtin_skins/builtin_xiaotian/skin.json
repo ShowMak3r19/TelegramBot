@@ -1,0 +1,20 @@
+{
+  "format": 1,
+  "name": "小田",
+  "description": "你抬头，我们就相遇",
+  "candidates": [
+    "#a68a6b",
+    "#27262a",
+    "#805846",
+    "#c5aa89",
+    "#55353b",
+    "#e9d8bf"
+  ],
+  "accent_index": 2,
+  "secondary_index": 5,
+  "avatar": {
+    "cx": 0.511,
+    "cy": 0.369,
+    "r": 0.16
+  }
+}

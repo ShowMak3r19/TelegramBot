@@ -5422,6 +5422,17 @@ body.modal-open-body {
   white-space: nowrap;
 }
 
+.custom-skin-builtin-tag {
+  padding: 0.08rem 0.44rem;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-panel);
+  color: var(--muted);
+  font-size: 0.68rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
 .custom-skin-active-tag {
   padding: 0.08rem 0.46rem;
   border-radius: var(--radius-pill);

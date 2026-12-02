@@ -1,0 +1,20 @@
+{
+  "format": 1,
+  "name": "存存",
+  "description": "浩瀚星河，真心永存",
+  "candidates": [
+    "#b28f78",
+    "#2e2521",
+    "#97635d",
+    "#d5b49e",
+    "#5b4740",
+    "#f0d8d0"
+  ],
+  "accent_index": 2,
+  "secondary_index": 5,
+  "avatar": {
+    "cx": 0.523,
+    "cy": 0.288,
+    "r": 0.235
+  }
+}

@@ -17,6 +17,14 @@ from telegram_bot.shared.telegram_io import atomic_write_text
 UI_PREFERENCES_FILENAME = "ui_preferences.json"
 UI_WALLPAPERS_DIRNAME = "ui_wallpapers"
 UI_SKINS_DIRNAME = "ui_skins"
+SKIN_FILE_EXT = ".tgskin"
+BUILTIN_SKINS_DIR = Path(__file__).resolve().parent / "builtin_skins"
+DEFAULT_BUILTIN_SKIN_ID = "builtin_xiaotian"
+_BUILTIN_SKIN_ORDER = ("builtin_xiaotian", "builtin_cuncun")
+_LEGACY_BUILTIN_SKIN_ALIASES = {
+    "mv_xiaotian": "builtin_xiaotian",
+    "mv_cuncun": "builtin_cuncun",
+}
 MAX_WALLPAPER_BYTES = 8 * 1024 * 1024
 MAX_WALLPAPER_BODY_BYTES = 12 * 1024 * 1024
 MAX_SKIN_ARCHIVE_BYTES = 16 * 1024 * 1024
@@ -35,6 +43,7 @@ _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 
 def default_ui_preferences() -> dict[str, Any]:
+    has_default_builtin = _resolve_builtin_skin_dir(DEFAULT_BUILTIN_SKIN_ID) is not None
     return {
         "version": 1,
         "theme": "dark",
@@ -42,10 +51,10 @@ def default_ui_preferences() -> dict[str, Any]:
         "sidebarCollapsed": False,
         "appearance": {
             "accent": "crimson",
-            "wallpaperType": "preset",
+            "wallpaperType": "skin" if has_default_builtin else "preset",
             "wallpaperPreset": "warm-dusk",
             "wallpaperUrl": "",
-            "skinId": "",
+            "skinId": DEFAULT_BUILTIN_SKIN_ID if has_default_builtin else "",
             "showSkinAvatar": True,
             "wallpaperOpacity": 68,
             "glassOpacity": 56,
@@ -146,6 +155,31 @@ def _sanitize_skin_id(raw: Any) -> str:
     return value if _SAFE_SKIN_ID_RE.match(value) else ""
 
 
+def _resolve_builtin_skin_dir(skin_id: str) -> Path | None:
+    safe_id = _sanitize_skin_id(skin_id)
+    if not safe_id:
+        return None
+    root = BUILTIN_SKINS_DIR.resolve()
+    if not root.is_dir():
+        return None
+    target = (root / safe_id).resolve()
+    if root not in target.parents or not target.is_dir():
+        return None
+    if not (target / "skin.json").is_file() or _find_skin_bg_file(target) is None:
+        return None
+    return target
+
+
+def _canonical_skin_id(raw: Any) -> str:
+    safe_id = _sanitize_skin_id(raw)
+    if not safe_id:
+        return ""
+    mapped = _LEGACY_BUILTIN_SKIN_ALIASES.get(safe_id)
+    if mapped and _resolve_builtin_skin_dir(mapped) is not None:
+        return mapped
+    return safe_id
+
+
 def _merge_preferences(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
     merged = json.loads(json.dumps(base))
     if not isinstance(patch, dict):
@@ -170,7 +204,7 @@ def _merge_preferences(base: dict[str, Any], patch: dict[str, Any]) -> dict[str,
         if "wallpaperUrl" in raw_appearance:
             app_cfg["wallpaperUrl"] = _sanitize_wallpaper_url(raw_appearance["wallpaperUrl"])
         if "skinId" in raw_appearance:
-            app_cfg["skinId"] = _sanitize_skin_id(raw_appearance["skinId"])
+            app_cfg["skinId"] = _canonical_skin_id(raw_appearance["skinId"])
         if "showSkinAvatar" in raw_appearance:
             app_cfg["showSkinAvatar"] = bool(raw_appearance["showSkinAvatar"])
         if "wallpaperOpacity" in raw_appearance:
@@ -293,17 +327,27 @@ def _generate_skin_avatar(bg_bytes: bytes, avatar: dict[str, float], target_path
         return False
 
 
+def _read_skin_meta_dict(meta_file: Path) -> dict[str, Any] | None:
+    if not meta_file.is_file():
+        return None
+    try:
+        raw = json.loads(meta_file.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else None
+    except Exception:
+        return None
+
+
 def _skin_record(skin_dir: Path) -> dict[str, Any] | None:
     meta_file = skin_dir / "skin.json"
     bg_file = _find_skin_bg_file(skin_dir)
     if not meta_file.is_file() or bg_file is None:
         return None
+    raw = _read_skin_meta_dict(meta_file)
+    if raw is None:
+        return None
     try:
-        raw = json.loads(meta_file.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            return None
         stat = meta_file.stat()
-    except Exception:
+    except OSError:
         return None
     meta = _normalize_skin_meta(raw, fallback_name=skin_dir.name)
     skin_id = skin_dir.name
@@ -312,6 +356,7 @@ def _skin_record(skin_dir: Path) -> dict[str, Any] | None:
     return {
         "id": skin_id,
         **meta,
+        "builtin": False,
         "background_url": f"/api/ui/skins/{skin_id}/background",
         "avatar_url": f"/api/ui/skins/{skin_id}/avatar" if has_avatar else f"/api/ui/skins/{skin_id}/background",
         "export_url": f"/api/ui/skins/{skin_id}/export",
@@ -320,18 +365,83 @@ def _skin_record(skin_dir: Path) -> dict[str, Any] | None:
     }
 
 
+def _builtin_skin_record(builtin_dir: Path, skins_dir: Path) -> dict[str, Any] | None:
+    skin_id = builtin_dir.name
+    base_raw = _read_skin_meta_dict(builtin_dir / "skin.json")
+    bg_file = _find_skin_bg_file(builtin_dir)
+    if base_raw is None or bg_file is None:
+        return None
+
+    merged_raw = dict(base_raw)
+    override_dir = skins_dir / skin_id
+    override_meta = _read_skin_meta_dict(override_dir / "skin.json")
+    if override_meta is None:
+        for legacy_id, target_id in _LEGACY_BUILTIN_SKIN_ALIASES.items():
+            if target_id == skin_id:
+                legacy_meta = _read_skin_meta_dict(skins_dir / legacy_id / "skin.json")
+                if legacy_meta is not None:
+                    override_meta = legacy_meta
+                    break
+    if override_meta is not None:
+        for key in ("name", "description", "accent_index", "secondary_index", "avatar"):
+            if key in override_meta:
+                merged_raw[key] = override_meta[key]
+
+    meta = _normalize_skin_meta(merged_raw, fallback_name=skin_id)
+    has_avatar = (override_dir / "avatar.webp").is_file() or (builtin_dir / "avatar.webp").is_file()
+    stat_file = override_dir / "skin.json" if (override_dir / "skin.json").is_file() else (builtin_dir / "skin.json")
+    try:
+        mtime = int(stat_file.stat().st_mtime)
+    except OSError:
+        mtime = 0
+    return {
+        "id": skin_id,
+        **meta,
+        "builtin": True,
+        "background_url": f"/api/ui/skins/{skin_id}/background",
+        "avatar_url": f"/api/ui/skins/{skin_id}/avatar" if has_avatar else f"/api/ui/skins/{skin_id}/background",
+        "export_url": f"/api/ui/skins/{skin_id}/export",
+        "size": bg_file.stat().st_size,
+        "mtime": mtime,
+    }
+
+
 def list_skins(skins_dir: Path) -> list[dict[str, Any]]:
-    if not skins_dir.exists() or not skins_dir.is_dir():
-        return []
-    items: list[dict[str, Any]] = []
-    for entry in skins_dir.iterdir():
-        if not entry.is_dir() or not _SAFE_SKIN_ID_RE.match(entry.name):
-            continue
-        rec = _skin_record(entry)
-        if rec is not None:
-            items.append(rec)
-    items.sort(key=lambda item: (item["mtime"], item["id"]), reverse=True)
-    return items
+    builtin_items: list[dict[str, Any]] = []
+    builtin_ids: set[str] = set()
+    builtin_root = BUILTIN_SKINS_DIR.resolve()
+    if builtin_root.is_dir():
+        order_index = {sid: idx for idx, sid in enumerate(_BUILTIN_SKIN_ORDER)}
+        candidates = [
+            entry
+            for entry in builtin_root.iterdir()
+            if entry.is_dir() and _SAFE_SKIN_ID_RE.match(entry.name)
+        ]
+        candidates.sort(key=lambda e: (order_index.get(e.name, len(order_index)), e.name))
+        for entry in candidates:
+            rec = _builtin_skin_record(entry, skins_dir)
+            if rec is not None:
+                builtin_ids.add(entry.name)
+                builtin_items.append(rec)
+
+    legacy_covered = {
+        legacy_id
+        for legacy_id, target_id in _LEGACY_BUILTIN_SKIN_ALIASES.items()
+        if target_id in builtin_ids
+    }
+
+    user_items: list[dict[str, Any]] = []
+    if skins_dir.exists() and skins_dir.is_dir():
+        for entry in skins_dir.iterdir():
+            if not entry.is_dir() or not _SAFE_SKIN_ID_RE.match(entry.name):
+                continue
+            if entry.name in builtin_ids or entry.name in legacy_covered:
+                continue
+            rec = _skin_record(entry)
+            if rec is not None:
+                user_items.append(rec)
+        user_items.sort(key=lambda item: (item["mtime"], item["id"]), reverse=True)
+    return user_items + builtin_items
 
 
 def import_mvskin_bytes(skins_dir: Path, filename: str, raw_bytes: bytes, skin_id: str | None = None) -> dict[str, Any]:
@@ -342,7 +452,7 @@ def import_mvskin_bytes(skins_dir: Path, filename: str, raw_bytes: bytes, skin_i
     try:
         zf = zipfile.ZipFile(io.BytesIO(raw_bytes))
     except zipfile.BadZipFile as exc:
-        raise ValueError("无效的 .mvskin 皮肤包（非 ZIP 格式）") from exc
+        raise ValueError(f"无效的 {SKIN_FILE_EXT} 皮肤包（非 ZIP 格式）") from exc
 
     with zf:
         skin_json_bytes: bytes | None = None
@@ -425,9 +535,43 @@ def import_mvskin_base64(skins_dir: Path, filename: str, data_b64: str) -> dict[
 
 
 def update_skin_meta(skins_dir: Path, skin_id: str, patch: dict[str, Any]) -> dict[str, Any]:
-    safe_id = _sanitize_skin_id(skin_id)
+    safe_id = _canonical_skin_id(skin_id)
     if not safe_id:
         raise ValueError("无效的皮肤 ID")
+
+    builtin_dir = _resolve_builtin_skin_dir(safe_id)
+    if builtin_dir is not None:
+        current_rec = _builtin_skin_record(builtin_dir, skins_dir)
+        if current_rec is None:
+            raise ValueError("内置皮肤不可用")
+        merged_raw = {
+            "format": current_rec.get("format", 1),
+            "name": current_rec["name"],
+            "description": current_rec["description"],
+            "candidates": current_rec["candidates"],
+            "accent_index": current_rec["accent_index"],
+            "secondary_index": current_rec["secondary_index"],
+            "avatar": current_rec["avatar"],
+        }
+        for key in ("name", "description", "accent_index", "secondary_index", "avatar"):
+            if key in patch:
+                merged_raw[key] = patch[key]
+        meta = _normalize_skin_meta(merged_raw, fallback_name=current_rec["name"])
+        override_dir = (skins_dir / safe_id).resolve()
+        root = skins_dir.resolve()
+        if root not in override_dir.parents:
+            raise ValueError("无效的皮肤 ID")
+        override_dir.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(override_dir / "skin.json", json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+        if "avatar" in patch:
+            bg_file = _find_skin_bg_file(builtin_dir)
+            if bg_file is not None:
+                _generate_skin_avatar(bg_file.read_bytes(), meta["avatar"], override_dir / "avatar.webp")
+        record = _builtin_skin_record(builtin_dir, skins_dir)
+        if record is None:
+            raise ValueError("皮肤更新后不可用")
+        return {"skin": record, "skins": list_skins(skins_dir)}
+
     target_dir = (skins_dir / safe_id).resolve()
     root = skins_dir.resolve()
     if root not in target_dir.parents or not target_dir.is_dir():
@@ -455,7 +599,9 @@ def update_skin_meta(skins_dir: Path, skin_id: str, patch: dict[str, Any]) -> di
 
 
 def delete_skin(skins_dir: Path, skin_id: str) -> list[dict[str, Any]]:
-    safe_id = _sanitize_skin_id(skin_id)
+    safe_id = _canonical_skin_id(skin_id)
+    if safe_id and _resolve_builtin_skin_dir(safe_id) is not None:
+        raise ValueError("内置皮肤不可删除")
     if safe_id:
         root = skins_dir.resolve()
         target_dir = (root / safe_id).resolve()
@@ -465,9 +611,23 @@ def delete_skin(skins_dir: Path, skin_id: str) -> list[dict[str, Any]]:
 
 
 def resolve_skin_asset(skins_dir: Path, skin_id: str, asset: str) -> Path | None:
-    safe_id = _sanitize_skin_id(skin_id)
+    safe_id = _canonical_skin_id(skin_id)
     if not safe_id:
         return None
+    builtin_dir = _resolve_builtin_skin_dir(safe_id)
+    if builtin_dir is not None:
+        root = skins_dir.resolve()
+        override_dir = (root / safe_id).resolve()
+        has_override = root in override_dir.parents and override_dir.is_dir()
+        if asset == "background":
+            return (_find_skin_bg_file(override_dir) if has_override else None) or _find_skin_bg_file(builtin_dir)
+        if asset == "avatar":
+            if has_override and (override_dir / "avatar.webp").is_file():
+                return override_dir / "avatar.webp"
+            builtin_avatar = builtin_dir / "avatar.webp"
+            return builtin_avatar if builtin_avatar.is_file() else _find_skin_bg_file(builtin_dir)
+        return None
+
     root = skins_dir.resolve()
     target_dir = (root / safe_id).resolve()
     if root not in target_dir.parents or not target_dir.is_dir():
@@ -481,24 +641,32 @@ def resolve_skin_asset(skins_dir: Path, skin_id: str, asset: str) -> Path | None
 
 
 def export_mvskin_bytes(skins_dir: Path, skin_id: str) -> tuple[str, bytes] | None:
-    safe_id = _sanitize_skin_id(skin_id)
+    safe_id = _canonical_skin_id(skin_id)
     if not safe_id:
         return None
-    root = skins_dir.resolve()
-    target_dir = (root / safe_id).resolve()
-    if root not in target_dir.parents or not target_dir.is_dir():
-        return None
-    meta_file = target_dir / "skin.json"
-    bg_file = _find_skin_bg_file(target_dir)
-    if not meta_file.is_file() or bg_file is None:
-        return None
-    meta = _normalize_skin_meta(json.loads(meta_file.read_text(encoding="utf-8")), fallback_name=safe_id)
+    builtin_dir = _resolve_builtin_skin_dir(safe_id)
+    if builtin_dir is not None:
+        rec = _builtin_skin_record(builtin_dir, skins_dir)
+        bg_file = _find_skin_bg_file(builtin_dir)
+        if rec is None or bg_file is None:
+            return None
+        meta = _normalize_skin_meta(rec, fallback_name=safe_id)
+    else:
+        root = skins_dir.resolve()
+        target_dir = (root / safe_id).resolve()
+        if root not in target_dir.parents or not target_dir.is_dir():
+            return None
+        meta_file = target_dir / "skin.json"
+        bg_file = _find_skin_bg_file(target_dir)
+        if not meta_file.is_file() or bg_file is None:
+            return None
+        meta = _normalize_skin_meta(json.loads(meta_file.read_text(encoding="utf-8")), fallback_name=safe_id)
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("skin.json", json.dumps(meta, ensure_ascii=False))
         zf.writestr(bg_file.name, bg_file.read_bytes())
     safe_download = re.sub(r'[\\/:*?"<>|]+', "_", meta["name"]).strip() or safe_id
-    return f"{safe_download}.mvskin", buf.getvalue()
+    return f"{safe_download}{SKIN_FILE_EXT}", buf.getvalue()
 
 
 def load_ui_preferences(prefs_path: Path, wallpapers_dir: Path, skins_dir: Path | None = None) -> dict[str, Any]:

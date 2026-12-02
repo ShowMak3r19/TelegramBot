@@ -458,7 +458,7 @@ class AdminServer:
                         skins_dir = resolve_skins_dir(app)
                         imported = import_mvskin_base64(
                             skins_dir,
-                            str(body.get("filename") or "skin.mvskin"),
+                            str(body.get("filename") or "skin.tgskin"),
                             str(body.get("data_b64") or ""),
                         )
                         self._json({"ok": True, **imported})
@@ -616,7 +616,7 @@ class AdminServer:
                 self.send_header("Content-Type", "application/zip")
                 self.send_header(
                     "Content-Disposition",
-                    f"attachment; filename=\"skin.mvskin\"; filename*=UTF-8''{encoded_name}",
+                    f"attachment; filename=\"skin.tgskin\"; filename*=UTF-8''{encoded_name}",
                 )
                 self.send_header("Content-Length", str(len(payload)))
                 self.send_header("X-Content-Type-Options", "nosniff")
