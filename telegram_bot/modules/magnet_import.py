@@ -185,7 +185,8 @@ class MagnetImportModule:
         name = document_name(message)
         if not getattr(message, "document", None) or not name or not self._name_matches(name):
             return HandlerResult.ignored(self.card.id)
-        if not await self._sender_matches(message):
+        is_broadcast = _is_broadcast_channel_message(message, event)
+        if not is_broadcast and not await self._sender_matches(message):
             return HandlerResult.ignored(self.card.id)
 
         key = f"{chat_id}:{getattr(message, 'id', '')}"
@@ -207,13 +208,13 @@ class MagnetImportModule:
             return HandlerResult.failed(self.card.id, "Telegram client cannot download files")
 
         self._in_progress.add(key)
-        task = asyncio.create_task(self._process(client, message, key, name))
+        task = asyncio.create_task(self._process(client, message, key, name, skip_reply=is_broadcast))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         logger.info("Magnet import queued: chat_id=%s message_id=%s file=%s size=%s", chat_id, message.id, name, size)
         return HandlerResult.handled(self.card.id, "magnet import queued", {"file": name, "size": size})
 
-    async def _process(self, client: Any, message: Any, key: str, name: str) -> None:
+    async def _process(self, client: Any, message: Any, key: str, name: str, *, skip_reply: bool = False) -> None:
         chat_part = safe_filename_component(str(getattr(message, "chat_id", "")), fallback="chat")
         dest = self._download_dir() / f"{chat_part}_{message.id}_{secrets.token_hex(4)}_{_safe_name(name)}"
         clean = dest.with_name(dest.name + ".clean.csv")
@@ -262,8 +263,18 @@ class MagnetImportModule:
                 finally:
                     _remove_temp_files(dest, dest.with_name(dest.name + ".part"), clean)
 
-            if self.config.reply_text.strip():
-                await client.send_message(message.chat_id, self.config.reply_text, reply_to=message.id)
+            if self.config.reply_text.strip() and not skip_reply:
+                try:
+                    await client.send_message(message.chat_id, self.config.reply_text, reply_to=message.id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning(
+                        "Magnet import succeeded for %s, but failed to send reply in chat %s",
+                        name,
+                        getattr(message, "chat_id", ""),
+                        exc_info=True,
+                    )
         except asyncio.CancelledError:
             self._set_last(name, "cancelled", "服务停止，任务已取消")
             raise
@@ -563,6 +574,21 @@ async def _refetch(client: Any, message: Any) -> Any:
 def _safe_name(name: str) -> str:
     cleaned = re.sub(r"[^\w.\-]+", "_", name).strip("._")
     return cleaned[:120] or "data.csv"
+
+
+def _is_broadcast_channel_message(message: Any, event: Any = None) -> bool:
+    """判断消息是否来自广播频道（非超级群），频道帖子按频道监听放行且不自动回复。"""
+    if bool(getattr(message, "post", False)):
+        return True
+    for source in (message, event):
+        if source is None:
+            continue
+        chat = getattr(source, "chat", None)
+        if chat is not None and bool(getattr(chat, "broadcast", False)) and not bool(getattr(chat, "megagroup", False)):
+            return True
+        if getattr(source, "is_channel", False) and getattr(source, "is_group", None) is False:
+            return True
+    return False
 
 
 def _remove_temp_files(*paths: Path) -> None:

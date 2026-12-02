@@ -91,7 +91,7 @@
                 <span id="sidebarTgDot" class="pulse-dot" aria-hidden="true"></span>
                 <span id="sidebarTgState">连接中</span>
               </button>
-              <span id="topbarVersion" class="topbar-meta-pill topbar-version-pill" title="当前版本">v1.2.1</span>
+              <span id="topbarVersion" class="topbar-meta-pill topbar-version-pill" title="当前版本">v1.2.2</span>
               <div class="service-cluster">
                 <span id="serviceState" class="status-pill">启动中</span>
                 <div id="serviceMenu" class="service-menu">
@@ -1076,12 +1076,12 @@
                 <section class="section-card tab-pane active" data-tab-group="magnetImport" data-tab-pane="magnet-csv">
                   <div class="section-head">
                     <div>
-                      <h3>群聊 CSV 监听与 MagnetBoard 连接</h3>
-                      <p class="hint">监听指定群里指定用户发送的 CSV 数据文件，分块下载后导入 MagnetBoard「数据交换中心」，成功后回复原消息并删除临时文件。</p>
+                      <h3>群聊 / 频道 CSV 监听与 MagnetBoard 连接</h3>
+                      <p class="hint">监听指定群内指定用户（或指定广播频道）发送的 CSV 数据文件，分块下载后导入 MagnetBoard「数据交换中心」；群聊成功后回复原消息，广播频道自动跳过回复并删除临时文件。</p>
                     </div>
                   </div>
                   <div class="setting-form form-grid cols-3">
-                    <label class="field"><span>监听群 ID（每行一个）</span><textarea name="watch_chats" rows="2" class="mono-input" placeholder="-1000000000002"></textarea></label>
+                    <label class="field"><span>监听群 / 频道 ID（每行一个）</span><textarea name="watch_chats" rows="2" class="mono-input" placeholder="-1000000000002"></textarea></label>
                     <label class="field"><span>发送者用户名（每行一个，不带 @）</span><textarea name="sender_usernames" rows="2" class="mono-input" placeholder="example_sender"></textarea></label>
                     <label class="field"><span>发送者用户 ID（可选，每行一个）</span><textarea name="sender_ids" rows="2" class="mono-input"></textarea></label>
                     <label class="field"><span>文件名正则</span><input name="file_name_pattern" type="text" class="mono-input" placeholder="^x1080x.*\.csv$" /></label>

@@ -647,3 +647,70 @@ def test_import_posts_csv_sync_uses_query_params_and_posts_endpoint(tmp_path: Pa
     assert recorded[1]["url"] == "http://127.0.0.1:8022/api/posts/import"
     assert recorded[1]["params"] == {"merge_strategy": "add", "validate_data": "true"}
     assert recorded[1]["has_file"] is True
+
+
+def test_broadcast_channel_csv_imports_without_sender_match_or_reply(tmp_path: Path) -> None:
+    channel_id = -1009998887776
+    importer = FakeImporter()
+    module = make_module(tmp_path, importer, watch_chats=[str(CHAT_ID), str(channel_id)])
+    client = FakeClient()
+
+    # 广播频道帖子：sender_id 为频道自身 ID、无用户名，应正常导入且不向频道发回复
+    post_msg = SimpleNamespace(
+        id=11,
+        chat_id=channel_id,
+        sender_id=channel_id,
+        sender=SimpleNamespace(username=""),
+        post=True,
+        document=SimpleNamespace(size=len(CONTENT)),
+        file=SimpleNamespace(name="x1080x_all_2026-12-02.csv", size=len(CONTENT)),
+    )
+    assert asyncio.run(_dispatch(module, post_msg, client)).status == "handled"
+    assert len(importer.calls) == 1
+    assert client.sent == []
+    assert module.card.metrics["last"]["status"] == "imported"
+    assert module.card.metrics["imported"] == 1
+
+    # 仅通过 chat.broadcast=True 识别的广播频道同样放行并跳过回复；不匹配文件名仍忽略
+    bad_name_msg = SimpleNamespace(
+        id=12,
+        chat_id=channel_id,
+        sender_id=channel_id,
+        sender=None,
+        chat=SimpleNamespace(broadcast=True, megagroup=False),
+        document=SimpleNamespace(size=len(CONTENT)),
+        file=SimpleNamespace(name="notes.csv", size=len(CONTENT)),
+    )
+    assert asyncio.run(_dispatch(module, bad_name_msg, client)).status == "ignored"
+    assert len(importer.calls) == 1
+
+    chat_broadcast_msg = SimpleNamespace(
+        id=13,
+        chat_id=channel_id,
+        sender_id=channel_id,
+        sender=None,
+        chat=SimpleNamespace(broadcast=True, megagroup=False),
+        document=SimpleNamespace(size=len(CONTENT)),
+        file=SimpleNamespace(name="x1080x_incremental_2026-12-02.csv", size=len(CONTENT)),
+    )
+    assert asyncio.run(_dispatch(module, chat_broadcast_msg, client)).status == "handled"
+    assert len(importer.calls) == 2
+    assert client.sent == []
+
+
+def test_reply_failure_does_not_mark_completed_import_as_failed(tmp_path: Path) -> None:
+    class FailingReplyClient(FakeClient):
+        async def send_message(self, chat_id: int, text: str, **kwargs: object) -> None:
+            raise PermissionError("chat write forbidden")
+
+    importer = FakeImporter()
+    module = make_module(tmp_path, importer)
+    client = FailingReplyClient()
+
+    result = asyncio.run(_dispatch(module, make_message(message_id=88), client))
+
+    assert result.status == "handled"
+    assert len(importer.calls) == 1
+    assert module.card.metrics["imported"] == 1
+    assert module.card.metrics["last"]["status"] == "imported"
+    assert list((tmp_path / "runtime/tmp/magnet_import").iterdir()) == []
