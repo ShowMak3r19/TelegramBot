@@ -91,7 +91,7 @@
                 <span id="sidebarTgDot" class="pulse-dot" aria-hidden="true"></span>
                 <span id="sidebarTgState">连接中</span>
               </button>
-              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.4.0，点击查看更新日志" aria-haspopup="dialog">v1.4.0</button>
+              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.4.1，点击查看更新日志" aria-haspopup="dialog">v1.4.1</button>
               <div class="service-cluster">
                 <span id="serviceState" class="status-pill">启动中</span>
                 <div id="serviceMenu" class="service-menu">
@@ -1025,6 +1025,7 @@
                     <label class="field"><span>文件大小上限（MB）</span><input name="max_file_size_mb" type="number" min="1" max="4096" step="1" /></label>
                     <label class="field"><span>下载重试次数</span><input name="download_retries" type="number" min="1" max="20" step="1" /></label>
                     <label class="field span-all"><span>MagnetBoard 地址</span><input name="api_base_url" type="text" class="mono-input" placeholder="http://127.0.0.1:8022" /></label>
+                    <label class="field span-all"><span>momo 网页访问地址（可选，留空复用上方地址，供外网浏览器直达影片页）</span><input name="web_base_url" type="text" class="mono-input" placeholder="https://momo.example.com" /></label>
                     <label class="field"><span>MagnetBoard 用户名</span><input name="api_username" type="text" autocomplete="off" placeholder="admin" /></label>
                     <label class="field secret-field"><span>MagnetBoard 密码</span><span class="secret-input"><input name="api_password" type="password" autocomplete="new-password" data-secret-input placeholder="留空则不修改" /><button type="button" class="secret-toggle" data-secret-toggle aria-pressed="false">显示</button></span></label>
                     <label class="field"><span>导入超时（秒）</span><input name="import_timeout_seconds" type="number" min="30" max="7200" step="30" /></label>
@@ -1043,6 +1044,7 @@
                       <p class="hint">监听频道帖子，按番号提取 ed2k/磁力链接并自动补封面导入。</p>
                     </div>
                     <div class="module-actions">
+                      <button id="magnetChannelHistoryBtn" type="button">监控记录</button>
                       <button id="magnetChannelFullScan" type="button">全量提取频道</button>
                       <button id="magnetChannelRebuild" type="button" class="danger">删除并重建频道记录</button>
                     </div>
@@ -2346,6 +2348,51 @@
       </div>
     </div>
 
+    <!-- Magnet Channel Monitor History Modal -->
+    <div id="magnetChannelHistoryDialog" class="glass-dialog-wrap hidden" role="dialog" aria-modal="true" aria-labelledby="magnetChannelHistoryTitle">
+      <div class="glass-dialog-backdrop" data-close-magnet-channel-history></div>
+      <div class="glass-dialog magnet-history-dialog">
+        <header class="glass-dialog-head">
+          <div class="glass-dialog-title">
+            <span class="nav-ico dialog-ico" data-icon="rex_widget_sync"></span>
+            <div>
+              <h2 id="magnetChannelHistoryTitle">频道监控记录</h2>
+              <p id="magnetChannelHistorySubtitle">频道帖子实时监听、补漏提取与历史导入明细 · 点击条目直达 momo 搜索</p>
+            </div>
+          </div>
+          <button type="button" class="icon-btn dialog-close-btn" data-close-magnet-channel-history aria-label="关闭监控记录">✕</button>
+        </header>
+        <div class="glass-dialog-body">
+          <div class="magnet-history-toolbar">
+            <div class="segmented-bar compact" id="magnetChannelHistoryFilter" role="tablist" aria-label="监控记录状态筛选">
+              <button type="button" class="seg-btn active" data-channel-history-status="all">全部</button>
+              <button type="button" class="seg-btn" data-channel-history-status="imported">成功</button>
+              <button type="button" class="seg-btn" data-channel-history-status="skipped">跳过</button>
+              <button type="button" class="seg-btn" data-channel-history-status="failed">失败</button>
+            </div>
+            <div class="magnet-history-toolbar-right">
+              <div class="search-input-wrap compact">
+                <span class="nav-ico" data-icon="search"></span>
+                <input id="magnetChannelHistorySearch" type="search" placeholder="搜索番号、标题、消息 ID 或详情…" autocomplete="off" />
+              </div>
+              <button id="magnetChannelHistoryRefresh" type="button" class="ghost-btn compact-btn" title="刷新最新监控记录">
+                <span class="nav-ico mini-ico" data-icon="refresh"></span>
+                <span>刷新</span>
+              </button>
+            </div>
+          </div>
+          <div id="magnetChannelHistoryMeta" class="magnet-history-meta"></div>
+          <div id="magnetChannelHistoryList" class="magnet-history-list"></div>
+        </div>
+        <footer class="glass-dialog-foot">
+          <span id="magnetChannelHistoryFootHint" class="hint">按时间倒序保留最近 200 条频道监控记录；点击条目直达 momo 搜索相关影片。</span>
+          <div class="transfer-foot-actions">
+            <button type="button" class="primary" data-close-magnet-channel-history>关闭</button>
+          </div>
+        </footer>
+      </div>
+    </div>
+
     <!-- Version Changelog Modal -->
     <div id="changelogDialog" class="glass-dialog-wrap hidden" role="dialog" aria-modal="true" aria-labelledby="changelogDialogTitle">
       <div class="glass-dialog-backdrop" data-close-changelog></div>
@@ -2356,7 +2403,7 @@
             <div>
               <div class="changelog-head-row">
                 <h2 id="changelogDialogTitle">版本更新日志</h2>
-                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.4.0</span>
+                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.4.1</span>
               </div>
               <p id="changelogDialogSubtitle">记录 Telebot 各版本的功能更新、问题修复与架构演进</p>
             </div>

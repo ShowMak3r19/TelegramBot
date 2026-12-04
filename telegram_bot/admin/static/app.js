@@ -318,6 +318,7 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
     if (typeof closeNotifyPanel === "function" && closeNotifyPanel()) return;
     if (typeof closeChangelogDialog === "function" && closeChangelogDialog()) return;
+    if (typeof closeMagnetChannelHistoryDialog === "function" && closeMagnetChannelHistoryDialog()) return;
     if (typeof closeMagnetImportHistoryDialog === "function" && closeMagnetImportHistoryDialog()) return;
     if (window.uiStudio?.handleEscape?.()) return;
     closeServiceMenu();
@@ -753,7 +754,7 @@ function renderDashboardKpis(data) {
   renderTelegramAccountRuntime(tg);
   window.uiStudio?.onSettingsUpdated?.(tg.monitored_groups || []);
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.4.0";
+    const versionText = project.version ? `v${project.version}` : "v1.4.1";
     topbarVersion.textContent = versionText;
     topbarVersion.title = `${project.name || "Telebot"} ${versionText} · 点击查看更新日志`;
     topbarVersion.setAttribute("aria-label", `当前版本 ${versionText}，点击查看更新日志`);
@@ -1958,6 +1959,7 @@ function fillMagnetImportSettings(module, notice = "") {
   setFormValue(form, "max_file_size_mb", config.max_file_size_mb ?? 2048);
   setFormValue(form, "download_retries", config.download_retries ?? 5);
   setFormValue(form, "api_base_url", config.api_base_url || "");
+  setFormValue(form, "web_base_url", config.web_base_url || "");
   setFormValue(form, "api_username", config.api_username || "");
   setFormValue(form, "api_password", "");
   resetSecretInput(form.elements.api_password);
@@ -2034,6 +2036,9 @@ function fillMagnetImportSettings(module, notice = "") {
   if (!document.getElementById("magnetImportHistoryDialog")?.classList.contains("hidden")) {
     renderMagnetImportHistoryList();
   }
+  if (!document.getElementById("magnetChannelHistoryDialog")?.classList.contains("hidden")) {
+    renderMagnetChannelHistoryList();
+  }
 }
 
 function collectMagnetImportSettings() {
@@ -2046,6 +2051,7 @@ function collectMagnetImportSettings() {
     max_file_size_mb: Number(form.elements.max_file_size_mb.value || 2048),
     download_retries: Number(form.elements.download_retries.value || 5),
     api_base_url: form.elements.api_base_url.value.trim(),
+    web_base_url: form.elements.web_base_url.value.trim(),
     api_username: form.elements.api_username.value.trim(),
     import_timeout_seconds: Number(form.elements.import_timeout_seconds.value || 1800),
     update_existing: form.elements.update_existing.checked,
@@ -2167,6 +2173,7 @@ function syncMagnetHistoryScrollLock() {
     notifySheetOpen ||
     !document.getElementById("changelogDialog")?.classList.contains("hidden") ||
     !document.getElementById("magnetImportHistoryDialog")?.classList.contains("hidden") ||
+    !document.getElementById("magnetChannelHistoryDialog")?.classList.contains("hidden") ||
     !document.getElementById("moduleExportDialog")?.classList.contains("hidden") ||
     !document.getElementById("moduleImportDialog")?.classList.contains("hidden") ||
     !document.getElementById("appearanceModal")?.classList.contains("hidden") ||
@@ -2425,6 +2432,332 @@ document.getElementById("magnetImportHistorySearch")?.addEventListener("input", 
 });
 document.getElementById("magnetImportHistoryRefresh")?.addEventListener("click", () => {
   void refreshMagnetImportHistory(false);
+});
+
+const MAGNET_CHANNEL_MODE_LABELS = {
+  live: "实时监听",
+  catchup: "启动补漏",
+  full: "全量提取",
+  rebuild: "全量重建",
+  backfill: "momo 历史",
+};
+
+const magnetChannelHistoryState = {
+  status: "all",
+  query: "",
+  loading: false,
+  syncing: false,
+};
+
+function normalizeSafeHttpUrl(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return "";
+  try {
+    const parsed = new URL(text);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    return parsed.href;
+  } catch (_err) {
+    return "";
+  }
+}
+
+function buildMomoMovieSearchUrl(config, item) {
+  const rawBase = String(config?.web_base_url || config?.api_base_url || "").trim().replace(/\/+$/, "");
+  const safeBase = normalizeSafeHttpUrl(rawBase);
+  if (!safeBase) return "";
+  const keyword = String(item?.code || item?.title || "").trim();
+  if (!keyword) return "";
+  const baseNoSlash = safeBase.replace(/\/+$/, "");
+  return `${baseNoSlash}/data?search=${encodeURIComponent(keyword)}`;
+}
+
+function renderMagnetChannelHistoryList() {
+  const listEl = document.getElementById("magnetChannelHistoryList");
+  const metaEl = document.getElementById("magnetChannelHistoryMeta");
+  const footEl = document.getElementById("magnetChannelHistoryFootHint");
+  if (!listEl || !metaEl) return;
+
+  const module = findModule("magnet_import");
+  const config = module?.config || {};
+  const channel = module?.metrics?.channel || {};
+  const history = Array.isArray(channel.history) ? channel.history : [];
+  const last = channel.last || {};
+  const totalImported = Number(channel.imported || 0);
+  const lastMessageId = Number(channel.last_message_id || 0);
+
+  let okCount = 0;
+  let skipCount = 0;
+  let failCount = 0;
+  history.forEach((item) => {
+    if (item.status === "imported") okCount += 1;
+    else if (item.status === "skipped") skipCount += 1;
+    else if (item.status === "failed" || item.status === "cancelled") failCount += 1;
+  });
+
+  const q = magnetChannelHistoryState.query.trim().toLowerCase();
+  const filtered = history.filter((item) => {
+    const st = String(item.status || "");
+    if (magnetChannelHistoryState.status === "imported" && st !== "imported") return false;
+    if (magnetChannelHistoryState.status === "skipped" && st !== "skipped") return false;
+    if (magnetChannelHistoryState.status === "failed" && st !== "failed" && st !== "cancelled") return false;
+    if (!q) return true;
+    const modeLabel = MAGNET_CHANNEL_MODE_LABELS[item.mode] || item.mode || "";
+    const msgTag = item.message_id ? `#${item.message_id}` : "";
+    const hay = [
+      item.code,
+      item.title,
+      item.at,
+      item.detail,
+      item.size,
+      item.url,
+      msgTag,
+      modeLabel,
+      MAGNET_IMPORT_STATUS[st] || st,
+    ]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    return hay.includes(q);
+  });
+
+  metaEl.innerHTML = `
+    <span class="tag enabled">频道累计新增 ${totalImported} 条</span>
+    <span class="tag">已处理到 #${lastMessageId}</span>
+    <span class="tag">已记录 ${history.length} 条</span>
+    ${okCount ? `<span class="tag">成功 ${okCount}</span>` : ""}
+    ${skipCount ? `<span class="tag">跳过 ${skipCount}</span>` : ""}
+    ${failCount ? `<span class="tag disabled">失败 ${failCount}</span>` : ""}
+    ${q || magnetChannelHistoryState.status !== "all" ? `<span class="tag">当前显示 ${filtered.length} 条</span>` : ""}
+  `;
+
+  if (footEl) {
+    if (magnetChannelHistoryState.syncing) {
+      footEl.textContent = "正在从 momo 回填历史频道导入记录，请稍候…";
+    } else if (magnetChannelHistoryState.loading) {
+      footEl.textContent = "正在从服务端同步最新监控记录…";
+    } else {
+      const targetBase = String(config.web_base_url || config.api_base_url || "").trim();
+      footEl.textContent = targetBase
+        ? "按时间倒序保留最近 200 条频道监控记录；点击条目直达 momo 搜索相关影片（需在浏览器登录 momo）。"
+        : "按时间倒序保留最近 200 条频道监控记录；配置 MagnetBoard / momo 地址后可点击直达影片页。";
+    }
+  }
+
+  const activeBanner = channel.scanning
+    ? `
+      <div class="magnet-history-active-banner">
+        <span class="magnet-history-badge accent">${escapeHtml(MAGNET_IMPORT_STATUS[last.status] || "扫描中")}</span>
+        <strong class="magnet-history-file">${escapeHtml(last.detail || "频道扫描进行中…")}</strong>
+        <span class="magnet-history-time">${escapeHtml(last.at || "")}</span>
+      </div>
+    `
+    : "";
+
+  if (!filtered.length) {
+    let emptyMsg = "暂无频道监控记录。启用频道来源后，实时监听与补漏导入的影片会显示在这里。";
+    if (magnetChannelHistoryState.syncing) {
+      emptyMsg = "正在从 momo 自动回填历史频道记录…";
+    } else if (history.length) {
+      emptyMsg = "没有符合当前筛选条件的监控记录。";
+    }
+    listEl.innerHTML = `${activeBanner}<div class="empty-state">${escapeHtml(emptyMsg)}</div>`;
+    return;
+  }
+
+  const rowsHtml = filtered
+    .map((item) => {
+      const status = String(item.status || "");
+      const statusLabel = MAGNET_IMPORT_STATUS[status] || status || "未知";
+      const tone = magnetHistoryStatusTone(status);
+      const code = String(item.code || "").trim();
+      const rawTitle = String(item.title || "").trim();
+      const msgId = item.message_id ? `#${item.message_id}` : "";
+      let displayTitle = rawTitle;
+      if (code && rawTitle) {
+        if (rawTitle.toUpperCase() === code.toUpperCase()) {
+          displayTitle = "";
+        } else {
+          const stripped = rawTitle.replace(new RegExp(`^${escapeRegExp(code)}[\\s:：·\\-]+`, "i"), "").trim();
+          if (stripped) displayTitle = stripped;
+        }
+      }
+      if (!displayTitle && !code) {
+        displayTitle = msgId ? `频道消息 ${msgId}` : "未命名帖子";
+      }
+      const at = String(item.at || "-");
+      const modeLabel = MAGNET_CHANNEL_MODE_LABELS[item.mode] || "频道监控";
+      const sizeText = String(item.size || "").trim();
+      const detail = String(item.detail || "").trim();
+      const momoUrl = buildMomoMovieSearchUrl(config, item);
+      const tgUrl = normalizeSafeHttpUrl(item.url);
+      const clickableAttrs = momoUrl
+        ? ` data-momo-url="${escapeAttr(momoUrl)}" tabindex="0" role="link" title="点击前往 momo 搜索 ${escapeAttr(code || rawTitle)}"`
+        : "";
+      const actionsHtml =
+        momoUrl || tgUrl
+          ? `
+            <div class="magnet-channel-actions">
+              <span class="magnet-channel-hint">${momoUrl ? "点击卡片直达 momo 搜索该影片" : ""}</span>
+              <div class="magnet-channel-action-btns">
+                ${
+                  momoUrl
+                    ? `<a class="magnet-channel-link is-primary" href="${escapeAttr(momoUrl)}" target="_blank" rel="noopener noreferrer" data-channel-ext-link>在 momo 查看 ↗</a>`
+                    : ""
+                }
+                ${
+                  tgUrl
+                    ? `<a class="magnet-channel-link" href="${escapeAttr(tgUrl)}" target="_blank" rel="noopener noreferrer" data-channel-ext-link>Telegram 原帖 ↗</a>`
+                    : ""
+                }
+              </div>
+            </div>
+          `
+          : "";
+      return `
+        <article class="magnet-history-item${momoUrl ? " is-clickable" : ""}"${clickableAttrs}>
+          <div class="magnet-history-head">
+            <div class="magnet-history-title-wrap">
+              <span class="magnet-history-badge ${tone}">${escapeHtml(statusLabel)}</span>
+              ${code ? `<span class="magnet-channel-code">${escapeHtml(code)}</span>` : ""}
+              ${displayTitle ? `<strong class="magnet-history-file magnet-history-title-text" title="${escapeAttr(rawTitle || displayTitle)}">${escapeHtml(displayTitle)}</strong>` : ""}
+            </div>
+            <time class="magnet-history-time">${escapeHtml(at)}</time>
+          </div>
+          <div class="magnet-history-sub">
+            <span class="magnet-history-chip">${escapeHtml(modeLabel)}</span>
+            ${msgId ? `<span class="magnet-history-chip mono">${escapeHtml(msgId)}</span>` : ""}
+            ${sizeText ? `<span class="magnet-history-chip mono">${escapeHtml(sizeText)}</span>` : ""}
+            ${item.is_uncensored ? `<span class="magnet-history-chip accent">无码破解</span>` : ""}
+          </div>
+          ${detail ? `<p class="magnet-history-detail ${tone === "err" ? "is-error" : ""}">${escapeHtml(detail)}</p>` : ""}
+          ${actionsHtml}
+        </article>
+      `;
+    })
+    .join("");
+
+  listEl.innerHTML = `${activeBanner}${rowsHtml}`;
+}
+
+function applyMagnetModuleSnapshot(updated) {
+  if (!updated || updated.id !== "magnet_import") return;
+  const idx = state.modules.findIndex((item) => item.id === "magnet_import");
+  if (idx >= 0) state.modules[idx] = updated;
+  else state.modules.push(updated);
+  if (document.getElementById("moduleMagnetImport")?.classList.contains("active")) {
+    fillMagnetImportSettings(updated);
+  }
+}
+
+async function refreshMagnetChannelHistory(silent = false) {
+  const refreshBtn = document.getElementById("magnetChannelHistoryRefresh");
+  magnetChannelHistoryState.loading = true;
+  if (refreshBtn) refreshBtn.disabled = true;
+  renderMagnetChannelHistoryList();
+  try {
+    const updated = await getJson("/api/modules/magnet_import");
+    applyMagnetModuleSnapshot(updated);
+    const channel = updated?.metrics?.channel || {};
+    const cfg = updated?.config || {};
+    const emptyHistory = !Array.isArray(channel.history) || channel.history.length === 0;
+    const canAutoBackfill =
+      emptyHistory &&
+      !channel.history_backfilled &&
+      Boolean(cfg.has_api_password) &&
+      Boolean(cfg.channel_source_site) &&
+      Boolean(cfg.channel_url_prefix);
+    if (canAutoBackfill && !magnetChannelHistoryState.syncing) {
+      magnetChannelHistoryState.syncing = true;
+      renderMagnetChannelHistoryList();
+      try {
+        const synced = await postJson("/api/modules/magnet_import/channel-history/sync", { force: false });
+        if (synced?.module) applyMagnetModuleSnapshot(synced.module);
+        const added = Number(synced?.result?.added || 0);
+        if (added > 0) {
+          showToast(`已从 momo 自动回填 ${added} 条历史频道记录`, "success");
+        }
+      } catch (syncErr) {
+        if (!silent) showToast(`回填历史频道记录失败：${syncErr.message}`, "error");
+      } finally {
+        magnetChannelHistoryState.syncing = false;
+      }
+    }
+  } catch (error) {
+    if (!silent) showToast(`刷新监控记录失败：${error.message}`, "error");
+  } finally {
+    magnetChannelHistoryState.loading = false;
+    if (refreshBtn) refreshBtn.disabled = false;
+    renderMagnetChannelHistoryList();
+  }
+}
+
+function openMagnetChannelHistoryDialog() {
+  const dialog = document.getElementById("magnetChannelHistoryDialog");
+  if (!dialog) return;
+  magnetChannelHistoryState.status = "all";
+  magnetChannelHistoryState.query = "";
+  const searchInput = document.getElementById("magnetChannelHistorySearch");
+  if (searchInput) searchInput.value = "";
+  document.querySelectorAll("#magnetChannelHistoryFilter .seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.channelHistoryStatus === "all");
+  });
+  dialog.classList.remove("hidden");
+  const body = dialog.querySelector(".glass-dialog-body");
+  if (body) body.scrollTop = 0;
+  syncMagnetHistoryScrollLock();
+  renderMagnetChannelHistoryList();
+  void refreshMagnetChannelHistory(true);
+}
+
+function closeMagnetChannelHistoryDialog() {
+  const dialog = document.getElementById("magnetChannelHistoryDialog");
+  if (!dialog || dialog.classList.contains("hidden")) return false;
+  dialog.classList.add("hidden");
+  syncMagnetHistoryScrollLock();
+  return true;
+}
+
+function openChannelHistoryMomoTarget(card) {
+  const target = normalizeSafeHttpUrl(card?.dataset?.momoUrl || "");
+  if (!target) return;
+  window.open(target, "_blank", "noopener,noreferrer");
+}
+
+document.getElementById("magnetChannelHistoryBtn")?.addEventListener("click", openMagnetChannelHistoryDialog);
+document.querySelectorAll("[data-close-magnet-channel-history]").forEach((el) => {
+  el.addEventListener("click", () => closeMagnetChannelHistoryDialog());
+});
+document.getElementById("magnetChannelHistoryFilter")?.addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-channel-history-status]");
+  if (!btn) return;
+  magnetChannelHistoryState.status = btn.dataset.channelHistoryStatus || "all";
+  document.querySelectorAll("#magnetChannelHistoryFilter .seg-btn").forEach((item) => {
+    item.classList.toggle("active", item === btn);
+  });
+  renderMagnetChannelHistoryList();
+});
+document.getElementById("magnetChannelHistorySearch")?.addEventListener("input", (event) => {
+  magnetChannelHistoryState.query = event.currentTarget.value || "";
+  renderMagnetChannelHistoryList();
+});
+document.getElementById("magnetChannelHistoryRefresh")?.addEventListener("click", () => {
+  void refreshMagnetChannelHistory(false);
+});
+document.getElementById("magnetChannelHistoryList")?.addEventListener("click", (event) => {
+  if (event.target.closest("a, button")) return;
+  const selectedText = window.getSelection?.()?.toString?.().trim();
+  if (selectedText) return;
+  const card = event.target.closest(".magnet-history-item[data-momo-url]");
+  if (!card) return;
+  openChannelHistoryMomoTarget(card);
+});
+document.getElementById("magnetChannelHistoryList")?.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" && event.key !== " ") return;
+  if (event.target.closest("a, button")) return;
+  const card = event.target.closest(".magnet-history-item[data-momo-url]");
+  if (!card) return;
+  event.preventDefault();
+  openChannelHistoryMomoTarget(card);
 });
 
 const changelogState = {
@@ -5948,6 +6281,7 @@ function initModuleTransfer() {
       !importDialog.classList.contains("hidden") ||
       !document.getElementById("changelogDialog")?.classList.contains("hidden") ||
       !document.getElementById("magnetImportHistoryDialog")?.classList.contains("hidden") ||
+      !document.getElementById("magnetChannelHistoryDialog")?.classList.contains("hidden") ||
       !document.getElementById("appearanceModal")?.classList.contains("hidden") ||
       Boolean(document.querySelector(".is-modal-open"));
     document.documentElement.classList.toggle("modal-open-body", anyOpen);

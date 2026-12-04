@@ -143,6 +143,16 @@ class MagnetImportModule:
         self._refresh_metrics()
         return result
 
+    async def sync_channel_history(self, *, force: bool = False) -> dict[str, Any]:
+        """按当前频道来源从 MagnetBoard 回填最近已导入记录（默认仅在本地记录为空时拉取）。"""
+        try:
+            result = await self.channel.sync_history(force=force)
+        except Exception as exc:
+            logger.warning("Channel magnet history sync failed: %s", exc)
+            result = {"status": "failed", "detail": str(exc)[:200]}
+        self._refresh_metrics()
+        return result
+
     async def start(self) -> None:
         self._clean_download_dir()
         self._running = True
@@ -555,6 +565,7 @@ class MagnetImportModule:
             or self.config.channel_url_prefix != prev_url_prefix
         ):
             self.channel.reset_index()
+            self.channel.reset_history_backfill_flag()
         self._sync_card_config()
         if self._running and self.config.channel_enabled and not was_enabled:
             self.channel.schedule_scan(full=False)

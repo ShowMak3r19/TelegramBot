@@ -547,6 +547,12 @@ class TelegramBotApplication:
             return {"status": "failed", "detail": "模块不可用"}
         return asyncio.run_coroutine_threadsafe(module.run_channel_export(), self.loop).result(timeout=600)
 
+    def sync_magnet_channel_history(self, *, force: bool = False) -> dict[str, Any]:
+        module = self.modules.get("magnet_import")
+        if not self.loop or module is None or not hasattr(module, "sync_channel_history"):
+            return {"status": "failed", "detail": "模块不可用"}
+        return asyncio.run_coroutine_threadsafe(module.sync_channel_history(force=force), self.loop).result(timeout=120)
+
     def update_settings(self, values: dict[str, Any]) -> dict[str, Any]:
         def _apply() -> tuple[bool, bool]:
             tg_cfg = self.config.telegram

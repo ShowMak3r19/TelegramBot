@@ -446,6 +446,38 @@ def test_topbar_notification_center_and_mobile_priority_controls() -> None:
     assert ".notify-sheet-handle" in styles_css
 
 
+def test_magnet_channel_history_button_modal_and_momo_link_present() -> None:
+    admin_static = ROOT / "telegram_bot" / "admin" / "static"
+    index_html = (admin_static / "index.html").read_text(encoding="utf-8")
+    app_js = (admin_static / "app.js").read_text(encoding="utf-8")
+    ui_studio = (admin_static / "ui_studio.js").read_text(encoding="utf-8")
+    styles_css = (admin_static / "styles.css").read_text(encoding="utf-8")
+
+    for dom_id in (
+        "magnetChannelHistoryBtn",
+        "magnetChannelHistoryDialog",
+        "magnetChannelHistoryFilter",
+        "magnetChannelHistorySearch",
+        "magnetChannelHistoryRefresh",
+        "magnetChannelHistoryMeta",
+        "magnetChannelHistoryList",
+    ):
+        assert f'id="{dom_id}"' in index_html
+
+    assert 'name="web_base_url"' in index_html
+    assert 'data-proxy-click="magnetChannelHistoryBtn"' in ui_studio
+    assert '"magnetChannelHistoryDialog"' in ui_studio
+    assert "openMagnetChannelHistoryDialog" in app_js
+    assert "closeMagnetChannelHistoryDialog" in app_js
+    assert "renderMagnetChannelHistoryList" in app_js
+    assert "buildMomoMovieSearchUrl" in app_js
+    assert "normalizeSafeHttpUrl" in app_js
+    assert "/data?search=" in app_js
+    assert '"/api/modules/magnet_import/channel-history/sync"' in app_js
+    assert ".magnet-channel-code" in styles_css
+    assert ".magnet-channel-link" in styles_css
+
+
 
 def test_admin_sections_are_balanced_and_panels_belong_to_views() -> None:
     from html.parser import HTMLParser

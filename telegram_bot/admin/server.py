@@ -491,6 +491,16 @@ class AdminServer:
                              "module": module.card.__dict__ if module else None},
                             status,
                         )
+                    elif parsed.path == "/api/modules/magnet_import/channel-history/sync":
+                        body = self._body_json()
+                        result = app.sync_magnet_channel_history(force=bool(body.get("force", False)))
+                        module = app.modules.get("magnet_import")
+                        status = HTTPStatus.OK if result.get("status") in {"synced", "cached"} else HTTPStatus.CONFLICT
+                        self._json(
+                            {"ok": status == HTTPStatus.OK, "result": result, "error": result.get("detail", ""),
+                             "module": module.card.__dict__ if module else None},
+                            status,
+                        )
                     elif parsed.path == "/api/ui/wallpaper":
                         body = self._body_json(max_bytes=MAX_WALLPAPER_BODY_BYTES)
                         _prefs_path, wallpapers_dir = resolve_ui_paths(app)

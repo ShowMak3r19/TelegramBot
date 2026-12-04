@@ -6869,6 +6869,99 @@ svg.ui-badge-svg .ico-line {
   color: var(--danger);
 }
 
+.magnet-history-item.is-clickable {
+  cursor: pointer;
+}
+
+.magnet-history-item.is-clickable:hover,
+.magnet-history-item.is-clickable:focus-visible {
+  border-color: var(--accent-border);
+  background: var(--surface-hover);
+  outline: none;
+}
+
+.magnet-channel-code {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.12rem 0.5rem;
+  border-radius: 0.45rem;
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.magnet-history-title-text {
+  font-family: inherit;
+  word-break: break-word;
+}
+
+.magnet-history-chip.accent {
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.magnet-channel-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  padding-top: 0.2rem;
+  border-top: 1px dashed var(--border-subtle);
+}
+
+.magnet-channel-hint {
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+.magnet-channel-action-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+.magnet-channel-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.22rem 0.6rem;
+  border-radius: 0.5rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-decoration: none;
+  color: var(--ink-secondary);
+  background: var(--surface-hover);
+  border: 1px solid var(--border);
+  transition: border-color 140ms var(--ease-out), background 140ms var(--ease-out), color 140ms var(--ease-out);
+  white-space: nowrap;
+}
+
+.magnet-channel-link:hover {
+  border-color: var(--border-strong);
+  color: var(--ink);
+  background: var(--surface-card);
+}
+
+.magnet-channel-link.is-primary {
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.magnet-channel-link.is-primary:hover {
+  filter: brightness(1.06);
+}
+
 @media (max-width: 640px) {
   .magnet-history-dialog {
     width: 100%;
@@ -6891,6 +6984,16 @@ svg.ui-badge-svg .ico-line {
 
   .magnet-history-time {
     padding-top: 0;
+  }
+
+  .magnet-channel-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .magnet-channel-action-btns {
+    margin-left: 0;
+    justify-content: flex-start;
   }
 }
 

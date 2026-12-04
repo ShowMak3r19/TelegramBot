@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 HistoryReader = Callable[..., AsyncIterator[Any]]
 _IMPORT_COLUMNS = [*CSV_COLUMNS, "forum_name"]
 _LOCAL_TZ = timezone(timedelta(hours=8))  # MagnetBoard 的 published_at 存北京时间
+_HISTORY_LIMIT = 200
 
 
 def _ensure_large_csv_field_limit() -> None:
@@ -90,7 +91,7 @@ class ChannelMagnetImporter:
             return
         if self.state.get("chat") is not None or self.state.get("last_message_id"):
             logger.warning("Channel magnet source changed to %s; resetting progress", chat)
-        for key in ("last_message_id", "pending_from", "imported"):
+        for key in ("last_message_id", "pending_from", "imported", "history", "history_backfilled"):
             self.state.pop(key, None)
         self.state["chat"] = chat
         self._hash_index = None
@@ -109,6 +110,8 @@ class ChannelMagnetImporter:
             "last_message_id": int(self.state.get("last_message_id", 0)),
             "scanning": self.scanning,
             "last": self.state.get("last") or {},
+            "history": list(self._history_entries()),
+            "history_backfilled": bool(self.state.get("history_backfilled", False)),
         }
 
     def handle(self, message: Any) -> bool:
@@ -192,23 +195,32 @@ class ChannelMagnetImporter:
                     self._advance(message_id)
                 owner = duplicates[0][1]
                 where = f"#{owner}" if owner else "库内已有记录"
-                self._set_last("skipped", f"#{message_id} {row['code'] or '无番号'} 与 {where} 文件相同，已跳过")
+                skip_detail = f"与 {where} 文件相同，已跳过"
+                self._append_history([_row_history_entry(row, status="skipped", mode="live", detail=skip_detail)])
+                self._set_last("skipped", f"#{message_id} {row['code'] or '无番号'} {skip_detail}")
                 return
             result = await self._import_rows([row], f"live_{message_id}")
             self._commit_hashes(staged)
             if not self._scanning:
                 self._advance(message_id)
-            self._set_last("imported", f"#{message_id} {row['code'] or '无番号'} · {_result_text(result)}")
+            data = _result_data(result)
+            entry_status = _single_import_status(data)
+            summary = _result_text(result)
+            self._append_history([_row_history_entry(row, status=entry_status, mode="live", detail=summary)])
+            self._set_last("imported", f"#{message_id} {row['code'] or '无番号'} · {summary}")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.exception("Channel magnet import failed for message %s", message_id)
             pending = int(self.state.get("pending_from", 0))
             self.state["pending_from"] = min(pending, message_id) if pending else message_id
-            self._set_last("failed", f"#{message_id} {str(exc)[:200]}")
+            err_detail = str(exc)[:200]
+            self._append_history([_row_history_entry(row, status="failed", mode="live", detail=err_detail)])
+            self._set_last("failed", f"#{message_id} {err_detail}")
 
     async def _scan(self, reader: HistoryReader, min_id: int, full: bool, rebuild: bool) -> None:
         label = ("全量重建" if rebuild else "全量提取") if full else "补漏"
+        mode = "rebuild" if rebuild else ("full" if full else "catchup")
         totals = {"imported_records": 0, "skipped_records": 0, "error_records": 0, "duplicate_posts": 0}
         scanned = 0
         scanned_max_id = min_id
@@ -218,6 +230,8 @@ class ChannelMagnetImporter:
             if rebuild:
                 deleted = await self._delete_existing()
                 self._hash_index = None  # 按库里剩余记录（如 AVDB）重建
+                self.state["history"] = []
+                self.state["history_backfilled"] = False
                 self._set_last("scanning", f"{label}：已删除旧记录 {deleted} 条，开始重新导入")
             else:
                 self._set_last("scanning", f"{label}开始（从消息 #{min_id} 之后）")
@@ -229,10 +243,10 @@ class ChannelMagnetImporter:
                 if row is not None:
                     batch.append(row)
                 if len(batch) >= self.config.channel_batch_size:
-                    await self._flush(batch, totals, label)
+                    await self._flush(batch, totals, label, mode)
                     batch = []
             if batch:
-                await self._flush(batch, totals, label)
+                await self._flush(batch, totals, label, mode)
             current_pending = int(self.state.get("pending_from", 0))
             if current_pending and (current_pending == pending_before or scanned_max_id >= current_pending):
                 self.state.pop("pending_from", None)
@@ -248,15 +262,43 @@ class ChannelMagnetImporter:
             self._scanning = False
             self._set_last("failed", f"{label}失败（已扫描 {scanned} 条）：{str(exc)[:200]}")
 
-    async def _flush(self, batch: list[dict[str, Any]], totals: dict[str, int], label: str) -> None:
+    async def _flush(self, batch: list[dict[str, Any]], totals: dict[str, int], label: str, mode: str) -> None:
         kept, duplicates, staged = await self._drop_duplicates(batch)
         totals["duplicate_posts"] += len(duplicates)
+        dup_owners = {int(row["id"]): owner for row, owner in duplicates}
+        kept_status = "imported"
+        kept_detail = f"{label}导入成功"
         if kept:
-            result = await self._import_rows(kept, f"scan_{kept[0]['id']}_{kept[-1]['id']}")
+            try:
+                result = await self._import_rows(kept, f"scan_{kept[0]['id']}_{kept[-1]['id']}")
+            except Exception as exc:
+                err_detail = f"{label}导入失败：{str(exc)[:160]}"
+                failed_entries = [
+                    _row_history_entry(row, status="failed", mode=mode, detail=err_detail)
+                    for row in kept[-20:]
+                ]
+                self._append_history(failed_entries)
+                raise
             self._commit_hashes(staged)
             data = _result_data(result)
             for key in ("imported_records", "skipped_records", "error_records"):
                 totals[key] += int(data.get(key) or 0)
+            kept_status, kept_detail = _batch_import_outcome(data, len(kept), label)
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        entries: list[dict[str, Any]] = []
+        for row in batch:
+            msg_id = int(row["id"])
+            if msg_id in dup_owners:
+                owner = dup_owners[msg_id]
+                where = f"#{owner}" if owner else "库内已有记录"
+                entries.append(
+                    _row_history_entry(row, status="skipped", mode=mode, detail=f"与 {where} 文件相同，已跳过", at=now)
+                )
+            else:
+                entries.append(
+                    _row_history_entry(row, status=kept_status, mode=mode, detail=kept_detail, at=now)
+                )
+        self._append_history(entries)
         self._advance(max(int(row["id"]) for row in batch))
         self._set_last("scanning", f"{label}进行中：已到消息 #{batch[-1]['id']} · {_result_text({'data': totals})}")
 
@@ -323,8 +365,51 @@ class ChannelMagnetImporter:
                     self._record_deleter, config.api_base_url, config.api_username, config.api_password, duplicate_ids
                 )
                 logger.warning("Channel magnet removed %s existing duplicate records: %s", len(duplicate_ids), duplicate_ids)
+            if not self._history_entries() and not self.state.get("history_backfilled") and (text or "").strip():
+                items = await asyncio.to_thread(
+                    extract_channel_history_from_csv,
+                    text,
+                    config.channel_source_site,
+                    config.channel_url_prefix,
+                    limit=_HISTORY_LIMIT,
+                )
+                self._apply_backfilled_history(items, False)
+                self._save_state()
             self._hash_index = index
             return index
+
+    async def sync_history(self, *, force: bool = False) -> dict[str, Any]:
+        """当本地监控记录为空（或 force=True）时，按当前频道来源从 MagnetBoard 回填最近已导入记录。"""
+        existing = self._history_entries()
+        if not force and (existing or self.state.get("history_backfilled")):
+            return {"status": "cached", "added": 0, "total": len(existing)}
+        config = self.config
+        if not config.api_username or not config.api_password:
+            raise RuntimeError("未配置 MagnetBoard 用户名/密码")
+        if not config.channel_source_site or not config.channel_url_prefix:
+            raise RuntimeError("未配置频道来源标识或消息链接前缀")
+        async with self._index_lock:
+            existing = self._history_entries()
+            if not force and (existing or self.state.get("history_backfilled")):
+                return {"status": "cached", "added": 0, "total": len(existing)}
+            text = await asyncio.to_thread(
+                self._exporter,
+                config.api_base_url,
+                config.api_username,
+                config.api_password,
+                source_site=config.channel_source_site,
+                timeout=config.import_timeout_seconds,
+            )
+            items = await asyncio.to_thread(
+                extract_channel_history_from_csv,
+                text,
+                config.channel_source_site,
+                config.channel_url_prefix,
+                limit=_HISTORY_LIMIT,
+            )
+            added = self._apply_backfilled_history(items, force)
+            self._save_state()
+            return {"status": "synced", "added": added, "total": len(self._history_entries())}
 
     async def _delete_existing(self) -> int:
         config = self.config
@@ -374,6 +459,47 @@ class ChannelMagnetImporter:
     def reset_index(self) -> None:
         self._hash_index = None
 
+    def reset_history_backfill_flag(self) -> None:
+        if not self._history_entries():
+            self.state.pop("history_backfilled", None)
+
+    def _history_entries(self) -> list[dict[str, Any]]:
+        raw = self.state.get("history")
+        if not isinstance(raw, list):
+            return []
+        return [item for item in raw if isinstance(item, dict)][:_HISTORY_LIMIT]
+
+    def _append_history(self, entries: list[dict[str, Any]], *, save: bool = False) -> None:
+        if not entries:
+            return
+        existing = self._history_entries()
+        # entries 按处理先后（通常 message_id 升序）传入，反转后置顶保证最新在最前
+        merged = [*reversed(entries), *existing]
+        self.state["history"] = merged[:_HISTORY_LIMIT]
+        if save:
+            self._save_state()
+
+    def _apply_backfilled_history(self, items: list[dict[str, Any]], force: bool) -> int:
+        existing = self._history_entries()
+        if not existing:
+            self.state["history"] = items[:_HISTORY_LIMIT]
+            self.state["history_backfilled"] = True
+            return len(self.state["history"])
+        if not force:
+            self.state["history_backfilled"] = True
+            return 0
+        seen_ids = {
+            int(item["message_id"])
+            for item in existing
+            if str(item.get("message_id") or "").isdigit()
+        }
+        extra = [item for item in items if int(item.get("message_id") or 0) not in seen_ids]
+        combined = [*existing, *extra]
+        combined.sort(key=lambda item: (int(item.get("message_id") or 0), str(item.get("at") or "")), reverse=True)
+        self.state["history"] = combined[:_HISTORY_LIMIT]
+        self.state["history_backfilled"] = True
+        return len(extra)
+
     async def _enrich(self, rows: list[dict[str, Any]]) -> None:
         """按番号补封面/图片；补图失败不影响导入。"""
         config = self.config
@@ -410,6 +536,101 @@ def _result_text(payload: dict[str, Any]) -> str:
     text = f"新增 {int(data.get('imported_records') or 0)} · 跳过 {int(data.get('skipped_records') or 0)} · 错误 {int(data.get('error_records') or 0)}"
     duplicates = int(data.get("duplicate_posts") or 0)
     return f"{text} · 重复帖 {duplicates}" if duplicates else text
+
+
+def _single_import_status(data: dict[str, Any]) -> str:
+    imported = int(data.get("imported_records") or 0)
+    skipped = int(data.get("skipped_records") or 0)
+    errors = int(data.get("error_records") or 0)
+    if imported > 0:
+        return "imported"
+    if errors > 0:
+        return "failed"
+    if skipped > 0:
+        return "skipped"
+    return "imported"
+
+
+def _batch_import_outcome(data: dict[str, Any], kept_count: int, label: str) -> tuple[str, str]:
+    imported = int(data.get("imported_records") or 0)
+    skipped = int(data.get("skipped_records") or 0)
+    errors = int(data.get("error_records") or 0)
+    summary = _result_text({"data": data})
+    if imported > 0:
+        if kept_count == 1:
+            return "imported", summary
+        if skipped > 0 or errors > 0:
+            return "imported", f"{label}批内处理（{summary}）"
+        return "imported", f"{label}导入成功"
+    if errors > 0:
+        return "failed", summary
+    if skipped > 0:
+        return "skipped", "MagnetBoard 库内已存在，已跳过" if kept_count == 1 else f"MagnetBoard 库内已存在（{summary}）"
+    return "imported", summary
+
+
+def _row_history_entry(
+    row: dict[str, Any],
+    *,
+    status: str,
+    mode: str,
+    detail: str,
+    at: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "at": at or time.strftime("%Y-%m-%d %H:%M:%S"),
+        "message_id": int(row["id"]),
+        "code": str(row.get("code") or "").strip(),
+        "title": str(row.get("title") or "").strip()[:200],
+        "size": str(row.get("size") or "").strip(),
+        "is_uncensored": str(row.get("is_uncensored") or "").lower() == "true",
+        "status": status,
+        "mode": mode,
+        "url": str(row.get("url") or "").strip(),
+        "detail": str(detail or "").strip()[:240],
+    }
+
+
+def extract_channel_history_from_csv(
+    text: str,
+    source_site: str,
+    url_prefix: str,
+    *,
+    limit: int = _HISTORY_LIMIT,
+) -> list[dict[str, Any]]:
+    """从 MagnetBoard 导出的 CSV 中提取指定频道来源最近已导入记录，按消息 ID 倒序返回。"""
+    if not (text or "").strip() or not source_site or not (url_prefix or "").strip():
+        return []
+    _ensure_large_csv_field_limit()
+    prefix = f"{url_prefix.rstrip('/')}/"
+    by_msg_id: dict[int, dict[str, Any]] = {}
+    for row in csv.DictReader(io.StringIO(text)):
+        if row.get("source_site") != source_site:
+            continue
+        url = (row.get("url") or "").strip()
+        if not url.startswith(prefix):
+            continue
+        suffix = url[len(prefix) :]
+        if not suffix.isdigit():
+            continue
+        message_id = int(suffix)
+        if message_id <= 0:
+            continue
+        at = str(row.get("created_at") or row.get("published_at") or "").strip()
+        by_msg_id[message_id] = {
+            "at": at,
+            "message_id": message_id,
+            "code": str(row.get("code") or "").strip(),
+            "title": str(row.get("title") or "").strip()[:200],
+            "size": str(row.get("size") or "").strip(),
+            "is_uncensored": str(row.get("is_uncensored") or "").lower() == "true",
+            "status": "imported",
+            "mode": "backfill",
+            "url": url,
+            "detail": "已存在于 MagnetBoard（历史回填）",
+        }
+    items = [by_msg_id[mid] for mid in sorted(by_msg_id, reverse=True)]
+    return items[: max(1, limit)]
 
 
 def build_hash_index(text: str, source_site: str, url_prefix: str) -> tuple[dict[str, int], list[int]]:

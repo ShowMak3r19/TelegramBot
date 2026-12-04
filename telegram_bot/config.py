@@ -245,6 +245,8 @@ class MagnetImportConfig:
     file_name_pattern: str = r"^x1080x.*\.csv$"
     max_file_size_mb: int = 2048
     api_base_url: str = "http://127.0.0.1:8022"
+    # 可选：momo 网页访问地址（供后台监控记录直达影片页，留空复用 api_base_url）
+    web_base_url: str = ""
     api_username: str = "admin"
     api_password: str = ""
     update_existing: bool = False
@@ -1007,6 +1009,7 @@ def magnet_import_config_from_dict(data: Any) -> MagnetImportConfig:
         file_name_pattern=str(data.get("file_name_pattern") or defaults.file_name_pattern).strip(),
         max_file_size_mb=_int("max_file_size_mb", 1, 4096),
         api_base_url=str(data.get("api_base_url") or defaults.api_base_url).strip().rstrip("/"),
+        web_base_url=str(data.get("web_base_url") or defaults.web_base_url).strip().rstrip("/"),
         api_username=str(data.get("api_username", defaults.api_username) or "").strip(),
         api_password=str(data.get("api_password", defaults.api_password) or ""),
         update_existing=bool(data.get("update_existing", defaults.update_existing)),

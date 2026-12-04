@@ -1,6 +1,6 @@
 {
   "project_name": "Telebot",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "admin": {
     "host": "127.0.0.1",
     "port": 8088,
@@ -371,6 +371,7 @@
     "file_name_pattern": "^x1080x.*\\.csv$",
     "max_file_size_mb": 2048,
     "api_base_url": "http://127.0.0.1:8022",
+    "web_base_url": "",
     "api_username": "admin",
     "api_password": "",
     "update_existing": false,

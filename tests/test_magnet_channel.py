@@ -583,3 +583,128 @@ def test_export_rewrites_legacy_magnet_hash(tmp_path: Path) -> None:
     asyncio.run(run())
     row = next(csv.DictReader(io.StringIO(sent[0])))
     assert row["magnet_hash"] == "21db87e17d6ef61ba223dafa8cef69d8"
+
+
+def test_channel_history_records_live_imported_skipped_and_failed(tmp_path: Path) -> None:
+    importer = CsvImporter()
+    module = make_module(tmp_path, importer, web_base_url="https://momo.example.com")
+    assert module.config.web_base_url == "https://momo.example.com"
+    parsed_cfg = magnet_import_config_from_dict({"web_base_url": "https://momo.example.com/"})
+    assert parsed_cfg.web_base_url == "https://momo.example.com"
+
+    async def run():
+        # 1) 实时导入成功
+        await module.handle_message(SimpleNamespace(message=make_message(101, text=POST), chat_id=int(CHANNEL)))
+        await module.wait_idle()
+        # 2) 相同文件重复跳过
+        await module.handle_message(SimpleNamespace(message=make_message(102, text=POST), chat_id=int(CHANNEL)))
+        await module.wait_idle()
+        # 3) 导入失败
+        importer.error = RuntimeError("momo unreachable")
+        await module.handle_message(SimpleNamespace(message=make_message(103), chat_id=int(CHANNEL)))
+        await module.wait_idle()
+
+    asyncio.run(run())
+    history = module.card.metrics["channel"]["history"]
+    assert len(history) == 3
+    assert [item["message_id"] for item in history] == [103, 102, 101]
+    assert [item["status"] for item in history] == ["failed", "skipped", "imported"]
+    assert all(item["mode"] == "live" for item in history)
+    assert history[2]["code"] == "MIDE-307"
+    assert history[2]["url"] == "https://t.me/example_channel/101"
+    assert history[2]["size"] == "8.15 GB"
+    assert history[2]["is_uncensored"] is True
+    assert "文件相同" in history[1]["detail"]
+    assert "momo unreachable" in history[0]["detail"]
+
+
+def test_channel_history_records_catchup_and_caps_at_200(tmp_path: Path) -> None:
+    importer = CsvImporter()
+    module = make_module(tmp_path, importer, channel_batch_size=50)
+    messages = [make_message(i) for i in range(1, 211)]
+    # 第 211 条与第 1 条文件 hash 相同，应记为 skipped
+    messages.append(make_message(211, text=post_for(1)))
+    module.set_history_reader(history_of(messages))
+
+    async def run():
+        await module.start()
+        await module.wait_idle()
+        await module.stop()
+
+    asyncio.run(run())
+    history = module.card.metrics["channel"]["history"]
+    assert len(history) == 200
+    assert history[0]["message_id"] == 211
+    assert history[0]["status"] == "skipped"
+    assert history[0]["mode"] == "catchup"
+    assert history[1]["message_id"] == 210
+    assert history[1]["status"] == "imported"
+    assert history[1]["mode"] == "catchup"
+    assert history[-1]["message_id"] == 12
+
+
+def test_channel_history_backfills_from_momo_csv_and_ignores_non_channel_rows(tmp_path: Path) -> None:
+    out = io.StringIO()
+    writer = csv.DictWriter(out, fieldnames=CSV_COLUMNS)
+    writer.writeheader()
+    writer.writerow({
+        "id": "10",
+        "source_site": "sample",
+        "url": "https://t.me/example_channel/201",
+        "code": "SSIS-201",
+        "title": "SSIS-201 测试影片 A",
+        "size": "5.20 GB",
+        "is_uncensored": "True",
+        "created_at": "2026-12-01 10:00:00",
+    })
+    writer.writerow({
+        "id": "11",
+        "source_site": "sample",
+        "url": "https://avdb.example/item/999",  # 同 source_site 但非频道 URL，必须排除
+        "code": "AVDB-999",
+        "title": "AVDB 记录",
+        "created_at": "2026-12-02 10:00:00",
+    })
+    writer.writerow({
+        "id": "12",
+        "source_site": "sample",
+        "url": "https://t.me/example_channel/205",
+        "code": "IPZZ-205",
+        "title": "测试影片 B",
+        "size": "6.40 GB",
+        "is_uncensored": "False",
+        "published_at": "2026-12-03 12:30:00",
+    })
+    writer.writerow({
+        "id": "13",
+        "source_site": "sehuatang",
+        "url": "https://t.me/example_channel/206",  # 其他来源必须排除
+        "code": "OTHER-206",
+        "title": "其他来源",
+    })
+    export_calls = 0
+
+    def fake_exporter(*args, **kwargs):
+        nonlocal export_calls
+        export_calls += 1
+        return out.getvalue()
+
+    module = make_module(tmp_path, CsvImporter(), exporter=fake_exporter)
+
+    async def run():
+        first = await module.sync_channel_history(force=False)
+        second = await module.sync_channel_history(force=False)
+        return first, second
+
+    first, second = asyncio.run(run())
+    assert first == {"status": "synced", "added": 2, "total": 2}
+    assert second == {"status": "cached", "added": 0, "total": 2}
+    assert export_calls == 1
+    history = module.card.metrics["channel"]["history"]
+    assert [item["message_id"] for item in history] == [205, 201]
+    assert history[0]["code"] == "IPZZ-205"
+    assert history[0]["mode"] == "backfill"
+    assert history[0]["at"] == "2026-12-03 12:30:00"
+    assert history[1]["code"] == "SSIS-201"
+    assert history[1]["is_uncensored"] is True
+    assert module.card.metrics["channel"]["history_backfilled"] is True

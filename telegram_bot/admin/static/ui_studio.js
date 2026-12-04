@@ -905,7 +905,7 @@
     if (studioState.activeModal) return true;
     const notifyPanel = document.getElementById("notifyPanel");
     if (window.innerWidth <= 640 && notifyPanel && !notifyPanel.classList.contains("hidden")) return true;
-    for (const id of ["appearanceModal", "moduleExportDialog", "moduleImportDialog", "magnetImportHistoryDialog", "changelogDialog"]) {
+    for (const id of ["appearanceModal", "moduleExportDialog", "moduleImportDialog", "magnetImportHistoryDialog", "magnetChannelHistoryDialog", "changelogDialog"]) {
       const el = document.getElementById(id);
       if (el && !el.classList.contains("hidden")) return true;
     }
@@ -2600,6 +2600,7 @@
               ],
               sectionIdx: 1,
               actionButtonsHtml: `
+                <button type="button" data-proxy-click="magnetChannelHistoryBtn">监控记录</button>
                 <button type="button" data-proxy-click="magnetChannelFullScan">全量提取频道</button>
                 <button type="button" class="danger" data-proxy-click="magnetChannelRebuild">重建频道记录</button>
               `,
