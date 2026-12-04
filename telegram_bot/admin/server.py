@@ -273,6 +273,8 @@ class AdminServer:
                 query = urllib.parse.parse_qs(parsed.query)
                 if parsed.path == "/api/status":
                     self._json(app.status_snapshot())
+                elif parsed.path == "/api/notifications":
+                    self._json(app.notifications_snapshot())
                 elif parsed.path == "/api/changelog":
                     self._json(load_changelog(app.project_root))
                 elif parsed.path == "/api/modules":
@@ -366,6 +368,20 @@ class AdminServer:
                     elif parsed.path == "/api/service/restart":
                         app.request_service_action("restart")
                         self._json({"ok": True, "action": "restart"})
+                    elif parsed.path == "/api/notifications/read":
+                        body = self._body_json()
+                        snapshot = app.mark_notifications_read(
+                            notification_id=str(body.get("id") or "").strip() or None,
+                            mark_all=bool(body.get("all", False)),
+                        )
+                        self._json({"ok": True, "notifications": snapshot})
+                    elif parsed.path == "/api/notifications/dismiss":
+                        body = self._body_json()
+                        snapshot = app.dismiss_notification(str(body.get("id") or ""))
+                        self._json({"ok": True, "notifications": snapshot})
+                    elif parsed.path == "/api/notifications/clear":
+                        snapshot = app.clear_runtime_notifications()
+                        self._json({"ok": True, "notifications": snapshot})
                     elif parsed.path == "/api/telegram/qr/start":
                         body = self._body_json()
                         try:

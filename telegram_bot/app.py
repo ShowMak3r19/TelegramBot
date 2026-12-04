@@ -19,6 +19,7 @@ from .config import AIProviderConfig, AppConfig, ProxyConfig, _mask_secret
 from .jobs import ChatHistoryBackfillJob
 from .logging_setup import RecentLogBuffer, configure_logging
 from .modules import ModuleRegistry, create_default_registry
+from .notifications import NotificationCenter
 from .persistence import ChatHistoryStore
 from .runtime import RuntimeMetrics, ensure_runtime_dirs, system_snapshot
 from .shared.net import (
@@ -108,6 +109,7 @@ class TelegramBotApplication:
         if rex_widget_sync is not None and hasattr(rex_widget_sync, "set_history_reader"):
             rex_widget_sync.set_history_reader(self.telegram.iter_history_messages)
         self.admin = AdminServer(self)
+        self.notifications = NotificationCenter(self)
         self.loop: asyncio.AbstractEventLoop | None = None
         self.service_state = "starting"
         self.dashboard_history: list[dict[str, float]] = []
@@ -126,6 +128,7 @@ class TelegramBotApplication:
             ],
         )
         self.recent_logs = configure_logging(self.config.logs, self.project_root)
+        self.notifications.attach_log_handler()
         logger.info("Starting %s %s", self.config.project_name, __version__)
         self.admin.start()
         await self.start_service()
@@ -198,7 +201,17 @@ class TelegramBotApplication:
         self.metrics.messages_seen += 1
         try:
             await asyncio.to_thread(self.chat_history.record_event, event)
-        except Exception:
+        except Exception as exc:
+            self.notifications.record_system_error(
+                source_id="chat_history",
+                source_name="群聊历史存储",
+                icon="settings",
+                title="群聊消息归档出错",
+                detail=str(exc) or type(exc).__name__,
+                target_view="settings",
+                target_section="settingsGroupsCard",
+                target_label="前往系统配置",
+            )
             logger.exception("Failed to archive monitored Telegram message text")
         try:
             results = await self.modules.dispatch_message(event)
@@ -217,10 +230,25 @@ class TelegramBotApplication:
                 logger.debug("Telegram message matched no enabled module")
             if any(result.status == "handled" for result in results):
                 self.metrics.messages_handled += 1
-            if any(result.status == "failed" for result in results):
+            failed_results = [result for result in results if result.status == "failed"]
+            if failed_results:
                 self.metrics.failures += 1
-        except Exception:
+                for result in failed_results:
+                    self.notifications.record_module_error(
+                        result.module_id,
+                        result.message or "模块处理消息失败",
+                    )
+        except Exception as exc:
             self.metrics.failures += 1
+            self.notifications.record_system_error(
+                source_id="dispatcher",
+                source_name="消息分发器",
+                icon="logs",
+                title="Telegram 消息分发异常",
+                detail=str(exc) or type(exc).__name__,
+                target_view="logs",
+                target_label="查看运行日志",
+            )
             logger.exception("Telegram message dispatch failed")
 
     def status_snapshot(self) -> dict[str, Any]:
@@ -241,6 +269,7 @@ class TelegramBotApplication:
             "system": system,
             "history": self.dashboard_history,
             "modules": self.modules.cards(),
+            "notifications": self.notifications.snapshot(),
             "logs": {
                 "dir": self.config.logs.dir,
                 "file_name": self.config.logs.file_name,
@@ -295,6 +324,23 @@ class TelegramBotApplication:
 
         return asyncio.run_coroutine_threadsafe(_invoke(), loop).result(timeout=timeout)
 
+    def notifications_snapshot(self) -> dict[str, Any]:
+        return self.notifications.snapshot()
+
+    def mark_notifications_read(
+        self,
+        *,
+        notification_id: str | None = None,
+        mark_all: bool = False,
+    ) -> dict[str, Any]:
+        return self.notifications.mark_read(notification_id=notification_id, mark_all=mark_all)
+
+    def dismiss_notification(self, notification_id: str) -> dict[str, Any]:
+        return self.notifications.dismiss(notification_id)
+
+    def clear_runtime_notifications(self) -> dict[str, Any]:
+        return self.notifications.clear_runtime()
+
     def _schedule_module_action(self, module_id: str, action: Callable[[], Any]) -> None:
         loop = getattr(self, "loop", None)
         if not loop or self.service_state != "running":
@@ -305,10 +351,10 @@ class TelegramBotApplication:
             running = None
         if running is loop:
             task = asyncio.create_task(action())
-            task.add_done_callback(lambda fut: _log_task_error(module_id, fut))
+            task.add_done_callback(lambda fut: _log_task_error(module_id, fut, self.notifications))
         else:
             future = asyncio.run_coroutine_threadsafe(action(), loop)
-            future.add_done_callback(lambda fut: _log_task_error(module_id, fut))
+            future.add_done_callback(lambda fut: _log_task_error(module_id, fut, self.notifications))
 
     def module_statistics_snapshot(self, module_id: str) -> dict[str, Any] | None:
         def _read() -> dict[str, Any] | None:
@@ -993,10 +1039,16 @@ class TelegramBotApplication:
                 pass
 
 
-def _log_task_error(module_id: str, future: Any) -> None:
+def _log_task_error(module_id: str, future: Any, notifications: NotificationCenter | None = None) -> None:
     try:
         exc = future.exception()
     except Exception:
         return
     if exc is not None:
+        if notifications is not None:
+            notifications.record_module_error(
+                module_id,
+                str(exc) or type(exc).__name__,
+                title="模块启停失败",
+            )
         logger.error("Module lifecycle action failed: %s", module_id, exc_info=exc)

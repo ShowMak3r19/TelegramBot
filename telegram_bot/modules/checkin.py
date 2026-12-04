@@ -136,6 +136,9 @@ class CheckinModule:
         if state_path_changed:
             self.state_path = new_state_path
             self.sent_keys = new_sent_keys
+        failed_task_id = str(self.card.metrics.get("last_failed_task_id") or "")
+        if failed_task_id and not any(task.id == failed_task_id and task.enabled for task in self.config.tasks):
+            self._clear_last_error()
         self._sync_card_config()
         logger.info(
             "Checkin config updated: tasks=%s active=%s",
@@ -149,7 +152,8 @@ class CheckinModule:
                 await self._tick(datetime.now().astimezone())
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as exc:
+                self._record_last_error("调度循环", "", exc)
                 logger.exception("Checkin scheduler tick failed")
             await asyncio.sleep(
                 max(1.0, min(float(self.config.poll_interval_seconds or 10.0), 30.0))
@@ -173,7 +177,8 @@ class CheckinModule:
                 await self.sender(task.target.strip(), task.message.strip())
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as exc:
+                self._record_last_error(task.name or task.id, task.id, exc)
                 logger.exception(
                     "Checkin send failed: task=%s target=%s",
                     task.name or task.id,
@@ -182,6 +187,7 @@ class CheckinModule:
                 continue
             self.sent_keys[key] = time.time()
             self._save_state(now)
+            self._clear_last_error()
             logger.info(
                 "Checkin sent: task=%s target=%s time=%s cron=%s",
                 task.name or task.id,
@@ -189,6 +195,22 @@ class CheckinModule:
                 due_time,
                 schedule.replace("\n", "; "),
             )
+
+    def _record_last_error(self, task_label: str, task_id: str, exc: Exception) -> None:
+        self.card.metrics.update(
+            {
+                "last_error": str(exc)[:300] or type(exc).__name__,
+                "last_failed_task": task_label,
+                "last_failed_task_id": task_id,
+                "last_failed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+        )
+
+    def _clear_last_error(self) -> None:
+        self.card.metrics.pop("last_error", None)
+        self.card.metrics.pop("last_failed_task", None)
+        self.card.metrics.pop("last_failed_task_id", None)
+        self.card.metrics.pop("last_failed_at", None)
 
     def _sync_card_config(self) -> None:
         self.card.config = {

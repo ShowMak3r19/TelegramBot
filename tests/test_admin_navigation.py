@@ -393,6 +393,60 @@ def test_settings_hub_exposes_telegram_qr_login_and_proxy_controls() -> None:
     assert "getActiveModalSaveBtnId" in ui_studio
 
 
+def test_topbar_notification_center_and_mobile_priority_controls() -> None:
+    admin_static = ROOT / "telegram_bot" / "admin" / "static"
+    index_html = (admin_static / "index.html").read_text(encoding="utf-8")
+    app_js = (admin_static / "app.js").read_text(encoding="utf-8")
+    styles_css = (admin_static / "styles.css").read_text(encoding="utf-8")
+    ui_studio = (admin_static / "ui_studio.js").read_text(encoding="utf-8")
+
+    for dom_id in (
+        "topbarNotifyBtn",
+        "topbarNotifyBadge",
+        "notifyBackdrop",
+        "notifyPanel",
+        "notifySummaryBadge",
+        "notifyMarkAllReadBtn",
+        "notifyClearRuntimeBtn",
+        "notifyFilterBar",
+        "notifyList",
+        "notifyOpenLogsBtn",
+    ):
+        assert f'id="{dom_id}"' in index_html
+
+    # 通知按钮位于顶栏右侧动作区首位，并优先于日志与日夜切换按钮
+    assert index_html.index('id="topbarNotifyBtn"') < index_html.index('id="topbarLogsBtn"')
+    assert index_html.index('id="topbarNotifyBtn"') < index_html.index('id="themeToggle"')
+
+    for endpoint in (
+        "/api/notifications",
+        "/api/notifications/read",
+        "/api/notifications/dismiss",
+        "/api/notifications/clear",
+    ):
+        assert f'"{endpoint}"' in app_js
+
+    assert "bell:" in app_js
+    assert "navigateToNotificationTarget" in app_js
+    assert "applyNotificationsData" in app_js
+    assert "closeNotifyPanel" in app_js
+    assert '"notifyPanel"' in ui_studio
+
+    # 手机端（<=640px）优先保留通知图标并隐藏日间/夜间切换按钮，通知面板适配为底部抽屉
+    mobile_640_blocks = [
+        m.group("body")
+        for m in re.finditer(r"@media\s*\(max-width:\s*640px\)\s*\{(?P<body>.*?)\n\}", styles_css, re.S)
+    ]
+    assert mobile_640_blocks
+    assert any(re.search(r"#themeToggle\s*\{\s*display:\s*none;\s*\}", body) for body in mobile_640_blocks)
+    assert any(".notify-panel" in body and ".notify-backdrop" in body for body in mobile_640_blocks)
+    assert ".topbar-notify-btn" in styles_css
+    assert ".notify-badge" in styles_css
+    assert ".notify-panel" in styles_css
+    assert ".notify-sheet-handle" in styles_css
+
+
+
 def test_admin_sections_are_balanced_and_panels_belong_to_views() -> None:
     from html.parser import HTMLParser
 

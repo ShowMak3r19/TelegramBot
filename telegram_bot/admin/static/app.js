@@ -31,6 +31,19 @@ const state = {
   currentView: "dashboard",
   imageSettingsBaseline: null,
   groupNameCache: loadGroupNameCache(),
+  notifications: {
+    total_count: 0,
+    unread_count: 0,
+    unread_error_count: 0,
+    unread_warning_count: 0,
+    error_count: 0,
+    warning_count: 0,
+    live_count: 0,
+    runtime_count: 0,
+    items: [],
+  },
+  notifyFilter: "all",
+  notifyOpen: false,
 };
 
 const LOG_REFRESH_INTERVAL_KEY = "telegrambot.logs.refreshIntervalSeconds.v1";
@@ -124,6 +137,8 @@ const ICONS = {
   sliders: '<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
   arrowDown: '<path d="M12 5v14"/><polyline points="19 12 12 19 5 12"/>',
   changelog: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><polyline points="14 3 14 8 19 8"/><line x1="9" y1="13" x2="15" y2="13"/><line x1="9" y1="17" x2="13" y2="17"/>',
+  bell: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>',
+  check: '<polyline points="20 6 9 17 4 12"/>',
 };
 
 const MODULE_CATEGORY_KEYS = {
@@ -291,9 +306,17 @@ document.getElementById("serviceMenuToggle").addEventListener("click", (event) =
 });
 document.addEventListener("click", (event) => {
   if (!event.target.closest("#serviceMenu")) closeServiceMenu();
+  if (
+    state.notifyOpen &&
+    !event.target.closest("#notifyPanel") &&
+    !event.target.closest("#topbarNotifyBtn")
+  ) {
+    closeNotifyPanel();
+  }
 });
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
+    if (typeof closeNotifyPanel === "function" && closeNotifyPanel()) return;
     if (typeof closeChangelogDialog === "function" && closeChangelogDialog()) return;
     if (typeof closeMagnetImportHistoryDialog === "function" && closeMagnetImportHistoryDialog()) return;
     if (window.uiStudio?.handleEscape?.()) return;
@@ -472,6 +495,7 @@ function showView(viewId) {
 function toggleServiceMenu() {
   const menu = document.getElementById("serviceMenu");
   const expanded = !menu.classList.contains("open");
+  if (expanded) closeNotifyPanel();
   menu.classList.toggle("open", expanded);
   document.getElementById("serviceMenuToggle").setAttribute("aria-expanded", String(expanded));
 }
@@ -654,6 +678,9 @@ async function refreshStatus() {
   document.getElementById("serviceState").className = `status-pill ${data.service.state}`;
 
   renderDashboardKpis(data);
+  if (data && data.notifications) {
+    applyNotificationsData(data.notifications);
+  }
 }
 
 function renderDashboardKpis(data) {
@@ -726,7 +753,7 @@ function renderDashboardKpis(data) {
   renderTelegramAccountRuntime(tg);
   window.uiStudio?.onSettingsUpdated?.(tg.monitored_groups || []);
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.3.0";
+    const versionText = project.version ? `v${project.version}` : "v1.4.0";
     topbarVersion.textContent = versionText;
     topbarVersion.title = `${project.name || "Telebot"} ${versionText} · 点击查看更新日志`;
     topbarVersion.setAttribute("aria-label", `当前版本 ${versionText}，点击查看更新日志`);
@@ -2133,7 +2160,11 @@ const magnetHistoryState = {
 };
 
 function syncMagnetHistoryScrollLock() {
+  const notifySheetOpen =
+    window.innerWidth <= 640 &&
+    !document.getElementById("notifyPanel")?.classList.contains("hidden");
   const anyOpen =
+    notifySheetOpen ||
     !document.getElementById("changelogDialog")?.classList.contains("hidden") ||
     !document.getElementById("magnetImportHistoryDialog")?.classList.contains("hidden") ||
     !document.getElementById("moduleExportDialog")?.classList.contains("hidden") ||
@@ -2682,6 +2713,390 @@ document.getElementById("changelogSearchInput")?.addEventListener("input", (even
 });
 document.getElementById("changelogRefreshBtn")?.addEventListener("click", () => {
   void loadChangelogData(true);
+});
+
+/* ---------- Topbar Notification Center (Adaptive Popover / Mobile Sheet) ---------- */
+
+function isMobileNotifyViewport() {
+  return window.innerWidth <= 640;
+}
+
+function normalizeNotificationPayload(payload) {
+  const items = Array.isArray(payload?.items) ? payload.items : [];
+  return {
+    total_count: Number(payload?.total_count ?? items.length) || 0,
+    unread_count: Number(payload?.unread_count ?? items.filter((item) => !item.read).length) || 0,
+    unread_error_count:
+      Number(payload?.unread_error_count ?? items.filter((item) => !item.read && item.severity === "error").length) || 0,
+    unread_warning_count:
+      Number(payload?.unread_warning_count ?? items.filter((item) => !item.read && item.severity === "warning").length) || 0,
+    error_count: Number(payload?.error_count ?? items.filter((item) => item.severity === "error").length) || 0,
+    warning_count: Number(payload?.warning_count ?? items.filter((item) => item.severity === "warning").length) || 0,
+    live_count: Number(payload?.live_count ?? items.filter((item) => item.kind === "live").length) || 0,
+    runtime_count: Number(payload?.runtime_count ?? items.filter((item) => item.kind === "runtime").length) || 0,
+    items,
+  };
+}
+
+function applyNotificationsData(payload) {
+  state.notifications = normalizeNotificationPayload(payload);
+  renderNotificationBadge();
+  if (state.notifyOpen) {
+    renderNotificationPanel();
+  }
+}
+
+async function refreshNotifications() {
+  const data = await getJson("/api/notifications");
+  applyNotificationsData(data);
+  return state.notifications;
+}
+
+function renderNotificationBadge() {
+  const btn = document.getElementById("topbarNotifyBtn");
+  const badge = document.getElementById("topbarNotifyBadge");
+  if (!btn || !badge) return;
+
+  const info = state.notifications;
+  const unread = info.unread_count;
+  const total = info.total_count;
+  const hasUnreadErr = info.unread_error_count > 0;
+  const hasUnreadWarn = !hasUnreadErr && info.unread_warning_count > 0;
+
+  btn.classList.toggle("has-unread-error", hasUnreadErr);
+  btn.classList.toggle("has-unread-warning", hasUnreadWarn);
+  btn.classList.toggle("has-active", total > 0);
+
+  if (unread > 0) {
+    badge.textContent = unread > 99 ? "99+" : String(unread);
+    badge.className = `notify-badge ${hasUnreadErr ? "is-error" : "is-warning"}`;
+    const label = `异常通知中心 · ${unread} 条未读异常`;
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+  } else if (total > 0) {
+    badge.textContent = "";
+    badge.className = `notify-badge is-dot-only ${info.error_count > 0 ? "is-error" : "is-warning"}`;
+    const label = `异常通知中心 · ${total} 项已知异常待排查`;
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+  } else {
+    badge.textContent = "0";
+    badge.className = "notify-badge hidden";
+    btn.title = "异常通知中心 · 当前运行正常";
+    btn.setAttribute("aria-label", "打开异常通知中心，当前运行正常");
+  }
+}
+
+function formatNotifyTime(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return "实时状态";
+  const now = new Date();
+  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  if (text.startsWith(today + " ")) {
+    return text.slice(11, 16);
+  }
+  return text.length >= 16 ? text.slice(5, 16) : text;
+}
+
+function positionNotifyPanel() {
+  const panel = document.getElementById("notifyPanel");
+  const btn = document.getElementById("topbarNotifyBtn");
+  const backdrop = document.getElementById("notifyBackdrop");
+  if (!panel || !state.notifyOpen) return;
+
+  const mobile = isMobileNotifyViewport();
+  panel.setAttribute("aria-modal", String(mobile));
+  if (backdrop) {
+    backdrop.classList.toggle("hidden", !mobile);
+  }
+  syncMagnetHistoryScrollLock();
+
+  if (mobile || !btn) {
+    panel.style.top = "";
+    panel.style.right = "";
+    panel.style.left = "";
+    return;
+  }
+
+  const rect = btn.getBoundingClientRect();
+  const top = Math.max(12, Math.round(rect.bottom + 10));
+  const right = Math.max(12, Math.round(window.innerWidth - rect.right));
+  panel.style.top = `${top}px`;
+  panel.style.right = `${right}px`;
+  panel.style.left = "";
+}
+
+function openNotifyPanel() {
+  const panel = document.getElementById("notifyPanel");
+  const btn = document.getElementById("topbarNotifyBtn");
+  if (!panel) return;
+  closeServiceMenu();
+  state.notifyOpen = true;
+  panel.classList.remove("hidden");
+  btn?.classList.add("active");
+  btn?.setAttribute("aria-expanded", "true");
+  renderNotificationPanel();
+  positionNotifyPanel();
+  void refreshNotifications().catch(() => {});
+}
+
+function closeNotifyPanel() {
+  const panel = document.getElementById("notifyPanel");
+  const backdrop = document.getElementById("notifyBackdrop");
+  const btn = document.getElementById("topbarNotifyBtn");
+  if (!state.notifyOpen && (!panel || panel.classList.contains("hidden"))) return false;
+  state.notifyOpen = false;
+  panel?.classList.add("hidden");
+  backdrop?.classList.add("hidden");
+  btn?.classList.remove("active");
+  btn?.setAttribute("aria-expanded", "false");
+  syncMagnetHistoryScrollLock();
+  return true;
+}
+
+function toggleNotifyPanel() {
+  if (state.notifyOpen) closeNotifyPanel();
+  else openNotifyPanel();
+}
+
+function renderNotificationPanel() {
+  const listEl = document.getElementById("notifyList");
+  const summaryBadge = document.getElementById("notifySummaryBadge");
+  const markAllBtn = document.getElementById("notifyMarkAllReadBtn");
+  const clearBtn = document.getElementById("notifyClearRuntimeBtn");
+  const filterBar = document.getElementById("notifyFilterBar");
+  const footHint = document.getElementById("notifyFootHint");
+  if (!listEl) return;
+
+  const info = state.notifications;
+  const items = Array.isArray(info.items) ? info.items : [];
+
+  if (summaryBadge) {
+    if (info.unread_count > 0) {
+      summaryBadge.textContent = `${info.unread_count} 条未读`;
+      summaryBadge.className = `tag ${info.unread_error_count > 0 ? "notify-tag-err" : "notify-tag-warn"}`;
+    } else if (info.total_count > 0) {
+      summaryBadge.textContent = `${info.total_count} 项已知`;
+      summaryBadge.className = "tag";
+    } else {
+      summaryBadge.textContent = "运行正常";
+      summaryBadge.className = "tag enabled";
+    }
+  }
+
+  markAllBtn?.classList.toggle("hidden", info.unread_count <= 0);
+  clearBtn?.classList.toggle("hidden", info.runtime_count <= 0);
+
+  const showFilter = info.live_count > 0 && info.runtime_count > 0;
+  if (!showFilter && state.notifyFilter !== "all") {
+    state.notifyFilter = "all";
+  }
+  if (filterBar) {
+    filterBar.classList.toggle("hidden", !showFilter);
+    const counts = { all: info.total_count, live: info.live_count, runtime: info.runtime_count };
+    filterBar.querySelectorAll("[data-filter-count]").forEach((el) => {
+      el.textContent = String(counts[el.dataset.filterCount] ?? 0);
+    });
+    filterBar.querySelectorAll("[data-notify-filter]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.notifyFilter === state.notifyFilter);
+    });
+  }
+
+  const filtered =
+    state.notifyFilter === "all"
+      ? items
+      : items.filter((item) => item.kind === state.notifyFilter);
+
+  if (footHint) {
+    footHint.textContent = items.length
+      ? "点击任意异常项将直接跳转至对应模块排查"
+      : "所有核心服务与已启用模块状态正常";
+  }
+
+  if (!filtered.length) {
+    const emptyTitle = items.length ? "当前筛选下暂无通知" : "暂无异常通知";
+    const emptySub = items.length
+      ? "可切换上方分类查看其余异常记录"
+      : "Telegram 网关、AI 服务与各功能模块均未报告异常";
+    listEl.innerHTML = `
+      <div class="notify-empty">
+        <span class="notify-empty-ico">${iconSvg("check")}</span>
+        <strong>${escapeHtml(emptyTitle)}</strong>
+        <p>${escapeHtml(emptySub)}</p>
+      </div>
+    `;
+    return;
+  }
+
+  listEl.innerHTML = filtered
+    .map((item) => {
+      const severity = item.severity === "warning" ? "warning" : "error";
+      const kindLabel = item.kind === "live" ? "持续故障" : "运行报错";
+      const unreadCls = item.read ? "is-read" : "is-unread";
+      const countHtml =
+        Number(item.count || 1) > 1
+          ? `<span class="notify-count-pill">×${Number(item.count)}</span>`
+          : "";
+      const actionBtnHtml = item.dismissible
+        ? `<button type="button" class="notify-item-action" data-notify-action="dismiss" data-notify-id="${escapeAttr(item.id)}" title="忽略并移除此报错" aria-label="忽略并移除此报错">✕</button>`
+        : !item.read
+          ? `<button type="button" class="notify-item-action" data-notify-action="read" data-notify-id="${escapeAttr(item.id)}" title="标记已读" aria-label="标记已读">${iconSvg("check")}</button>`
+          : "";
+      const timeText = formatNotifyTime(item.updated_at || item.created_at);
+      return `
+        <article class="notify-item is-${severity} ${unreadCls}" data-notify-id="${escapeAttr(item.id)}" role="button" tabindex="0">
+          <div class="notify-item-ico is-${severity}">
+            ${iconSvg(item.icon || "modules")}
+          </div>
+          <div class="notify-item-body">
+            <div class="notify-item-meta">
+              <span class="notify-source-name">${escapeHtml(item.source_name || item.source_id || "系统")}</span>
+              <span class="notify-kind-pill is-${severity}">${escapeHtml(kindLabel)}</span>
+              ${countHtml}
+              <time class="notify-item-time">${escapeHtml(timeText)}</time>
+            </div>
+            <div class="notify-item-title">
+              ${item.read ? "" : '<span class="notify-unread-dot" aria-hidden="true"></span>'}
+              <span>${escapeHtml(item.title || "模块异常")}</span>
+            </div>
+            ${item.detail ? `<p class="notify-item-detail" title="${escapeAttr(item.detail)}">${escapeHtml(item.detail)}</p>` : ""}
+            <div class="notify-item-cta">
+              <span>${escapeHtml(item.target_label || "前往排查")}</span>
+              <span aria-hidden="true">→</span>
+            </div>
+          </div>
+          ${actionBtnHtml}
+        </article>
+      `;
+    })
+    .join("");
+}
+
+function navigateToNotificationTarget(item) {
+  if (!item) return;
+  closeNotifyPanel();
+
+  if (!item.read) {
+    item.read = true;
+    applyNotificationsData({
+      ...state.notifications,
+      unread_count: state.notifications.items.filter((entry) => !entry.read).length,
+      unread_error_count: state.notifications.items.filter((entry) => !entry.read && entry.severity === "error").length,
+      unread_warning_count: state.notifications.items.filter((entry) => !entry.read && entry.severity === "warning").length,
+      items: state.notifications.items,
+    });
+    void postJson("/api/notifications/read", { id: item.id })
+      .then((res) => {
+        if (res?.notifications) applyNotificationsData(res.notifications);
+      })
+      .catch(() => {});
+  }
+
+  const targetSection = String(item.target_section || "");
+  const targetView = String(item.target_view || "");
+
+  if (targetSection === "settingsTelegramAccountCard") {
+    openTelegramLoginModal();
+    return;
+  }
+  if (targetSection === "settingsProxyCard") {
+    openProxyConfigModal();
+    return;
+  }
+  if (targetSection === "settingsGroupsCard") {
+    showView("settings");
+    void refreshSettings();
+    window.setTimeout(() => {
+      window.uiStudio?.openSettingsSection?.("settingsGroupsCard");
+    }, 20);
+    return;
+  }
+  if (targetSection === "serviceMenu") {
+    showView("dashboard");
+    window.setTimeout(() => {
+      const menu = document.getElementById("serviceMenu");
+      if (menu && !menu.classList.contains("open")) {
+        toggleServiceMenu();
+      }
+    }, 40);
+    return;
+  }
+  if (targetView) {
+    showView(targetView);
+    if (targetView.startsWith("module")) {
+      void refreshModules().catch(() => {});
+    }
+  }
+}
+
+document.getElementById("topbarNotifyBtn")?.addEventListener("click", (event) => {
+  event.stopPropagation();
+  toggleNotifyPanel();
+});
+document.getElementById("notifyBackdrop")?.addEventListener("click", () => {
+  closeNotifyPanel();
+});
+document.getElementById("notifyCloseBtn")?.addEventListener("click", () => {
+  closeNotifyPanel();
+});
+document.getElementById("notifyOpenLogsBtn")?.addEventListener("click", () => {
+  closeNotifyPanel();
+  showView("logs");
+});
+document.getElementById("notifyFilterBar")?.addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-notify-filter]");
+  if (!btn) return;
+  state.notifyFilter = btn.dataset.notifyFilter || "all";
+  renderNotificationPanel();
+});
+document.getElementById("notifyMarkAllReadBtn")?.addEventListener("click", async () => {
+  try {
+    const res = await postJson("/api/notifications/read", { all: true });
+    if (res?.notifications) applyNotificationsData(res.notifications);
+  } catch (error) {
+    showToast(`操作失败：${error.message}`, "error");
+  }
+});
+document.getElementById("notifyClearRuntimeBtn")?.addEventListener("click", async () => {
+  try {
+    const res = await postJson("/api/notifications/clear", {});
+    if (res?.notifications) applyNotificationsData(res.notifications);
+    showToast("已清空运行期报错记录", "success");
+  } catch (error) {
+    showToast(`清空失败：${error.message}`, "error");
+  }
+});
+document.getElementById("notifyList")?.addEventListener("click", async (event) => {
+  const actionBtn = event.target.closest("[data-notify-action]");
+  if (actionBtn) {
+    event.stopPropagation();
+    const id = actionBtn.dataset.notifyId;
+    const action = actionBtn.dataset.notifyAction;
+    if (!id) return;
+    try {
+      const endpoint = action === "dismiss" ? "/api/notifications/dismiss" : "/api/notifications/read";
+      const res = await postJson(endpoint, { id });
+      if (res?.notifications) applyNotificationsData(res.notifications);
+    } catch (error) {
+      showToast(`操作失败：${error.message}`, "error");
+    }
+    return;
+  }
+  const card = event.target.closest(".notify-item[data-notify-id]");
+  if (!card) return;
+  const target = (state.notifications.items || []).find((entry) => entry.id === card.dataset.notifyId);
+  if (target) navigateToNotificationTarget(target);
+});
+document.getElementById("notifyList")?.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" && event.key !== " ") return;
+  const card = event.target.closest(".notify-item[data-notify-id]");
+  if (!card || event.target.closest("[data-notify-action]")) return;
+  event.preventDefault();
+  const target = (state.notifications.items || []).find((entry) => entry.id === card.dataset.notifyId);
+  if (target) navigateToNotificationTarget(target);
+});
+window.addEventListener("resize", () => {
+  if (state.notifyOpen) positionNotifyPanel();
 });
 
 const REX_WIDGET_STATUS = { added: "新增", updated: "更新", skipped: "跳过", failed: "失败", scan: "扫描" };
@@ -5023,6 +5438,15 @@ function buildCommandItems() {
     },
     {
       group: "界面与控制",
+      title: "打开异常通知中心",
+      subtitle: "查看功能模块故障、配置告警与运行期报错并一键直达",
+      icon: "bell",
+      tag: "通知",
+      keywords: "notifications alerts errors warnings 通知 异常 报错 故障 告警".toLowerCase(),
+      run: () => openNotifyPanel(),
+    },
+    {
+      group: "界面与控制",
       title: "查看版本更新日志",
       subtitle: "查看 Telebot 各版本的功能更新、问题修复与架构演进",
       icon: "changelog",
@@ -5515,7 +5939,11 @@ function initModuleTransfer() {
   };
 
   function syncTransferScrollLock() {
+    const notifySheetOpen =
+      window.innerWidth <= 640 &&
+      !document.getElementById("notifyPanel")?.classList.contains("hidden");
     const anyOpen =
+      notifySheetOpen ||
       !exportDialog.classList.contains("hidden") ||
       !importDialog.classList.contains("hidden") ||
       !document.getElementById("changelogDialog")?.classList.contains("hidden") ||

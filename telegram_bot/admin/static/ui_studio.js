@@ -903,6 +903,8 @@
 
   function hasAnyOpenModal() {
     if (studioState.activeModal) return true;
+    const notifyPanel = document.getElementById("notifyPanel");
+    if (window.innerWidth <= 640 && notifyPanel && !notifyPanel.classList.contains("hidden")) return true;
     for (const id of ["appearanceModal", "moduleExportDialog", "moduleImportDialog", "magnetImportHistoryDialog", "changelogDialog"]) {
       const el = document.getElementById(id);
       if (el && !el.classList.contains("hidden")) return true;
