@@ -450,6 +450,8 @@ def test_topbar_notification_center_and_mobile_priority_controls() -> None:
     assert any(".notify-panel" in body and ".notify-backdrop" in body for body in mobile_640_blocks)
     assert ".topbar-notify-btn" in styles_css
     assert ".notify-badge" in styles_css
+    assert "is-dot-only" not in app_js
+    assert "is-dot-only" not in styles_css
     assert ".notify-panel" in styles_css
     assert ".notify-sheet-handle" in styles_css
 

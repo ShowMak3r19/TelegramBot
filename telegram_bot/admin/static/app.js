@@ -755,7 +755,7 @@ function renderDashboardKpis(data) {
   renderTelegramAccountRuntime(tg);
   window.uiStudio?.onSettingsUpdated?.(tg.monitored_groups || []);
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.4.2";
+    const versionText = project.version ? `v${project.version}` : "v1.4.3";
     topbarVersion.textContent = versionText;
     topbarVersion.title = `${project.name || "Telebot"} ${versionText} · 点击查看更新日志`;
     topbarVersion.setAttribute("aria-label", `当前版本 ${versionText}，点击查看更新日志`);
@@ -3107,17 +3107,12 @@ function renderNotificationBadge() {
     const label = `异常通知中心 · ${unread} 条未读异常`;
     btn.title = label;
     btn.setAttribute("aria-label", label);
-  } else if (total > 0) {
-    badge.textContent = "";
-    badge.className = `notify-badge is-dot-only ${info.error_count > 0 ? "is-error" : "is-warning"}`;
-    const label = `异常通知中心 · ${total} 项已知异常待排查`;
-    btn.title = label;
-    btn.setAttribute("aria-label", label);
   } else {
     badge.textContent = "0";
     badge.className = "notify-badge hidden";
-    btn.title = "异常通知中心 · 当前运行正常";
-    btn.setAttribute("aria-label", "打开异常通知中心，当前运行正常");
+    const label = total > 0 ? `异常通知中心 · ${total} 项已读` : "异常通知中心 · 当前运行正常";
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
   }
 }
 

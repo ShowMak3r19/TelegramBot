@@ -7617,16 +7617,6 @@ svg.ui-badge-svg .ico-line {
   color: #1f1305;
 }
 
-.notify-badge.is-dot-only {
-  min-width: 0.54rem;
-  width: 0.54rem;
-  height: 0.54rem;
-  padding: 0;
-  top: 0.14rem;
-  right: 0.14rem;
-  opacity: 0.9;
-}
-
 .notify-backdrop {
   display: none;
   position: fixed;
