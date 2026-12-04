@@ -29,6 +29,7 @@ class ChatHistoryBackfillJob:
         self.scanned_messages = 0
         self.stored_messages = 0
         self.last_error = ""
+        self.last_error_chat_id = ""
 
     async def start(self) -> None:
         if not self.config.enabled or not self.config.backfill_enabled:
@@ -66,6 +67,7 @@ class ChatHistoryBackfillJob:
             "scanned_messages": self.scanned_messages,
             "stored_messages": self.stored_messages,
             "last_error": self.last_error,
+            "last_error_chat_id": self.last_error_chat_id,
         }
 
     async def _run(self, groups: list[str]) -> None:
@@ -81,6 +83,7 @@ class ChatHistoryBackfillJob:
                     raise
                 except Exception as exc:
                     self.last_error = str(exc)
+                    self.last_error_chat_id = chat_id
                     try:
                         await asyncio.to_thread(self.store.mark_backfill_failed, chat_id, str(exc))
                     except Exception:
@@ -122,7 +125,9 @@ class ChatHistoryBackfillJob:
             stored_for_chat += stored
 
         await asyncio.to_thread(self.store.mark_backfill_complete, chat_id, last_message_id)
-        self.last_error = ""
+        if self.last_error_chat_id == chat_id or not self.last_error_chat_id:
+            self.last_error = ""
+            self.last_error_chat_id = ""
         logger.info(
             "Chat history backfill completed: chat_id=%s checkpoint=%s scanned=%s stored_text=%s",
             chat_id,

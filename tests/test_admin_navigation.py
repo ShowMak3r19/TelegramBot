@@ -407,12 +407,18 @@ def test_topbar_notification_center_and_mobile_priority_controls() -> None:
         "notifyPanel",
         "notifySummaryBadge",
         "notifyMarkAllReadBtn",
-        "notifyClearRuntimeBtn",
+        "notifyClearAllBtn",
         "notifyFilterBar",
         "notifyList",
         "notifyOpenLogsBtn",
     ):
         assert f'id="{dom_id}"' in index_html
+
+    # 通知栏头部为纯图标「一键已读」「一键清空」，无多余关闭按钮
+    assert 'id="notifyCloseBtn"' not in index_html
+    assert 'data-icon="checkAll"' in index_html
+    assert 'title="一键已读"' in index_html
+    assert 'title="一键清空"' in index_html
 
     # 通知按钮位于顶栏右侧动作区首位，并优先于日志与日夜切换按钮
     assert index_html.index('id="topbarNotifyBtn"') < index_html.index('id="topbarLogsBtn"')
@@ -427,7 +433,9 @@ def test_topbar_notification_center_and_mobile_priority_controls() -> None:
         assert f'"{endpoint}"' in app_js
 
     assert "bell:" in app_js
+    assert "checkAll:" in app_js
     assert "navigateToNotificationTarget" in app_js
+    assert ".notify-item.is-clickable[data-notify-id]" in app_js
     assert "applyNotificationsData" in app_js
     assert "closeNotifyPanel" in app_js
     assert '"notifyPanel"' in ui_studio

@@ -11,10 +11,13 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 _MAX_RUNTIME_INCIDENTS = 50
-_DETAIL_LIMIT = 360
+_DETAIL_LIMIT = 220
 _NORMALIZE_NUM_RE = re.compile(r"\b\d{3,}\b")
 _NORMALIZE_HEX_RE = re.compile(r"\b[0-9a-fA-F]{8,}\b")
 _NORMALIZE_SPACE_RE = re.compile(r"\s+")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
+_CAUSED_BY_RE = re.compile(r"\s*\(caused by [^)]+\)", re.I)
 
 # module_id -> (view_id, display_name, icon_key)
 MODULE_TARGETS: dict[str, tuple[str, str, str]] = {
@@ -34,6 +37,8 @@ MODULE_TARGETS: dict[str, tuple[str, str, str]] = {
     "rex_widget_sync": ("moduleRexWidgetSync", "Rex 模块同步", "rex_widget_sync"),
     "nono_avatar_sync": ("moduleNonoAvatarSync", "NONO 头像同步", "nono_avatar_sync"),
 }
+
+_AI_MODULES: frozenset[str] = frozenset({"ai_reply", "user_profile", "ai_decrypt", "ai_image"})
 
 # Sub-module logger suffixes that map to a parent module id
 _LOGGER_MODULE_ALIASES: dict[str, str] = {
@@ -87,6 +92,167 @@ def _severity_rank(severity: str) -> int:
     return 0 if severity == "error" else 1
 
 
+def _looks_like_raw_log(text: str) -> bool:
+    if not text:
+        return True
+    lowered = text.lower()
+    if any(
+        token in lowered
+        for token in (
+            "traceback",
+            "caused by",
+            "errno",
+            "httperror",
+            "urlerror",
+            "exception",
+            "status_code=",
+            "latency_ms=",
+            "chat_id=",
+            "message_id=",
+            "error_type=",
+            "template=",
+            "sender_id=",
+            "http 4",
+            "http 5",
+        )
+    ):
+        return True
+    cjk_count = len(_CJK_RE.findall(text))
+    ascii_count = len(_ASCII_LETTER_RE.findall(text))
+    if cjk_count == 0 and ascii_count > 0:
+        return True
+    return ascii_count > max(cjk_count * 2, 18)
+
+
+def _humanize_error(raw: Any, *, fallback: str, subject: str = "") -> str:
+    text = _CAUSED_BY_RE.sub("", _clean_detail(raw, limit=400)).strip()
+    lowered = text.lower()
+
+    if any(k in lowered for k in ("channelprivateerror", "channel specified is private", "lack permission to access", "banned from it")):
+        return f"{subject}无访问权限，或账号已退出/被移出该群组".strip()
+    if any(k in lowered for k in ("authkeyunregistered", "sessionrevoked", "sessionexpired", "user_deactivated", "session password needed")):
+        return "Telegram 登录会话已失效，需要重新扫码登录"
+    if any(k in lowered for k in ("peeridinvalid", "chatwriteforbidden", "userbannedinchannel", "chatadminrequired", "channel_private", "write forbidden")):
+        return f"{subject}目标群组或用户不可达，或当前账号缺少发言权限".strip()
+    if any(k in lowered for k in ("floodwait", "flood wait", "too many requests", "rate limit", "http 429", "429 ")):
+        return f"{subject}触发接口频率限制，请稍后重试或降低请求频率".strip()
+    if any(k in lowered for k in ("insufficient_quota", "quota exceeded", "insufficient balance", "billing", "http 402", "余额不足", "配额")):
+        return f"{subject}账户额度或余额不足，请检查服务配额".strip()
+    if any(
+        k in lowered
+        for k in (
+            "unauthorized",
+            "invalid_api_key",
+            "invalid api key",
+            "incorrect api key",
+            "authentication failed",
+            "invalid credentials",
+            "http 401",
+            "401 ",
+            "未登录",
+            "密码错误",
+        )
+    ):
+        return f"{subject}认证失败，请检查密钥或登录账号密码".strip()
+    if any(k in lowered for k in ("forbidden", "http 403", "403 ")):
+        return f"{subject}请求被拒绝，当前账号或密钥缺少权限".strip()
+    if any(k in lowered for k in ("not found", "model_not_found", "http 404", "404 ")):
+        return f"{subject}接口地址或目标模型不存在，请核对配置".strip()
+    if any(k in lowered for k in ("bad gateway", "service unavailable", "gateway timeout", "internal server error", "http 500", "http 502", "http 503", "http 504", "502 ", "503 ", "504 ")):
+        return f"{subject}上游服务返回异常或暂时不可用，请稍后重试".strip()
+    if any(k in lowered for k in ("socks", "proxyerror", "proxy ", "代理连接", "代理失败")):
+        return "网络代理连接异常，请检查代理地址、端口或认证配置"
+    if any(k in lowered for k in ("timed out", "timeout", "read timed out", "超时")):
+        return f"{subject}请求超时，目标服务响应过慢或网络不稳定".strip()
+    if any(
+        k in lowered
+        for k in (
+            "connection refused",
+            "connectionerror",
+            "connecterror",
+            "connection reset",
+            "failed to establish",
+            "cannot connect",
+            "name or service not known",
+            "temporary failure in name resolution",
+            "getaddrinfo",
+            "network is unreachable",
+            "remote disconnected",
+            "sslerror",
+            "certificate verify failed",
+        )
+    ):
+        return f"{subject}网络连接失败，无法访问目标服务".strip()
+    if any(k in lowered for k in ("ffmpeg", "ffprobe", "video to gif", "gif conversion")):
+        return "视频或动图转码失败，源文件可能不受支持或已损坏"
+    if any(k in lowered for k in ("font", "truetype", "pil.")):
+        return "图片生成所需字体或绘图资源异常，无法完成渲染"
+    if any(k in lowered for k in ("sqlite", "database is locked", "disk i/o")):
+        return "本地聊天数据库读写异常，请检查存储空间与磁盘状态"
+    if any(k in lowered for k in ("no space left", "permission denied", "permissionerror")):
+        return "运行目录磁盘空间不足或缺少写入权限"
+    if any(k in lowered for k in ("jsondecode", "expecting value", "returned empty", "空响应", "empty answer")):
+        return f"{subject}上游返回结果为空或格式异常".strip()
+    if any(k in lowered for k in ("no image input", "media download", "media conversion")):
+        return f"{subject}媒体附件读取或下载失败".strip()
+    if any(k in lowered for k in ("no red packet id", "no passphrase", "target button was missing", "no stable id")):
+        return "命中红包规则但未能完整解析口令或按钮，请核对模板规则"
+
+    if not _looks_like_raw_log(text):
+        return _clean_detail(text)
+    return _clean_detail(fallback)
+
+
+def _is_ai_service_config_error(raw: Any) -> bool:
+    lowered = str(raw or "").lower()
+    return any(
+        k in lowered
+        for k in (
+            "unauthorized",
+            "invalid_api_key",
+            "invalid api key",
+            "incorrect api key",
+            "authentication",
+            "http 401",
+            "401 ",
+            "http 402",
+            "insufficient_quota",
+            "quota",
+            "model_not_found",
+            "http 404",
+            "404 ",
+            "configuration error",
+            "未配置",
+            "缺少",
+        )
+    )
+
+
+def _is_proxy_related_error(raw: Any) -> bool:
+    lowered = str(raw or "").lower()
+    return any(k in lowered for k in ("代理", "proxy", "socks"))
+
+
+def _default_module_error_copy(module_id: str, source_name: str) -> str:
+    return {
+        "red_packet": "自动抢红包执行失败，可能是口令解析或发送受限",
+        "send_red_packet": "发红包结算或回复消息失败，请留意群聊状态",
+        "chat_games": "聊天小游戏结算或发送消息失败",
+        "ai_reply": "AI 自动回复请求失败，上游模型暂时无法响应",
+        "user_profile": "群友画像分析失败，模型调用或样本处理异常",
+        "ai_image": "AI 生图请求失败，生图接口暂时不可用或参数受限",
+        "ai_decrypt": "AI 解密答题失败，识图或模型请求异常",
+        "gif": "GIF 动图转换失败，请检查源视频格式与转码状态",
+        "word_cloud": "词云图片生成失败，统计或绘图过程异常",
+        "quote": "语录贴纸生成或保存失败，上游接口可能暂时不可用",
+        "checkin": "自动签到消息发送失败，目标群组或账号可能不可达",
+        "auto_forward": "消息自动转发失败，可能缺少目标会话转发权限",
+        "magnet_import": "磁力数据导入执行失败，请检查服务连接或文件格式",
+        "rex_widget_sync": "Rex 模块同步失败，请检查 Hub 连接与频道权限",
+        "nono_avatar_sync": "NONO 头像同步失败，请检查站点连接与登录状态",
+    }.get(module_id, f"{source_name}运行出现异常")
+
+
 @dataclass
 class _RuntimeIncident:
     id: str
@@ -105,6 +271,7 @@ class _RuntimeIncident:
     updated_at: str
     updated_mono: float
     signature: str
+    last_origin: str = "direct"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -152,7 +319,6 @@ class NotificationLogHandler(logging.Handler):
                 return
             self._center.ingest_error_log(name, message)
         except Exception:
-            # Never allow logging handler errors to disrupt the application
             return
 
 
@@ -164,6 +330,7 @@ class NotificationCenter:
         self._lock = threading.RLock()
         self._runtime_incidents: dict[str, _RuntimeIncident] = {}
         self._live_read_fingerprints: dict[str, str] = {}
+        self._live_dismissed_fingerprints: dict[str, str] = {}
         self._live_first_seen: dict[str, str] = {}
         self.log_handler = NotificationLogHandler(self)
 
@@ -179,6 +346,7 @@ class NotificationCenter:
         *,
         title: str | None = None,
         severity: str = "error",
+        origin: str = "direct",
     ) -> dict[str, Any] | None:
         meta = MODULE_TARGETS.get(module_id)
         if meta is None:
@@ -187,23 +355,43 @@ class NotificationCenter:
                 source_name=module_id or "系统运行",
                 icon="logs",
                 title=title or "功能执行异常",
-                detail=detail,
-                target_view="logs",
-                target_label="查看日志中心",
+                detail=_humanize_error(detail, fallback="功能执行出现异常，请稍后重试"),
+                target_view="",
+                target_label="",
                 severity=severity,
+                origin=origin,
             )
         view_id, default_name, icon = meta
         module = self.app.modules.get(module_id) if getattr(self.app, "modules", None) else None
         source_name = getattr(getattr(module, "card", None), "name", "") or default_name
+        friendly = _humanize_error(
+            detail,
+            fallback=_default_module_error_copy(module_id, source_name),
+        )
+
+        # 仅当用户跳转后有非常明确的可操作项时才提供跳转，否则只做中文问题提示
+        target_view = ""
+        target_label = ""
+        if module_id in _AI_MODULES and _is_ai_service_config_error(detail):
+            target_view = "aiServices"
+            target_label = "前往检查 AI 服务"
+        elif module_id == "red_packet" and any(
+            k in str(detail or "").lower()
+            for k in ("no red packet id", "no passphrase", "target button was missing", "no stable id")
+        ):
+            target_view = view_id
+            target_label = "前往核对红包模板"
+
         return self.record_system_error(
             source_id=module_id,
             source_name=source_name,
             icon=icon,
-            title=title or f"{source_name}执行出错",
-            detail=detail,
-            target_view=view_id,
-            target_label=f"前往{source_name}",
+            title=title or f"{source_name}执行失败",
+            detail=friendly,
+            target_view=target_view,
+            target_label=target_label,
             severity=severity,
+            origin=origin,
         )
 
     def record_system_error(
@@ -214,10 +402,11 @@ class NotificationCenter:
         icon: str,
         title: str,
         detail: str,
-        target_view: str,
+        target_view: str = "",
         target_section: str = "",
         target_label: str = "",
         severity: str = "error",
+        origin: str = "direct",
     ) -> dict[str, Any] | None:
         cleaned_detail = _clean_detail(detail)
         if not cleaned_detail:
@@ -228,12 +417,13 @@ class NotificationCenter:
         now_mono = time.monotonic()
 
         with self._lock:
-            # Merge rapid-fire duplicate reports from the same source (e.g. logger.exception + HandlerResult.failed)
             existing = self._find_matching_incident_locked(source_id, sig, cleaned_detail, now_mono)
             if existing is not None:
-                # Only increment count when this is not a same-tick logger + handler echo
-                is_same_event_echo = (now_mono - existing.updated_mono) < 1.5 and (
-                    cleaned_detail in existing.detail or existing.detail in cleaned_detail
+                # 仅当 logger.exception 与 HandlerResult.failed 在 1.5s 内先后上报同一事件时视为回声不重复计数
+                is_same_event_echo = (
+                    existing.last_origin != origin
+                    and (now_mono - existing.updated_mono) < 1.5
+                    and (cleaned_detail in existing.detail or existing.detail in cleaned_detail)
                 )
                 if not is_same_event_echo:
                     existing.count += 1
@@ -241,11 +431,16 @@ class NotificationCenter:
                     existing.detail = cleaned_detail
                 if title and not is_same_event_echo:
                     existing.title = title
+                if target_view and not existing.target_view:
+                    existing.target_view = target_view
+                    existing.target_section = target_section
+                    existing.target_label = target_label
                 if sev == "error":
                     existing.severity = "error"
                 existing.read = False
                 existing.updated_at = now_str
                 existing.updated_mono = now_mono
+                existing.last_origin = origin
                 return existing.to_dict()
 
             incident_id = f"runtime:{source_id}:{_fingerprint(f'{source_id}|{sig}')}"
@@ -259,13 +454,14 @@ class NotificationCenter:
                 detail=cleaned_detail,
                 target_view=target_view,
                 target_section=target_section,
-                target_label=target_label or f"前往{source_name}",
+                target_label=target_label if target_view else "",
                 count=1,
                 read=False,
                 created_at=now_str,
                 updated_at=now_str,
                 updated_mono=now_mono,
                 signature=sig,
+                last_origin=origin,
             )
             self._runtime_incidents[incident_id] = incident
             self._prune_runtime_locked()
@@ -282,7 +478,6 @@ class NotificationCenter:
         direct = self._runtime_incidents.get(direct_id)
         if direct is not None:
             return direct
-        # Fallback: same source within 1.5s whose text contains/is contained by the existing error
         lowered = detail.lower()
         for item in self._runtime_incidents.values():
             if item.source_id != source_id:
@@ -312,7 +507,7 @@ class NotificationCenter:
                 module = self.app.modules.get(module_id) if getattr(self.app, "modules", None) else None
                 if module is not None and not getattr(module.card, "enabled", False):
                     return
-                self.record_module_error(module_id, message)
+                self.record_module_error(module_id, message, origin="log")
                 return
 
         if logger_name.startswith("telegram_bot.persistence."):
@@ -320,36 +515,10 @@ class NotificationCenter:
                 source_id="chat_history",
                 source_name="群聊历史存储",
                 icon="settings",
-                title="群聊消息归档出错",
-                detail=message,
-                target_view="settings",
-                target_section="settingsGroupsCard",
-                target_label="前往系统配置",
+                title="群聊消息归档异常",
+                detail=_humanize_error(message, fallback="本地群聊数据库写入失败，请检查磁盘空间与权限"),
+                origin="log",
             )
-            return
-
-        if logger_name == "telegram_bot.app":
-            if "Telegram message dispatch failed" in message:
-                self.record_system_error(
-                    source_id="dispatcher",
-                    source_name="消息分发器",
-                    icon="logs",
-                    title="Telegram 消息分发异常",
-                    detail=message,
-                    target_view="logs",
-                    target_label="查看运行日志",
-                )
-            elif "Failed to archive monitored Telegram message text" in message:
-                self.record_system_error(
-                    source_id="chat_history",
-                    source_name="群聊历史存储",
-                    icon="settings",
-                    title="群聊消息归档出错",
-                    detail=message,
-                    target_view="settings",
-                    target_section="settingsGroupsCard",
-                    target_label="前往系统配置",
-                )
 
     def mark_read(self, *, notification_id: str | None = None, mark_all: bool = False) -> dict[str, Any]:
         live_items = self._collect_live_items()
@@ -379,27 +548,36 @@ class NotificationCenter:
             if target_id in self._runtime_incidents:
                 self._runtime_incidents.pop(target_id, None)
             else:
-                # Live faults remain visible until repaired, but dismissing marks them read
                 for item, fp in live_items:
                     if item["id"] == target_id:
+                        self._live_dismissed_fingerprints[target_id] = fp
                         self._live_read_fingerprints[target_id] = fp
                         break
         return self.snapshot()
 
-    def clear_runtime(self) -> dict[str, Any]:
+    def clear_all(self) -> dict[str, Any]:
+        live_items = self._collect_live_items()
         with self._lock:
             self._runtime_incidents.clear()
+            for item, fp in live_items:
+                self._live_dismissed_fingerprints[item["id"]] = fp
+                self._live_read_fingerprints[item["id"]] = fp
         return self.snapshot()
+
+    def clear_runtime(self) -> dict[str, Any]:
+        return self.clear_all()
 
     def snapshot(self) -> dict[str, Any]:
         live_pairs = self._collect_live_items()
         now_str = _now_str()
         with self._lock:
             active_live_ids = {item["id"] for item, _ in live_pairs}
-            # Auto-prune read/first-seen records for live issues that have recovered
             for stale_id in list(self._live_read_fingerprints):
                 if stale_id not in active_live_ids:
                     self._live_read_fingerprints.pop(stale_id, None)
+            for stale_id in list(self._live_dismissed_fingerprints):
+                if stale_id not in active_live_ids:
+                    self._live_dismissed_fingerprints.pop(stale_id, None)
             for stale_id in list(self._live_first_seen):
                 if stale_id not in active_live_ids:
                     self._live_first_seen.pop(stale_id, None)
@@ -407,6 +585,8 @@ class NotificationCenter:
             live_out: list[dict[str, Any]] = []
             for item, fp in live_pairs:
                 nid = item["id"]
+                if self._live_dismissed_fingerprints.get(nid) == fp:
+                    continue
                 first_seen = self._live_first_seen.setdefault(nid, item.get("updated_at") or now_str)
                 item["created_at"] = item.get("created_at") or first_seen
                 item["updated_at"] = item.get("updated_at") or first_seen
@@ -456,7 +636,7 @@ class NotificationCenter:
             icon: str,
             title: str,
             detail: str,
-            target_view: str,
+            target_view: str = "",
             target_section: str = "",
             target_label: str = "",
             at: str = "",
@@ -477,10 +657,10 @@ class NotificationCenter:
                         "detail": cleaned,
                         "target_view": target_view,
                         "target_section": target_section,
-                        "target_label": target_label or f"前往{source_name}",
+                        "target_label": target_label if target_view else "",
                         "count": 1,
                         "read": False,
-                        "dismissible": False,
+                        "dismissible": True,
                         "created_at": ts,
                         "updated_at": ts,
                     },
@@ -497,10 +677,10 @@ class NotificationCenter:
                 source_name="核心服务",
                 icon="power",
                 title="核心服务已停止",
-                detail="Telegram 监听与全部功能模块当前已暂停，点击打开服务控制重新启动。",
+                detail="Telegram 监听与全部功能模块当前已暂停运行。",
                 target_view="dashboard",
                 target_section="serviceMenu",
-                target_label="打开服务控制",
+                target_label="前往启动服务",
             )
 
         # Telegram gateway health
@@ -514,19 +694,27 @@ class NotificationCenter:
             proxy_enabled = bool(getattr(getattr(app, "config", None), "proxy", None) and app.config.proxy.enabled)
 
             if last_error:
-                mentions_proxy = ("代理" in last_error or "proxy" in last_error.lower()) and proxy_enabled
+                mentions_proxy = _is_proxy_related_error(last_error) and proxy_enabled
                 if auth_state == "needs_login":
                     title = "Telegram 账号待扫码登录"
                     severity = "warning"
+                    detail = "当前尚未登录 Telegram 账号，需要扫码完成授权。"
+                    target_label = "前往扫码登录"
                 elif auth_state == "unconfigured":
                     title = "Telegram API 凭据未配置"
                     severity = "warning"
+                    detail = "尚未填写 api_id 或 api_hash，无法连接 Telegram。"
+                    target_label = "前往配置凭据"
                 elif mentions_proxy:
                     title = "Telegram 代理连接异常"
                     severity = "error"
+                    detail = _humanize_error(last_error, fallback="网络代理连接失败，请检查代理地址与连通性")
+                    target_label = "前往检查代理"
                 else:
                     title = "Telegram 连接异常"
                     severity = "error"
+                    detail = _humanize_error(last_error, fallback="连接 Telegram 失败，请检查网络或代理设置后重试")
+                    target_label = "前往重连账号"
                 add_live(
                     nid=f"live:telegram:{auth_state or 'error'}",
                     severity=severity,
@@ -534,10 +722,10 @@ class NotificationCenter:
                     source_name="网络代理" if mentions_proxy else "Telegram 网关",
                     icon="proxy" if mentions_proxy else "telegram",
                     title=title,
-                    detail=last_error,
+                    detail=detail,
                     target_view="settings",
                     target_section="settingsProxyCard" if mentions_proxy else "settingsTelegramAccountCard",
-                    target_label="前往网络代理" if mentions_proxy else "前往 Telegram 登录",
+                    target_label=target_label,
                 )
             elif tg_enabled and not tg_connected and service_state != "stopped":
                 if auth_state == "needs_login":
@@ -548,7 +736,7 @@ class NotificationCenter:
                         source_name="Telegram 网关",
                         icon="telegram",
                         title="Telegram 账号待扫码登录",
-                        detail="当前尚未完成账号登录，请前往「系统配置 → Telegram 账号与登录」扫码登录。",
+                        detail="当前尚未完成账号登录，扫码授权后即可自动上线。",
                         target_view="settings",
                         target_section="settingsTelegramAccountCard",
                         target_label="前往扫码登录",
@@ -561,10 +749,10 @@ class NotificationCenter:
                         source_name="Telegram 网关",
                         icon="telegram",
                         title="Telegram API 凭据未配置",
-                        detail="已启用 Telegram 但缺少 api_id 或 api_hash，请补全配置后重新连接。",
+                        detail="已启用 Telegram 但缺少 api_id 或 api_hash。",
                         target_view="settings",
                         target_section="settingsTelegramAccountCard",
-                        target_label="前往 Telegram 配置",
+                        target_label="前往配置凭据",
                     )
                 else:
                     add_live(
@@ -574,18 +762,21 @@ class NotificationCenter:
                         source_name="Telegram 网关",
                         icon="telegram",
                         title="Telegram 网关未连接",
-                        detail="Telegram 服务已启用但当前处于离线状态，请检查网络/代理配置或尝试重连。",
+                        detail="Telegram 已启用但当前处于离线状态，请检查网络或尝试重连。",
                         target_view="settings",
                         target_section="settingsTelegramAccountCard",
-                        target_label="前往 Telegram 设置",
+                        target_label="前往重连账号",
                     )
 
-        # Chat history backfill
+        # Chat history backfill (纯中文提示，不跳转以免跳进群组列表不知所措)
         backfill = getattr(app, "chat_history_backfill", None)
         if backfill is not None and hasattr(backfill, "status"):
             bf = backfill.status() or {}
             bf_error = str(bf.get("last_error") or "").strip()
             if bf_error:
+                bf_chat_id = str(bf.get("last_error_chat_id") or "").strip()
+                chat_label = self._resolve_monitored_chat_label(bf_chat_id)
+                subject = f"群组「{chat_label}」" if chat_label else "部分监听群组"
                 add_live(
                     nid="live:chat_history:backfill_error",
                     severity="error",
@@ -593,10 +784,11 @@ class NotificationCenter:
                     source_name="历史消息回填",
                     icon="settings",
                     title="群聊历史回填失败",
-                    detail=bf_error,
-                    target_view="settings",
-                    target_section="settingsGroupsCard",
-                    target_label="检查监听群组",
+                    detail=_humanize_error(
+                        bf_error,
+                        fallback=f"{subject}历史消息拉取失败，请检查群组访问权限或稍后再试",
+                        subject=subject,
+                    ),
                 )
 
         # AI provider configuration checks for enabled AI modules
@@ -621,7 +813,7 @@ class NotificationCenter:
                         title="AI 回复服务配置不完整",
                         detail=f"已启用「{'、'.join(reply_users)}」，但 AI 回复服务缺少：{'、'.join(missing)}。",
                         target_view="aiServices",
-                        target_label="前往 AI 服务",
+                        target_label="前往补全 AI 配置",
                     )
 
             img_mod = modules_registry.get("ai_image")
@@ -638,7 +830,7 @@ class NotificationCenter:
                         title="AI 生图服务配置不完整",
                         detail=f"已启用「{img_mod.card.name}」，但 AI 生图服务缺少：{'、'.join(missing)}。",
                         target_view="aiServices",
-                        target_label="前往 AI 服务",
+                        target_label="前往补全 AI 配置",
                     )
 
             # Per-module diagnostics (enabled modules only)
@@ -660,8 +852,9 @@ class NotificationCenter:
                         source_name=name,
                         icon=icon,
                         title=f"{name}运行状态异常",
-                        detail=f"模块当前状态为 {card.status}，请进入模块检查配置或日志。",
+                        detail=f"{name}当前处于异常状态，建议检查模块配置或重启服务。",
                         target_view=view_id,
+                        target_label=f"前往检查{name}",
                     )
 
                 if mid == "magnet_import":
@@ -683,11 +876,25 @@ class NotificationCenter:
                             source_name=name,
                             icon=icon,
                             title="语录贴纸接口未配置",
-                            detail="已启用语录贴纸模块，但尚未填写 Quote API 地址。",
+                            detail="已启用语录贴纸模块，但尚未填写语录生成接口地址。",
                             target_view=view_id,
+                            target_label="前往补全配置",
                         )
 
         return items
+
+    def _resolve_monitored_chat_label(self, chat_id: str) -> str:
+        cleaned = str(chat_id or "").strip()
+        if not cleaned:
+            return ""
+        meta = getattr(getattr(getattr(self.app, "config", None), "telegram", None), "monitored_group_meta", None)
+        if isinstance(meta, dict):
+            entry = meta.get(cleaned)
+            if isinstance(entry, dict):
+                title = str(entry.get("title") or entry.get("name") or "").strip()
+                if title:
+                    return title
+        return cleaned
 
     def _check_magnet_import(
         self,
@@ -717,11 +924,12 @@ class NotificationCenter:
                     title="磁力数据导入缺少连接配置",
                     detail=f"MagnetBoard 缺少：{'、'.join(missing)}，自动与手动导入将无法执行。",
                     target_view=view_id,
+                    target_label="前往补全配置",
                 )
 
         last = metrics.get("last") if isinstance(metrics.get("last"), dict) else {}
         if str(last.get("status") or "") == "failed":
-            file_part = f"{last.get('file')}：" if last.get("file") else ""
+            file_part = f"文件「{last.get('file')}」" if last.get("file") else "最近一次 CSV 文件"
             add_live(
                 nid="live:magnet_import:csv_failed",
                 severity="error",
@@ -729,8 +937,13 @@ class NotificationCenter:
                 source_name=name,
                 icon=icon,
                 title="磁力 CSV 导入失败",
-                detail=f"{file_part}{last.get('detail') or '最近一次 CSV 导入执行失败'}",
+                detail=_humanize_error(
+                    last.get("detail"),
+                    fallback=f"{file_part}导入失败，请检查文件格式或服务连接",
+                    subject=f"{file_part}：",
+                ),
                 target_view=view_id,
+                target_label="前往查看导入记录",
                 at=str(last.get("at") or ""),
             )
 
@@ -744,8 +957,9 @@ class NotificationCenter:
                 source_name=name,
                 icon=icon,
                 title="磁力频道采集失败",
-                detail=str(ch_last.get("detail") or "最近一次频道采集导入失败"),
+                detail=_humanize_error(ch_last.get("detail"), fallback="频道磁力采集执行失败，可前往重新扫描"),
                 target_view=view_id,
+                target_label="前往重试频道采集",
                 at=str(ch_last.get("at") or ""),
             )
 
@@ -759,8 +973,9 @@ class NotificationCenter:
                 source_name=name,
                 icon=icon,
                 title="磁力每周导出失败",
-                detail=str(exp_last.get("detail") or "最近一次导出任务失败"),
+                detail=_humanize_error(exp_last.get("detail"), fallback="每周定时导出任务失败，可前往手动重试"),
                 target_view=view_id,
+                target_label="前往重试导出",
                 at=str(exp_last.get("at") or ""),
             )
 
@@ -774,8 +989,9 @@ class NotificationCenter:
                 source_name=name,
                 icon=icon,
                 title="磁力 AVDB 同步失败",
-                detail=str(avdb_last.get("detail") or "最近一次 AVDB 同步失败"),
+                detail=_humanize_error(avdb_last.get("detail"), fallback="AVDB 资源包下载或导入失败，可前往手动重试"),
                 target_view=view_id,
+                target_label="前往重试 AVDB 同步",
                 at=str(avdb_last.get("at") or ""),
             )
 
@@ -807,11 +1023,12 @@ class NotificationCenter:
                     title="Rex 模块同步配置不完整",
                     detail=f"缺少必要配置：{'、'.join(missing)}。",
                     target_view=view_id,
+                    target_label="前往补全配置",
                 )
 
         last = metrics.get("last") if isinstance(metrics.get("last"), dict) else {}
         if str(last.get("status") or "") == "failed":
-            title_part = f"{last.get('title')}：" if last.get("title") else ""
+            title_part = f"模块「{last.get('title')}」" if last.get("title") else ""
             add_live(
                 nid="live:rex_widget_sync:last_failed",
                 severity="error",
@@ -819,8 +1036,13 @@ class NotificationCenter:
                 source_name=name,
                 icon=icon,
                 title="Rex 模块同步失败",
-                detail=f"{title_part}{last.get('detail') or '最近一次同步执行失败'}",
+                detail=_humanize_error(
+                    last.get("detail"),
+                    fallback=f"{title_part}同步至 Hub 失败，请检查服务连接或手动补扫",
+                    subject=f"{title_part}：" if title_part else "",
+                ),
                 target_view=view_id,
+                target_label="前往重试同步",
                 at=str(last.get("at") or ""),
             )
         elif int(metrics.get("pending_from") or 0) > 0:
@@ -832,8 +1054,9 @@ class NotificationCenter:
                 source_name=name,
                 icon=icon,
                 title="Rex 同步存在待补漏区间",
-                detail=f"从消息 #{pending_from} 起仍有之前失败未补齐的记录，可在模块内手动补扫。",
+                detail=f"从消息 #{pending_from} 起仍有未同步成功的记录，建议手动执行增量补扫。",
                 target_view=view_id,
+                target_label="前往增量补扫",
                 at=str(last.get("at") or ""),
             )
 
@@ -866,6 +1089,7 @@ class NotificationCenter:
                     title="NONO 头像同步缺少连接配置",
                     detail=f"缺少必要凭据：{'、'.join(missing)}。",
                     target_view=view_id,
+                    target_label="前往补全配置",
                 )
 
         if cfg_dict.get("schedule_valid") is False:
@@ -876,8 +1100,9 @@ class NotificationCenter:
                 source_name=name,
                 icon=icon,
                 title="NONO 定时 Cron 表达式无效",
-                detail=str(cfg_dict.get("schedule_description") or "请检查 5 位 Cron 定时计划配置。"),
+                detail="当前的 5 位 Cron 定时计划格式不正确，定时任务不会按期触发。",
                 target_view=view_id,
+                target_label="前往修正定时",
             )
 
         last = metrics.get("last") if isinstance(metrics.get("last"), dict) else {}
@@ -890,8 +1115,9 @@ class NotificationCenter:
                 source_name=name,
                 icon=icon,
                 title="NONO 头像同步失败",
-                detail=str(last.get("detail") or "最近一次扫描执行失败"),
+                detail=_humanize_error(last.get("detail"), fallback="最近一次头像扫描执行失败，可前往重新触发扫描"),
                 target_view=view_id,
+                target_label="前往重试扫描",
                 at=str(last.get("at") or ""),
             )
         elif last_status == "partial":
@@ -902,8 +1128,9 @@ class NotificationCenter:
                 source_name=name,
                 icon=icon,
                 title="NONO 头像同步存在部分失败",
-                detail=str(last.get("detail") or "部分演员头像替换出错，请查看扫描结果详情。"),
+                detail=_humanize_error(last.get("detail"), fallback="本次扫描有部分演员头像替换失败，可前往查看详情"),
                 target_view=view_id,
+                target_label="前往查看结果",
                 at=str(last.get("at") or ""),
             )
 
@@ -919,7 +1146,7 @@ class NotificationCenter:
         last_error = str(metrics.get("last_error") or "").strip()
         if last_error:
             task_label = str(metrics.get("last_failed_task") or "").strip()
-            detail = f"任务「{task_label}」：{last_error}" if task_label else last_error
+            subject = f"签到任务「{task_label}」" if task_label else "自动签到"
             add_live(
                 nid="live:checkin:send_failed",
                 severity="error",
@@ -927,8 +1154,13 @@ class NotificationCenter:
                 source_name=name,
                 icon=icon,
                 title="自动签到发送失败",
-                detail=detail,
+                detail=_humanize_error(
+                    last_error,
+                    fallback=f"{subject}发送失败，请检查目标群组或机器人是否可达",
+                    subject=f"{subject}：",
+                ),
                 target_view=view_id,
+                target_label="前往检查签到任务",
                 at=str(metrics.get("last_failed_at") or ""),
             )
 

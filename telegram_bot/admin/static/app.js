@@ -139,6 +139,7 @@ const ICONS = {
   changelog: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><polyline points="14 3 14 8 19 8"/><line x1="9" y1="13" x2="15" y2="13"/><line x1="9" y1="17" x2="13" y2="17"/>',
   bell: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>',
   check: '<polyline points="20 6 9 17 4 12"/>',
+  checkAll: '<path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/>',
 };
 
 const MODULE_CATEGORY_KEYS = {
@@ -754,7 +755,7 @@ function renderDashboardKpis(data) {
   renderTelegramAccountRuntime(tg);
   window.uiStudio?.onSettingsUpdated?.(tg.monitored_groups || []);
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.4.1";
+    const versionText = project.version ? `v${project.version}` : "v1.4.2";
     topbarVersion.textContent = versionText;
     topbarVersion.title = `${project.name || "Telebot"} ${versionText} · 点击查看更新日志`;
     topbarVersion.setAttribute("aria-label", `当前版本 ${versionText}，点击查看更新日志`);
@@ -3196,7 +3197,7 @@ function renderNotificationPanel() {
   const listEl = document.getElementById("notifyList");
   const summaryBadge = document.getElementById("notifySummaryBadge");
   const markAllBtn = document.getElementById("notifyMarkAllReadBtn");
-  const clearBtn = document.getElementById("notifyClearRuntimeBtn");
+  const clearAllBtn = document.getElementById("notifyClearAllBtn");
   const filterBar = document.getElementById("notifyFilterBar");
   const footHint = document.getElementById("notifyFootHint");
   if (!listEl) return;
@@ -3209,7 +3210,7 @@ function renderNotificationPanel() {
       summaryBadge.textContent = `${info.unread_count} 条未读`;
       summaryBadge.className = `tag ${info.unread_error_count > 0 ? "notify-tag-err" : "notify-tag-warn"}`;
     } else if (info.total_count > 0) {
-      summaryBadge.textContent = `${info.total_count} 项已知`;
+      summaryBadge.textContent = `${info.total_count} 项已读`;
       summaryBadge.className = "tag";
     } else {
       summaryBadge.textContent = "运行正常";
@@ -3217,8 +3218,8 @@ function renderNotificationPanel() {
     }
   }
 
-  markAllBtn?.classList.toggle("hidden", info.unread_count <= 0);
-  clearBtn?.classList.toggle("hidden", info.runtime_count <= 0);
+  if (markAllBtn) markAllBtn.disabled = info.unread_count <= 0;
+  if (clearAllBtn) clearAllBtn.disabled = info.total_count <= 0;
 
   const showFilter = info.live_count > 0 && info.runtime_count > 0;
   if (!showFilter && state.notifyFilter !== "all") {
@@ -3240,10 +3241,15 @@ function renderNotificationPanel() {
       ? items
       : items.filter((item) => item.kind === state.notifyFilter);
 
+  const hasClickable = filtered.some((item) => Boolean(item.target_view));
   if (footHint) {
-    footHint.textContent = items.length
-      ? "点击任意异常项将直接跳转至对应模块排查"
-      : "所有核心服务与已启用模块状态正常";
+    if (!items.length) {
+      footHint.textContent = "所有核心服务与已启用模块状态正常";
+    } else if (hasClickable) {
+      footHint.textContent = "带「→」项可点击直达处理，点击空白处关闭";
+    } else {
+      footHint.textContent = "仅提示异常原因，点击空白处关闭";
+    }
   }
 
   if (!filtered.length) {
@@ -3264,20 +3270,20 @@ function renderNotificationPanel() {
   listEl.innerHTML = filtered
     .map((item) => {
       const severity = item.severity === "warning" ? "warning" : "error";
-      const kindLabel = item.kind === "live" ? "持续故障" : "运行报错";
+      const kindLabel = item.kind === "live" ? "持续异常" : "运行报错";
       const unreadCls = item.read ? "is-read" : "is-unread";
+      const canJump = Boolean(item.target_view);
       const countHtml =
         Number(item.count || 1) > 1
           ? `<span class="notify-count-pill">×${Number(item.count)}</span>`
           : "";
-      const actionBtnHtml = item.dismissible
-        ? `<button type="button" class="notify-item-action" data-notify-action="dismiss" data-notify-id="${escapeAttr(item.id)}" title="忽略并移除此报错" aria-label="忽略并移除此报错">✕</button>`
-        : !item.read
-          ? `<button type="button" class="notify-item-action" data-notify-action="read" data-notify-id="${escapeAttr(item.id)}" title="标记已读" aria-label="标记已读">${iconSvg("check")}</button>`
-          : "";
+      const actionBtnHtml = `<button type="button" class="notify-item-action" data-notify-action="dismiss" data-notify-id="${escapeAttr(item.id)}" title="清除此条通知" aria-label="清除此条通知">✕</button>`;
+      const ctaHtml = canJump
+        ? `<div class="notify-item-cta"><span>${escapeHtml(item.target_label || "前往处理")}</span><span aria-hidden="true">→</span></div>`
+        : "";
       const timeText = formatNotifyTime(item.updated_at || item.created_at);
       return `
-        <article class="notify-item is-${severity} ${unreadCls}" data-notify-id="${escapeAttr(item.id)}" role="button" tabindex="0">
+        <article class="notify-item is-${severity} ${unreadCls} ${canJump ? "is-clickable" : ""}" data-notify-id="${escapeAttr(item.id)}" ${canJump ? 'role="button" tabindex="0"' : ""}>
           <div class="notify-item-ico is-${severity}">
             ${iconSvg(item.icon || "modules")}
           </div>
@@ -3293,10 +3299,7 @@ function renderNotificationPanel() {
               <span>${escapeHtml(item.title || "模块异常")}</span>
             </div>
             ${item.detail ? `<p class="notify-item-detail" title="${escapeAttr(item.detail)}">${escapeHtml(item.detail)}</p>` : ""}
-            <div class="notify-item-cta">
-              <span>${escapeHtml(item.target_label || "前往排查")}</span>
-              <span aria-hidden="true">→</span>
-            </div>
+            ${ctaHtml}
           </div>
           ${actionBtnHtml}
         </article>
@@ -3306,7 +3309,7 @@ function renderNotificationPanel() {
 }
 
 function navigateToNotificationTarget(item) {
-  if (!item) return;
+  if (!item || !item.target_view) return;
   closeNotifyPanel();
 
   if (!item.read) {
@@ -3369,9 +3372,6 @@ document.getElementById("topbarNotifyBtn")?.addEventListener("click", (event) =>
 document.getElementById("notifyBackdrop")?.addEventListener("click", () => {
   closeNotifyPanel();
 });
-document.getElementById("notifyCloseBtn")?.addEventListener("click", () => {
-  closeNotifyPanel();
-});
 document.getElementById("notifyOpenLogsBtn")?.addEventListener("click", () => {
   closeNotifyPanel();
   showView("logs");
@@ -3383,18 +3383,21 @@ document.getElementById("notifyFilterBar")?.addEventListener("click", (event) =>
   renderNotificationPanel();
 });
 document.getElementById("notifyMarkAllReadBtn")?.addEventListener("click", async () => {
+  if (state.notifications.unread_count <= 0) return;
   try {
     const res = await postJson("/api/notifications/read", { all: true });
     if (res?.notifications) applyNotificationsData(res.notifications);
+    showToast("已全部标记为已读", "success");
   } catch (error) {
     showToast(`操作失败：${error.message}`, "error");
   }
 });
-document.getElementById("notifyClearRuntimeBtn")?.addEventListener("click", async () => {
+document.getElementById("notifyClearAllBtn")?.addEventListener("click", async () => {
+  if (state.notifications.total_count <= 0) return;
   try {
     const res = await postJson("/api/notifications/clear", {});
     if (res?.notifications) applyNotificationsData(res.notifications);
-    showToast("已清空运行期报错记录", "success");
+    showToast("已清空全部通知", "success");
   } catch (error) {
     showToast(`清空失败：${error.message}`, "error");
   }
@@ -3415,14 +3418,14 @@ document.getElementById("notifyList")?.addEventListener("click", async (event) =
     }
     return;
   }
-  const card = event.target.closest(".notify-item[data-notify-id]");
+  const card = event.target.closest(".notify-item.is-clickable[data-notify-id]");
   if (!card) return;
   const target = (state.notifications.items || []).find((entry) => entry.id === card.dataset.notifyId);
   if (target) navigateToNotificationTarget(target);
 });
 document.getElementById("notifyList")?.addEventListener("keydown", (event) => {
   if (event.key !== "Enter" && event.key !== " ") return;
-  const card = event.target.closest(".notify-item[data-notify-id]");
+  const card = event.target.closest(".notify-item.is-clickable[data-notify-id]");
   if (!card || event.target.closest("[data-notify-action]")) return;
   event.preventDefault();
   const target = (state.notifications.items || []).find((entry) => entry.id === card.dataset.notifyId);

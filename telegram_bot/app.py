@@ -206,11 +206,8 @@ class TelegramBotApplication:
                 source_id="chat_history",
                 source_name="群聊历史存储",
                 icon="settings",
-                title="群聊消息归档出错",
-                detail=str(exc) or type(exc).__name__,
-                target_view="settings",
-                target_section="settingsGroupsCard",
-                target_label="前往系统配置",
+                title="群聊消息归档异常",
+                detail="本地群聊数据库写入失败，请检查磁盘空间与目录权限。",
             )
             logger.exception("Failed to archive monitored Telegram message text")
         try:
@@ -245,9 +242,7 @@ class TelegramBotApplication:
                 source_name="消息分发器",
                 icon="logs",
                 title="Telegram 消息分发异常",
-                detail=str(exc) or type(exc).__name__,
-                target_view="logs",
-                target_label="查看运行日志",
+                detail="消息分发过程中发生内部异常，部分群聊指令可能未能响应。",
             )
             logger.exception("Telegram message dispatch failed")
 

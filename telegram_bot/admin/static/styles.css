@@ -7636,6 +7636,7 @@ svg.ui-badge-svg .ico-line {
   backdrop-filter: blur(6px);
   -webkit-backdrop-filter: blur(6px);
   touch-action: none;
+  cursor: pointer;
 }
 
 [data-theme="light"] .notify-backdrop {
@@ -7741,12 +7742,33 @@ svg.ui-badge-svg .ico-line {
   flex-shrink: 0;
 }
 
-.notify-close-btn {
-  width: 1.9rem !important;
-  min-width: 1.9rem !important;
-  min-height: 1.9rem !important;
-  border-radius: 0.58rem;
-  font-size: 0.82rem;
+.notify-head-action-btn {
+  width: 2rem !important;
+  min-width: 2rem !important;
+  min-height: 2rem !important;
+  border-radius: 0.62rem;
+  border-color: var(--border);
+  background: var(--surface-recessed);
+  color: var(--ink-secondary);
+  box-shadow: none;
+}
+
+.notify-head-action-btn:hover:not(:disabled) {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  transform: none;
+}
+
+.notify-head-action-btn.notify-clear-btn:hover:not(:disabled) {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.notify-head-action-btn:disabled {
+  opacity: 0.36;
+  cursor: not-allowed;
 }
 
 .notify-filter-bar {
@@ -7857,12 +7879,16 @@ svg.ui-badge-svg .ico-line {
   border-radius: 0.88rem;
   border: 1px solid var(--border);
   background: var(--surface-recessed);
-  cursor: pointer;
+  cursor: default;
   flex-shrink: 0;
   transition:
     border-color 150ms var(--ease-out),
     background 150ms var(--ease-out),
     transform 150ms var(--ease-out);
+}
+
+.notify-item.is-clickable {
+  cursor: pointer;
 }
 
 .notify-item.is-unread.is-error {
@@ -7879,8 +7905,8 @@ svg.ui-badge-svg .ico-line {
   opacity: 0.76;
 }
 
-.notify-item:hover,
-.notify-item:focus-visible {
+.notify-item.is-clickable:hover,
+.notify-item.is-clickable:focus-visible {
   opacity: 1;
   border-color: var(--accent-border);
   background: var(--surface-hover);
@@ -8088,8 +8114,8 @@ svg.ui-badge-svg .ico-line {
   border-color: rgba(80, 47, 43, 0.12);
 }
 
-[data-theme="light"] .notify-item:hover,
-[data-theme="light"] .notify-item:focus-visible {
+[data-theme="light"] .notify-item.is-clickable:hover,
+[data-theme="light"] .notify-item.is-clickable:focus-visible {
   background: rgba(255, 255, 255, 0.82);
 }
 
