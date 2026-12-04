@@ -2,6 +2,13 @@
 
 本文件记录 Telebot 每次版本升级的主要功能更新、修复与架构变更，按版本号倒序排列。
 
+## v1.4.4 (2026-12-04)
+
+### 顶栏版本号支持 Docker 镜像更新检查、可更新角标与远端新版本日志预览
+- **后端 GHCR 镜像更新检查器（`telegram_bot/admin/update_checker.py`）**：严格以 `ghcr.io/showmak3r19/telegrambot:latest` 最新已推送多架构镜像清单为准（经系统 HTTP 代理配置发起请求，避免 CI 构建未完成时误报），自动读取镜像版本标签与 `org.opencontainers.image.revision`，并按该精确 commit 拉取对应 `CHANGELOG.md` 合并解析新版本更新日志；服务启动后自动延迟首检并每 6 小时定时复查，结果随 `/api/status` 返回，同时新增 `GET /api/update/status` 与 `POST /api/update/check` 接口支持随时手动立即复查。
+- **右上角版本号「新」角标与更新日志弹窗升级**：检测到新版本镜像时，右上角版本号胶囊自动点亮翠绿浮动「新」角标（紧凑适配桌面与移动端）；点开版本号弹窗后，顶部展示「发现新版本镜像」毛玻璃提示横幅（含镜像构建时间、提交摘要、仓库入口与 `docker compose pull && docker compose up -d` 一键复制按钮），下方列表无缝置顶并高亮标注高于当前运行版本的全部远端新版本更新日志，工具栏按钮升级为「检查更新」。
+- **CI 镜像构建注入包版本标签（`.github/workflows/docker-publish.yml`）**：多架构镜像构建时同步写入 `org.telebot.version` OCI 标签，无更新时无需额外拉取远端更新日志即可完成快速校验。
+
 ## v1.4.3 (2026-12-04)
 
 ### 修复通知全部已读后仍残留红点提示的问题

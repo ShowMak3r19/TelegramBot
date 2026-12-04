@@ -45,6 +45,16 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Read package version
+        id: pkg
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import pathlib, re
+          text = pathlib.Path("telegram_bot/__init__.py").read_text(encoding="utf-8")
+          match = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', text)
+          print(f"version={match.group(1) if match else ''}")
+          EOF
+
       - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@v5
@@ -59,6 +69,7 @@ jobs:
             org.opencontainers.image.source=https://github.com/ShowMak3r19/TelegramBot
             org.opencontainers.image.title=Telebot
             org.opencontainers.image.description=Telebot - Modular Telegram Bot & Web Console
+            org.telebot.version=${{ steps.pkg.outputs.version }}
 
       - name: Build and push multi-arch image
         uses: docker/build-push-action@v6

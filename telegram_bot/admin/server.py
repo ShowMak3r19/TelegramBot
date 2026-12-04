@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from telegram_bot.admin.changelog import load_changelog
+from telegram_bot.admin.update_checker import ImageUpdateChecker
 from telegram_bot.admin.ui_preferences import (
     MAX_SKIN_BODY_BYTES,
     MAX_WALLPAPER_BODY_BYTES,
@@ -276,7 +277,15 @@ class AdminServer:
                 elif parsed.path == "/api/notifications":
                     self._json(app.notifications_snapshot())
                 elif parsed.path == "/api/changelog":
-                    self._json(load_changelog(app.project_root))
+                    if hasattr(app, "changelog_snapshot"):
+                        self._json(app.changelog_snapshot())
+                    else:
+                        self._json(load_changelog(app.project_root))
+                elif parsed.path == "/api/update/status":
+                    if hasattr(app, "update_status_snapshot"):
+                        self._json(app.update_status_snapshot())
+                    else:
+                        self._json(ImageUpdateChecker(project_root=app.project_root, enabled=False).snapshot())
                 elif parsed.path == "/api/modules":
                     self._json({"modules": app.modules.cards()})
                 elif parsed.path == "/api/modules/export":
@@ -382,6 +391,14 @@ class AdminServer:
                     elif parsed.path == "/api/notifications/clear":
                         snapshot = app.clear_runtime_notifications()
                         self._json({"ok": True, "notifications": snapshot})
+                    elif parsed.path == "/api/update/check":
+                        if hasattr(app, "check_image_update"):
+                            self._json(app.check_image_update())
+                        else:
+                            self._json(
+                                {"ok": False, "error": "当前实例未启用镜像更新检查"},
+                                HTTPStatus.SERVICE_UNAVAILABLE,
+                            )
                     elif parsed.path == "/api/telegram/qr/start":
                         body = self._body_json()
                         try:

@@ -15,6 +15,7 @@ from typing import Any, Callable, TypeVar
 
 from . import __version__
 from .admin import AdminServer
+from .admin.update_checker import ImageUpdateChecker
 from .config import AIProviderConfig, AppConfig, ProxyConfig, _mask_secret
 from .jobs import ChatHistoryBackfillJob
 from .logging_setup import RecentLogBuffer, configure_logging
@@ -110,6 +111,10 @@ class TelegramBotApplication:
             rex_widget_sync.set_history_reader(self.telegram.iter_history_messages)
         self.admin = AdminServer(self)
         self.notifications = NotificationCenter(self)
+        self.update_checker = ImageUpdateChecker(
+            project_root=self.project_root,
+            current_version=__version__,
+        )
         self.loop: asyncio.AbstractEventLoop | None = None
         self.service_state = "starting"
         self.dashboard_history: list[dict[str, float]] = []
@@ -132,6 +137,7 @@ class TelegramBotApplication:
         logger.info("Starting %s %s", self.config.project_name, __version__)
         self.admin.start()
         await self.start_service()
+        self.update_checker.start()
         stop_event = asyncio.Event()
         self._stop_event = stop_event
         await stop_event.wait()
@@ -180,6 +186,7 @@ class TelegramBotApplication:
             raise
 
     async def shutdown(self) -> None:
+        await self.update_checker.stop()
         await self.stop_service()
         self.chat_history.close()
         self.admin.stop()
@@ -265,6 +272,7 @@ class TelegramBotApplication:
             "history": self.dashboard_history,
             "modules": self.modules.cards(),
             "notifications": self.notifications.snapshot(),
+            "update": self.update_checker.snapshot(),
             "logs": {
                 "dir": self.config.logs.dir,
                 "file_name": self.config.logs.file_name,
@@ -335,6 +343,21 @@ class TelegramBotApplication:
 
     def clear_runtime_notifications(self) -> dict[str, Any]:
         return self.notifications.clear_runtime()
+
+    def update_status_snapshot(self) -> dict[str, Any]:
+        return self.update_checker.snapshot()
+
+    def changelog_snapshot(self) -> dict[str, Any]:
+        return self.update_checker.changelog_payload(self.project_root)
+
+    def check_image_update(self) -> dict[str, Any]:
+        update = self.update_checker.check_now()
+        changelog = self.update_checker.changelog_payload(self.project_root)
+        return {
+            "ok": not bool(update.get("error")),
+            "update": update,
+            "changelog": changelog,
+        }
 
     def _schedule_module_action(self, module_id: str, action: Callable[[], Any]) -> None:
         loop = getattr(self, "loop", None)

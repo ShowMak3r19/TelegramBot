@@ -488,6 +488,38 @@ def test_magnet_channel_history_button_modal_and_momo_link_present() -> None:
     assert ".magnet-channel-link" in styles_css
 
 
+def test_topbar_version_update_badge_and_changelog_banner_controls() -> None:
+    admin_static = ROOT / "telegram_bot" / "admin" / "static"
+    index_html = (admin_static / "index.html").read_text(encoding="utf-8")
+    app_js = (admin_static / "app.js").read_text(encoding="utf-8")
+    styles_css = (admin_static / "styles.css").read_text(encoding="utf-8")
+
+    for dom_id in (
+        "topbarVersion",
+        "topbarVersionText",
+        "topbarVersionBadge",
+        "changelogUpdateHeaderBadge",
+        "changelogUpdateBanner",
+        "changelogRefreshBtn",
+        "changelogRefreshLabel",
+    ):
+        assert f'id="{dom_id}"' in index_html
+
+    assert '"/api/update/check"' in app_js
+    assert "applyImageUpdateStatus" in app_js
+    assert "renderTopbarVersionUpdateIndicator" in app_js
+    assert "renderChangelogUpdateBanner" in app_js
+    assert "triggerImageUpdateCheck" in app_js
+    assert "copyTextWithFeedback" in app_js
+
+    assert ".version-update-badge" in styles_css
+    assert ".topbar-version-pill.has-update" in styles_css
+    assert ".changelog-update-banner" in styles_css
+    assert ".changelog-release.is-update" in styles_css
+    assert ".changelog-badge.update" in styles_css
+
+
+
 
 def test_admin_sections_are_balanced_and_panels_belong_to_views() -> None:
     from html.parser import HTMLParser

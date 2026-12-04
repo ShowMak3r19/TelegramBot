@@ -44,6 +44,7 @@ const state = {
   },
   notifyFilter: "all",
   notifyOpen: false,
+  imageUpdate: null,
 };
 
 const LOG_REFRESH_INTERVAL_KEY = "telegrambot.logs.refreshIntervalSeconds.v1";
@@ -680,6 +681,9 @@ async function refreshStatus() {
   document.getElementById("serviceState").className = `status-pill ${data.service.state}`;
 
   renderDashboardKpis(data);
+  if (data && data.update) {
+    applyImageUpdateStatus(data.update);
+  }
   if (data && data.notifications) {
     applyNotificationsData(data.notifications);
   }
@@ -755,12 +759,16 @@ function renderDashboardKpis(data) {
   renderTelegramAccountRuntime(tg);
   window.uiStudio?.onSettingsUpdated?.(tg.monitored_groups || []);
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.4.3";
-    topbarVersion.textContent = versionText;
-    topbarVersion.title = `${project.name || "Telebot"} ${versionText} · 点击查看更新日志`;
-    topbarVersion.setAttribute("aria-label", `当前版本 ${versionText}，点击查看更新日志`);
+    const versionText = project.version ? `v${project.version}` : "v1.4.4";
+    const versionTextEl = document.getElementById("topbarVersionText");
+    if (versionTextEl) {
+      versionTextEl.textContent = versionText;
+    } else {
+      topbarVersion.textContent = versionText;
+    }
     const changelogBadge = document.getElementById("changelogCurrentBadge");
     if (changelogBadge) changelogBadge.textContent = `当前 ${versionText}`;
+    renderTopbarVersionUpdateIndicator();
   }
 
   const msgValue = document.getElementById("kpiMsgValue");
@@ -2764,10 +2772,111 @@ document.getElementById("magnetChannelHistoryList")?.addEventListener("keydown",
 const changelogState = {
   data: null,
   loading: false,
+  checkingUpdate: false,
   error: "",
   version: "all",
   query: "",
 };
+
+function parseSemverParts(raw) {
+  const match = String(raw || "")
+    .trim()
+    .match(/^[vV]?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/);
+  if (!match) return null;
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    prerelease: match[4] || "",
+  };
+}
+
+function compareSemver(left, right) {
+  const a = parseSemverParts(left);
+  const b = parseSemverParts(right);
+  if (!a || !b) return 0;
+  if (a.major !== b.major) return a.major > b.major ? 1 : -1;
+  if (a.minor !== b.minor) return a.minor > b.minor ? 1 : -1;
+  if (a.patch !== b.patch) return a.patch > b.patch ? 1 : -1;
+  if (!a.prerelease && b.prerelease) return 1;
+  if (a.prerelease && !b.prerelease) return -1;
+  if (a.prerelease === b.prerelease) return 0;
+  return a.prerelease > b.prerelease ? 1 : -1;
+}
+
+function formatUpdateTimestamp(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return "";
+  const dt = new Date(text);
+  if (Number.isNaN(dt.getTime())) return text;
+  const pad = (n) => String(n).padStart(2, "0");
+  const now = new Date();
+  const sameDay =
+    dt.getFullYear() === now.getFullYear() &&
+    dt.getMonth() === now.getMonth() &&
+    dt.getDate() === now.getDate();
+  if (sameDay) {
+    return `${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+  }
+  const sameYear = dt.getFullYear() === now.getFullYear();
+  if (sameYear) {
+    return `${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+  }
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+}
+
+function renderTopbarVersionUpdateIndicator() {
+  const topbarVersion = document.getElementById("topbarVersion");
+  const badge = document.getElementById("topbarVersionBadge");
+  if (!topbarVersion) return;
+
+  const project = state.status?.project || {};
+  const update = state.imageUpdate || changelogState.data?.update || null;
+  const versionText = project.version ? `v${project.version}` : "v1.4.4";
+  const hasUpdate = Boolean(update?.update_available && update?.latest_tag);
+
+  topbarVersion.classList.toggle("has-update", hasUpdate);
+  if (badge) {
+    badge.classList.toggle("hidden", !hasUpdate);
+    badge.textContent = "新";
+  }
+
+  if (hasUpdate) {
+    const newerCount = Number(update.newer_count || 0);
+    const countHint = newerCount > 1 ? `（领先 ${newerCount} 个版本）` : "";
+    topbarVersion.title = `发现新镜像 ${update.latest_tag}${countHint} · 当前 ${versionText} · 点击查看新版本更新日志`;
+    topbarVersion.setAttribute(
+      "aria-label",
+      `当前版本 ${versionText}，发现可更新镜像 ${update.latest_tag}，点击查看更新日志`
+    );
+  } else {
+    topbarVersion.title = `${project.name || "Telebot"} ${versionText} · 点击查看更新日志与检查镜像更新`;
+    topbarVersion.setAttribute("aria-label", `当前版本 ${versionText}，点击查看更新日志`);
+  }
+}
+
+function applyImageUpdateStatus(update) {
+  if (!update || typeof update !== "object") return;
+  const prevLatest = state.imageUpdate?.latest_version || "";
+  const prevAvailable = Boolean(state.imageUpdate?.update_available);
+  state.imageUpdate = { ...update };
+  renderTopbarVersionUpdateIndicator();
+
+  const nextLatest = state.imageUpdate.latest_version || "";
+  const nextAvailable = Boolean(state.imageUpdate.update_available);
+  const dialog = document.getElementById("changelogDialog");
+  const dialogOpen = dialog && !dialog.classList.contains("hidden");
+  if (prevAvailable !== nextAvailable || prevLatest !== nextLatest) {
+    changelogState.data = null;
+    if (dialogOpen) {
+      void loadChangelogData(true);
+      return;
+    }
+  }
+  if (dialogOpen) {
+    renderChangelogDialog();
+  }
+}
 
 function escapeRegExp(value) {
   return String(value || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -2825,16 +2934,91 @@ function syncChangelogVersionOptions(releases) {
   const select = document.getElementById("changelogVersionSelect");
   if (!select) return;
   const current = changelogState.version || "all";
+  const currentVersion = String(
+    changelogState.data?.current_version || state.status?.project?.version || ""
+  ).replace(/^v/i, "");
   const options = [`<option value="all">全部版本 (${releases.length})</option>`];
   releases.forEach((rel) => {
-    const tag = String(rel.tag || `v${rel.version || ""}`);
+    const ver = String(rel.version || "").replace(/^v/i, "");
+    const tag = String(rel.tag || (ver ? `v${ver}` : ""));
+    const isUpdate = Boolean(rel.is_update) || (currentVersion && ver && compareSemver(ver, currentVersion) > 0);
+    const suffix = isUpdate ? "（可更新）" : "";
     const date = rel.date ? ` · ${rel.date}` : "";
-    options.push(`<option value="${escapeAttr(rel.version || tag)}">${escapeHtml(`${tag}${date}`)}</option>`);
+    options.push(`<option value="${escapeAttr(ver || tag)}">${escapeHtml(`${tag}${suffix}${date}`)}</option>`);
   });
   select.innerHTML = options.join("");
   const valid = current === "all" || releases.some((rel) => (rel.version || rel.tag) === current);
   select.value = valid ? current : "all";
   changelogState.version = select.value;
+}
+
+function renderChangelogUpdateBanner(update, currentTag) {
+  const bannerEl = document.getElementById("changelogUpdateBanner");
+  const headerBadgeEl = document.getElementById("changelogUpdateHeaderBadge");
+  if (!bannerEl) return;
+
+  const hasUpdate = Boolean(update?.update_available && update?.latest_tag);
+  if (headerBadgeEl) {
+    headerBadgeEl.classList.toggle("hidden", !hasUpdate);
+    if (hasUpdate) {
+      headerBadgeEl.textContent = `可更新至 ${update.latest_tag}`;
+    }
+  }
+
+  if (!hasUpdate) {
+    bannerEl.classList.add("hidden");
+    bannerEl.innerHTML = "";
+    return;
+  }
+
+  const latestTag = String(update.latest_tag || "");
+  const newerCount = Number(update.newer_count || 0);
+  const createdText = formatUpdateTimestamp(update.image_created);
+  const revShort = String(update.image_revision || "").slice(0, 7);
+  const imageName = String(update.image || "ghcr.io/showmak3r19/telegrambot:latest");
+  const upgradeCmd = String(update.upgrade_command || "docker compose pull && docker compose up -d");
+  const safeSourceUrl = normalizeSafeHttpUrl(update.source_url || "");
+  const detailParts = [
+    `当前 ${currentTag}`,
+    createdText ? `镜像发布于 ${createdText}` : "",
+    revShort ? `提交 ${revShort}` : "",
+  ].filter(Boolean);
+
+  bannerEl.classList.remove("hidden");
+  bannerEl.innerHTML = `
+    <div class="changelog-update-banner-head">
+      <div class="changelog-update-banner-title">
+        <span class="changelog-update-dot" aria-hidden="true"></span>
+        <strong>发现新版本镜像 ${escapeHtml(latestTag)}</strong>
+        ${newerCount > 1 ? `<span class="changelog-badge update">领先 ${newerCount} 个版本</span>` : '<span class="changelog-badge update">镜像已就绪</span>'}
+      </div>
+      ${
+        safeSourceUrl
+          ? `<a class="ghost-btn compact-btn changelog-update-link" href="${escapeAttr(safeSourceUrl)}" target="_blank" rel="noopener noreferrer">查看仓库</a>`
+          : ""
+      }
+    </div>
+    <p class="changelog-update-banner-desc">
+      <span>${escapeHtml(detailParts.join(" · "))}</span>
+      <span class="changelog-update-image-ref">${escapeHtml(imageName)}</span>
+    </p>
+    <div class="changelog-upgrade-bar">
+      <code class="changelog-upgrade-cmd">${escapeHtml(upgradeCmd)}</code>
+      <button type="button" class="ghost-btn compact-btn changelog-copy-cmd-btn" data-copy-upgrade-cmd="${escapeAttr(upgradeCmd)}">
+        <span class="nav-ico mini-ico">${iconSvg("copy")}</span>
+        <span>复制升级命令</span>
+      </button>
+    </div>
+    ${
+      update.error
+        ? `<div class="changelog-update-warn">${escapeHtml(update.error)}</div>`
+        : ""
+    }
+  `;
+  bannerEl.querySelector("[data-copy-upgrade-cmd]")?.addEventListener("click", (event) => {
+    const cmd = event.currentTarget.getAttribute("data-copy-upgrade-cmd") || upgradeCmd;
+    void copyTextWithFeedback(cmd, "已复制 Docker 升级命令");
+  });
 }
 
 function renderChangelogDialog() {
@@ -2843,19 +3027,31 @@ function renderChangelogDialog() {
   const footEl = document.getElementById("changelogFootHint");
   const subtitleEl = document.getElementById("changelogDialogSubtitle");
   const badgeEl = document.getElementById("changelogCurrentBadge");
+  const refreshBtn = document.getElementById("changelogRefreshBtn");
+  const refreshLabel = document.getElementById("changelogRefreshLabel");
   if (!listEl || !metaEl) return;
 
   const data = changelogState.data;
-  const fallbackVersion = String(state.status?.project?.version || "1.2.7").replace(/^v/i, "");
+  const update = state.imageUpdate || data?.update || null;
+  const fallbackVersion = String(state.status?.project?.version || "1.4.4").replace(/^v/i, "");
   const currentVersion = String(data?.current_version || fallbackVersion).replace(/^v/i, "");
-  const currentTag = currentVersion ? `v${currentVersion}` : "v1.2.7";
+  const currentTag = currentVersion ? `v${currentVersion}` : "v1.4.4";
   if (badgeEl) badgeEl.textContent = `当前 ${currentTag}`;
   if (subtitleEl && data?.intro) subtitleEl.textContent = data.intro;
+  if (refreshBtn) {
+    refreshBtn.disabled = Boolean(changelogState.loading || changelogState.checkingUpdate);
+    refreshBtn.classList.toggle("is-busy", Boolean(changelogState.checkingUpdate));
+  }
+  if (refreshLabel) {
+    refreshLabel.textContent = changelogState.checkingUpdate ? "检查中…" : "检查更新";
+  }
+
+  renderChangelogUpdateBanner(update, currentTag);
 
   if (changelogState.loading && !data) {
     metaEl.innerHTML = `<span class="tag">正在加载更新日志…</span>`;
     listEl.innerHTML = `<div class="empty-state">正在读取各版本更新日志…</div>`;
-    if (footEl) footEl.textContent = "正在从服务端同步 CHANGELOG.md…";
+    if (footEl) footEl.textContent = "正在从服务端同步更新日志…";
     return;
   }
 
@@ -2895,18 +3091,40 @@ function renderChangelogDialog() {
     return parts.filter(Boolean).join("\n").toLowerCase().includes(qLower);
   });
 
-  const latestTag = releases[0]?.tag || currentTag;
-  metaEl.innerHTML = `
-    <span class="tag enabled">当前运行 ${escapeHtml(currentTag)}</span>
-    <span class="tag">共 ${releases.length} 个版本</span>
-    ${latestTag && latestTag !== currentTag ? `<span class="tag">日志最新 ${escapeHtml(latestTag)}</span>` : ""}
-    ${q || selectedVersion !== "all" ? `<span class="tag">当前显示 ${filtered.length} 个版本</span>` : ""}
-  `;
+  const metaTags = [
+    `<span class="tag enabled">当前运行 ${escapeHtml(currentTag)}</span>`,
+  ];
+  if (changelogState.checkingUpdate || update?.checking) {
+    metaTags.push('<span class="tag">正在检查 GHCR 镜像更新…</span>');
+  } else if (update?.update_available && update?.latest_tag) {
+    metaTags.push(`<span class="tag update">最新镜像 ${escapeHtml(update.latest_tag)}</span>`);
+  } else if (update?.status === "up_to_date") {
+    metaTags.push('<span class="tag update">已是最新镜像</span>');
+  } else if (update?.status === "error" && update?.error) {
+    metaTags.push(
+      `<span class="tag disabled" title="${escapeAttr(update.error)}">镜像检查失败</span>`
+    );
+  }
+  const checkedTime = formatUpdateTimestamp(update?.checked_at);
+  if (checkedTime) {
+    metaTags.push(`<span class="tag">检查于 ${escapeHtml(checkedTime)}</span>`);
+  }
+  metaTags.push(`<span class="tag">共 ${releases.length} 个版本</span>`);
+  if (q || selectedVersion !== "all") {
+    metaTags.push(`<span class="tag">当前显示 ${filtered.length} 个版本</span>`);
+  }
+  metaEl.innerHTML = metaTags.join("");
 
   if (footEl) {
-    footEl.textContent = changelogState.loading
-      ? "正在刷新最新更新日志…"
-      : `数据来源：CHANGELOG.md · 按版本号倒序共收录 ${releases.length} 个版本`;
+    if (changelogState.checkingUpdate) {
+      footEl.textContent = "正在查询 GHCR 最新镜像清单并同步远端更新日志…";
+    } else if (changelogState.loading) {
+      footEl.textContent = "正在刷新最新更新日志…";
+    } else if (update?.update_available && data?.source === "remote+local") {
+      footEl.textContent = `已合并远端新镜像与本地更新日志 · 共收录 ${releases.length} 个版本`;
+    } else {
+      footEl.textContent = `数据来源：CHANGELOG.md · 按版本号倒序共收录 ${releases.length} 个版本`;
+    }
   }
 
   if (!releases.length) {
@@ -2925,12 +3143,22 @@ function renderChangelogDialog() {
   const latestVersionKey = releases[0]?.version || "";
   listEl.innerHTML = filtered
     .map((rel) => {
-      const ver = String(rel.version || "");
+      const ver = String(rel.version || "").replace(/^v/i, "");
       const tag = String(rel.tag || (ver ? `v${ver}` : ""));
-      const isCurrent = Boolean(currentVersion && ver && ver === currentVersion);
+      const isCurrent = Boolean(
+        rel.is_current || (currentVersion && ver && compareSemver(ver, currentVersion) === 0)
+      );
+      const isUpdate = Boolean(
+        rel.is_update || (currentVersion && ver && compareSemver(ver, currentVersion) > 0)
+      );
       const isLatest = Boolean(latestVersionKey && ver === latestVersionKey);
       const badges = [];
-      if (isCurrent) {
+      if (isUpdate) {
+        if (isLatest) {
+          badges.push('<span class="changelog-badge update">最新镜像</span>');
+        }
+        badges.push('<span class="changelog-badge latest">可更新</span>');
+      } else if (isCurrent) {
         badges.push('<span class="changelog-badge current">当前版本</span>');
       } else if (isLatest) {
         badges.push('<span class="changelog-badge latest">最新</span>');
@@ -2960,8 +3188,16 @@ function renderChangelogDialog() {
         })
         .join("");
 
+      const cardClasses = [
+        "changelog-release",
+        isCurrent ? "is-current" : "",
+        isUpdate ? "is-update" : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+
       return `
-        <article class="changelog-release ${isCurrent ? "is-current" : ""}" data-version="${escapeAttr(ver)}">
+        <article class="${cardClasses}" data-version="${escapeAttr(ver)}">
           <div class="changelog-release-head">
             <div class="changelog-release-title">
               <span class="changelog-version-tag">${highlightEscapedText(tag, q)}</span>
@@ -2982,14 +3218,16 @@ async function loadChangelogData(forceRefresh = false) {
     renderChangelogDialog();
     return;
   }
-  const refreshBtn = document.getElementById("changelogRefreshBtn");
   changelogState.loading = true;
   changelogState.error = "";
-  if (refreshBtn) refreshBtn.disabled = true;
   renderChangelogDialog();
   try {
     const payload = await getJson("/api/changelog");
     changelogState.data = payload;
+    if (payload?.update) {
+      state.imageUpdate = { ...payload.update };
+      renderTopbarVersionUpdateIndicator();
+    }
     syncChangelogVersionOptions(Array.isArray(payload?.releases) ? payload.releases : []);
   } catch (error) {
     changelogState.error = error.message || "请求失败";
@@ -2998,7 +3236,42 @@ async function loadChangelogData(forceRefresh = false) {
     }
   } finally {
     changelogState.loading = false;
-    if (refreshBtn) refreshBtn.disabled = false;
+    renderChangelogDialog();
+  }
+}
+
+async function triggerImageUpdateCheck(showFeedback = true) {
+  if (changelogState.checkingUpdate) return;
+  changelogState.checkingUpdate = true;
+  renderChangelogDialog();
+  try {
+    const result = await postJson("/api/update/check", {});
+    if (result?.update) {
+      state.imageUpdate = { ...result.update };
+      renderTopbarVersionUpdateIndicator();
+    }
+    if (result?.changelog) {
+      changelogState.data = result.changelog;
+      changelogState.error = "";
+      syncChangelogVersionOptions(Array.isArray(result.changelog.releases) ? result.changelog.releases : []);
+    }
+    if (showFeedback && result?.update) {
+      const upd = result.update;
+      if (upd.update_available && upd.latest_tag) {
+        const suffix = Number(upd.newer_count || 0) > 1 ? `（领先 ${upd.newer_count} 个版本）` : "";
+        showToast(`发现新版本镜像 ${upd.latest_tag}${suffix}`, "success");
+      } else if (upd.error) {
+        showToast(`检查镜像更新失败：${upd.error}`, "error");
+      } else {
+        showToast(`当前已是最新镜像 ${upd.latest_tag || upd.current_tag || ""}`.trim(), "success");
+      }
+    }
+  } catch (error) {
+    if (showFeedback) {
+      showToast(`检查镜像更新失败：${error.message || "请求失败"}`, "error");
+    }
+  } finally {
+    changelogState.checkingUpdate = false;
     renderChangelogDialog();
   }
 }
@@ -3020,7 +3293,12 @@ function openChangelogDialog() {
     syncChangelogVersionOptions(Array.isArray(changelogState.data.releases) ? changelogState.data.releases : []);
     renderChangelogDialog();
   }
-  void loadChangelogData(!changelogState.data);
+  void loadChangelogData(true).then(() => {
+    const status = state.imageUpdate?.status || changelogState.data?.update?.status;
+    if (status === "idle" && !changelogState.checkingUpdate) {
+      void triggerImageUpdateCheck(false);
+    }
+  });
 }
 
 function closeChangelogDialog() {
@@ -3046,7 +3324,7 @@ document.getElementById("changelogSearchInput")?.addEventListener("input", (even
   renderChangelogDialog();
 });
 document.getElementById("changelogRefreshBtn")?.addEventListener("click", () => {
-  void loadChangelogData(true);
+  void triggerImageUpdateCheck(true);
 });
 
 /* ---------- Topbar Notification Center (Adaptive Popover / Mobile Sheet) ---------- */
@@ -5782,7 +6060,7 @@ function buildCommandItems() {
       subtitle: "查看 Telebot 各版本的功能更新、问题修复与架构演进",
       icon: "changelog",
       tag: "版本",
-      keywords: "changelog version release history 更新日志 版本 历史 变更".toLowerCase(),
+      keywords: "changelog version release history update check image 更新日志 版本 历史 变更 镜像 检查更新".toLowerCase(),
       run: () => openChangelogDialog(),
     },
     {

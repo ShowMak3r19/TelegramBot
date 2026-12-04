@@ -926,6 +926,8 @@ kbd,
 }
 
 .topbar-version-pill {
+  position: relative;
+  overflow: visible;
   display: inline-flex;
   align-items: center;
   font-family: var(--font-mono);
@@ -945,6 +947,67 @@ kbd,
   border-color: var(--accent-border);
   background: var(--accent-soft);
   color: var(--accent-ink);
+}
+
+.topbar-version-pill.has-update {
+  border-color: var(--emerald-border);
+  background: var(--emerald-soft);
+  color: var(--emerald);
+}
+
+.topbar-version-pill.has-update:hover:not(:disabled) {
+  border-color: var(--emerald);
+  background: rgba(88, 185, 140, 0.22);
+  color: var(--emerald);
+}
+
+.version-update-badge {
+  position: absolute;
+  top: -0.34rem;
+  right: -0.34rem;
+  min-width: 1.08rem;
+  height: 1.08rem;
+  padding: 0 0.28rem;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-sans, inherit);
+  font-size: 0.6rem;
+  font-weight: 760;
+  line-height: 1;
+  letter-spacing: 0;
+  color: #ffffff;
+  background: var(--emerald);
+  pointer-events: none;
+  box-shadow:
+    0 0 0 2px var(--surface-panel-solid),
+    0 2px 6px rgba(0, 0, 0, 0.24);
+}
+
+.version-update-badge::after {
+  content: "";
+  position: absolute;
+  inset: -2px;
+  border-radius: inherit;
+  border: 1.5px solid var(--emerald);
+  opacity: 0;
+  animation: versionBadgePulse 2.4s var(--ease-out) infinite;
+}
+
+@keyframes versionBadgePulse {
+  0% {
+    transform: scale(0.96);
+    opacity: 0.65;
+  }
+  70% {
+    transform: scale(1.45);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.45);
+    opacity: 0;
+  }
 }
 
 .topbar-version-pill:focus-visible {
@@ -7024,6 +7087,124 @@ svg.ui-badge-svg .ico-line {
   white-space: nowrap;
 }
 
+.changelog-update-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.14rem 0.56rem;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 680;
+  color: var(--emerald);
+  background: var(--emerald-soft);
+  border: 1px solid var(--emerald-border);
+  white-space: nowrap;
+}
+
+.changelog-update-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  padding: 0.85rem 1rem;
+  border-radius: 0.95rem;
+  border: 1px solid var(--emerald-border);
+  background: linear-gradient(
+    135deg,
+    rgba(88, 185, 140, 0.14) 0%,
+    var(--surface-recessed) 68%
+  );
+  box-shadow: inset 3px 0 0 var(--emerald);
+}
+
+.changelog-update-banner-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+}
+
+.changelog-update-banner-title {
+  display: flex;
+  align-items: center;
+  gap: 0.48rem;
+  flex-wrap: wrap;
+  font-size: 0.9rem;
+  color: var(--ink);
+}
+
+.changelog-update-dot {
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 50%;
+  background: var(--emerald);
+  box-shadow: 0 0 0 3px var(--emerald-soft);
+  flex-shrink: 0;
+}
+
+.changelog-update-banner-desc {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.changelog-update-image-ref {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--ink-secondary);
+  word-break: break-all;
+}
+
+.changelog-upgrade-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.36rem 0.42rem 0.36rem 0.68rem;
+  border-radius: 0.72rem;
+  border: 1px solid var(--border);
+  background: var(--surface-input);
+}
+
+.changelog-upgrade-cmd {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.changelog-copy-cmd-btn,
+.changelog-update-link {
+  flex-shrink: 0;
+  text-decoration: none;
+}
+
+.changelog-update-warn {
+  font-size: 0.76rem;
+  color: var(--amber);
+}
+
+#changelogRefreshBtn.is-busy .mini-ico {
+  animation: changelogRefreshSpin 0.9s linear infinite;
+}
+
+@keyframes changelogRefreshSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .changelog-toolbar {
   display: flex;
   align-items: center;
@@ -7073,6 +7254,12 @@ svg.ui-badge-svg .ico-line {
   gap: 0.4rem;
 }
 
+.changelog-meta .tag.update {
+  color: var(--emerald);
+  background: var(--emerald-soft);
+  border-color: var(--emerald-border);
+}
+
 .changelog-list {
   display: flex;
   flex-direction: column;
@@ -7105,6 +7292,16 @@ svg.ui-badge-svg .ico-line {
   box-shadow: inset 3px 0 0 var(--accent);
 }
 
+.changelog-release.is-update {
+  border-color: var(--emerald-border);
+  background: linear-gradient(
+    180deg,
+    rgba(88, 185, 140, 0.11) 0%,
+    var(--surface-recessed) 58%
+  );
+  box-shadow: inset 3px 0 0 var(--emerald);
+}
+
 .changelog-release-head {
   display: flex;
   align-items: center;
@@ -7134,6 +7331,10 @@ svg.ui-badge-svg .ico-line {
   color: var(--accent-ink);
 }
 
+.changelog-release.is-update .changelog-version-tag {
+  color: var(--emerald);
+}
+
 .changelog-badge {
   display: inline-flex;
   align-items: center;
@@ -7157,6 +7358,12 @@ svg.ui-badge-svg .ico-line {
   color: var(--emerald);
   background: var(--emerald-soft);
   border-color: var(--emerald-border);
+}
+
+.changelog-badge.update {
+  color: #ffffff;
+  background: var(--emerald);
+  border-color: transparent;
 }
 
 .changelog-date {
@@ -7275,9 +7482,36 @@ svg.ui-badge-svg .ico-line {
   );
 }
 
+[data-theme="light"] .changelog-release.is-update,
+[data-theme="light"] .changelog-update-banner {
+  background: linear-gradient(
+    160deg,
+    rgba(47, 143, 99, 0.12) 0%,
+    rgba(255, 255, 255, 0.58) 65%
+  );
+}
+
+[data-theme="light"] .topbar-version-pill.has-update:hover:not(:disabled) {
+  background: rgba(47, 143, 99, 0.18);
+}
+
 @media (max-width: 640px) {
   .changelog-dialog {
     width: 100%;
+  }
+
+  .changelog-update-banner {
+    padding: 0.72rem 0.82rem;
+  }
+
+  .changelog-upgrade-bar {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 0.45rem 0.55rem;
+  }
+
+  .changelog-copy-cmd-btn {
+    justify-content: center;
   }
 
   .changelog-toolbar-left,
@@ -8152,6 +8386,15 @@ svg.ui-badge-svg .ico-line {
     min-height: 1.82rem;
     padding: 0.1rem 0.42rem;
     font-size: 0.69rem;
+  }
+
+  .version-update-badge {
+    top: -0.28rem;
+    right: -0.28rem;
+    min-width: 0.96rem;
+    height: 0.96rem;
+    padding: 0 0.22rem;
+    font-size: 0.55rem;
   }
 
   .topbar-right-cluster {

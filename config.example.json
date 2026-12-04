@@ -1,6 +1,6 @@
 {
   "project_name": "Telebot",
-  "version": "1.4.3",
+  "version": "1.4.4",
   "admin": {
     "host": "127.0.0.1",
     "port": 8088,

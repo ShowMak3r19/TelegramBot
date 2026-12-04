@@ -50,7 +50,7 @@
         } catch (_e) {}
       })();
     </script>
-    <link rel="stylesheet" href="/styles.css?v=20261204d" />
+    <link rel="stylesheet" href="/styles.css?v=20261204e" />
   </head>
   <body>
     <!-- Full-Viewport Ambient Wallpaper & Dynamic Motion Stage -->
@@ -91,7 +91,10 @@
                 <span id="sidebarTgDot" class="pulse-dot" aria-hidden="true"></span>
                 <span id="sidebarTgState">连接中</span>
               </button>
-              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.4.3，点击查看更新日志" aria-haspopup="dialog">v1.4.3</button>
+              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.4.4，点击查看更新日志" aria-haspopup="dialog">
+                <span id="topbarVersionText">v1.4.4</span>
+                <span id="topbarVersionBadge" class="version-update-badge hidden" aria-hidden="true">新</span>
+              </button>
               <div class="service-cluster">
                 <span id="serviceState" class="status-pill">启动中</span>
                 <div id="serviceMenu" class="service-menu">
@@ -2403,7 +2406,8 @@
             <div>
               <div class="changelog-head-row">
                 <h2 id="changelogDialogTitle">版本更新日志</h2>
-                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.4.3</span>
+                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.4.4</span>
+                <span id="changelogUpdateHeaderBadge" class="changelog-update-pill hidden"></span>
               </div>
               <p id="changelogDialogSubtitle">记录 Telebot 各版本的功能更新、问题修复与架构演进</p>
             </div>
@@ -2411,6 +2415,7 @@
           <button type="button" class="icon-btn dialog-close-btn" data-close-changelog aria-label="关闭更新日志">✕</button>
         </header>
         <div class="glass-dialog-body">
+          <div id="changelogUpdateBanner" class="changelog-update-banner hidden" aria-live="polite"></div>
           <div class="changelog-toolbar">
             <div class="changelog-toolbar-left">
               <select id="changelogVersionSelect" class="changelog-version-select" aria-label="按版本筛选">
@@ -2422,9 +2427,9 @@
                 <span class="nav-ico" data-icon="search"></span>
                 <input id="changelogSearchInput" type="search" placeholder="搜索版本号、功能或改动关键词…" autocomplete="off" />
               </div>
-              <button id="changelogRefreshBtn" type="button" class="ghost-btn compact-btn" title="重新加载更新日志">
+              <button id="changelogRefreshBtn" type="button" class="ghost-btn compact-btn" title="立即检查 Docker 镜像更新并刷新日志">
                 <span class="nav-ico mini-ico" data-icon="refresh"></span>
-                <span>刷新</span>
+                <span id="changelogRefreshLabel">检查更新</span>
               </button>
             </div>
           </div>
@@ -2474,7 +2479,7 @@
     </section>
 
     <div id="toastHost" class="toast-host" aria-live="polite" aria-atomic="true"></div>
-    <script src="/app.js?v=20261204d"></script>
+    <script src="/app.js?v=20261204e"></script>
     <script src="/ui_studio.js?v=20261204d"></script>
   </body>
 </html>
