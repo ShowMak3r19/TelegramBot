@@ -605,7 +605,16 @@ def test_channel_history_records_live_imported_skipped_and_failed(tmp_path: Path
         await module.wait_idle()
 
     asyncio.run(run())
-    history = module.card.metrics["channel"]["history"]
+    channel_metrics = module.card.metrics["channel"]
+    assert "history" not in channel_metrics
+    assert channel_metrics["history_total"] == 3
+    assert channel_metrics["history_counts"] == {"all": 3, "imported": 1, "skipped": 1, "failed": 1}
+
+    page = module.query_channel_history(page=1, page_size=20)
+    history = page["items"]
+    assert page["total"] == 3
+    assert page["filtered_total"] == 3
+    assert page["total_pages"] == 1
     assert len(history) == 3
     assert [item["message_id"] for item in history] == [103, 102, 101]
     assert [item["status"] for item in history] == ["failed", "skipped", "imported"]
@@ -618,12 +627,12 @@ def test_channel_history_records_live_imported_skipped_and_failed(tmp_path: Path
     assert "momo unreachable" in history[0]["detail"]
 
 
-def test_channel_history_records_catchup_and_caps_at_200(tmp_path: Path) -> None:
+def test_channel_history_records_full_catchup_and_supports_pagination(tmp_path: Path) -> None:
     importer = CsvImporter()
     module = make_module(tmp_path, importer, channel_batch_size=50)
-    messages = [make_message(i) for i in range(1, 211)]
-    # 第 211 条与第 1 条文件 hash 相同，应记为 skipped
-    messages.append(make_message(211, text=post_for(1)))
+    messages = [make_message(i) for i in range(1, 251)]
+    # 第 251 条与第 1 条文件 hash 相同，应记为 skipped
+    messages.append(make_message(251, text=post_for(1)))
     module.set_history_reader(history_of(messages))
 
     async def run():
@@ -632,33 +641,60 @@ def test_channel_history_records_catchup_and_caps_at_200(tmp_path: Path) -> None
         await module.stop()
 
     asyncio.run(run())
-    history = module.card.metrics["channel"]["history"]
-    assert len(history) == 200
-    assert history[0]["message_id"] == 211
-    assert history[0]["status"] == "skipped"
-    assert history[0]["mode"] == "catchup"
-    assert history[1]["message_id"] == 210
-    assert history[1]["status"] == "imported"
-    assert history[1]["mode"] == "catchup"
-    assert history[-1]["message_id"] == 12
+    channel_metrics = module.card.metrics["channel"]
+    assert "history" not in channel_metrics
+    assert channel_metrics["history_total"] == 251
+    assert channel_metrics["history_counts"] == {"all": 251, "imported": 250, "skipped": 1, "failed": 0}
+
+    p1 = module.query_channel_history(page=1, page_size=50)
+    assert p1["page"] == 1
+    assert p1["total_pages"] == 6
+    assert len(p1["items"]) == 50
+    assert p1["items"][0]["message_id"] == 251
+    assert p1["items"][0]["status"] == "skipped"
+    assert p1["items"][0]["mode"] == "catchup"
+    assert p1["items"][1]["message_id"] == 250
+    assert p1["items"][1]["status"] == "imported"
+    assert p1["items"][-1]["message_id"] == 202
+
+    p6 = module.query_channel_history(page=99, page_size=50)
+    assert p6["page"] == 6
+    assert [item["message_id"] for item in p6["items"]] == [1]
+
+    skipped_only = module.query_channel_history(page=1, page_size=20, status="skipped")
+    assert skipped_only["filtered_total"] == 1
+    assert [item["message_id"] for item in skipped_only["items"]] == [251]
+
+    by_msg = module.query_channel_history(page=1, page_size=20, query="#251")
+    assert by_msg["filtered_total"] == 1
+    assert by_msg["items"][0]["message_id"] == 251
+
+    by_mode_label = module.query_channel_history(page=1, page_size=10, query="启动补漏")
+    assert by_mode_label["filtered_total"] == 251
+
+    # 重启模块后依然能从独立 SQLite 读取全部 251 条记录
+    restarted = make_module(tmp_path, importer, channel_batch_size=50)
+    assert restarted.card.metrics["channel"]["history_total"] == 251
+    assert restarted.query_channel_history(page=6, page_size=50)["items"][0]["message_id"] == 1
 
 
-def test_channel_history_backfills_from_momo_csv_and_ignores_non_channel_rows(tmp_path: Path) -> None:
+def test_channel_history_backfills_full_momo_csv_and_ignores_non_channel_rows(tmp_path: Path) -> None:
     out = io.StringIO()
     writer = csv.DictWriter(out, fieldnames=CSV_COLUMNS)
     writer.writeheader()
+    for mid in range(1, 241):
+        writer.writerow({
+            "id": str(mid),
+            "source_site": "sample",
+            "url": f"https://t.me/example_channel/{mid}",
+            "code": f"SSIS-{mid:03d}",
+            "title": f"SSIS-{mid:03d} 测试影片 {mid}",
+            "size": "5.20 GB",
+            "is_uncensored": "True" if mid % 2 == 1 else "False",
+            "created_at": f"2026-12-01 10:{mid % 60:02d}:00",
+        })
     writer.writerow({
-        "id": "10",
-        "source_site": "sample",
-        "url": "https://t.me/example_channel/201",
-        "code": "SSIS-201",
-        "title": "SSIS-201 测试影片 A",
-        "size": "5.20 GB",
-        "is_uncensored": "True",
-        "created_at": "2026-12-01 10:00:00",
-    })
-    writer.writerow({
-        "id": "11",
+        "id": "999",
         "source_site": "sample",
         "url": "https://avdb.example/item/999",  # 同 source_site 但非频道 URL，必须排除
         "code": "AVDB-999",
@@ -666,20 +702,10 @@ def test_channel_history_backfills_from_momo_csv_and_ignores_non_channel_rows(tm
         "created_at": "2026-12-02 10:00:00",
     })
     writer.writerow({
-        "id": "12",
-        "source_site": "sample",
-        "url": "https://t.me/example_channel/205",
-        "code": "IPZZ-205",
-        "title": "测试影片 B",
-        "size": "6.40 GB",
-        "is_uncensored": "False",
-        "published_at": "2026-12-03 12:30:00",
-    })
-    writer.writerow({
-        "id": "13",
+        "id": "1000",
         "source_site": "sehuatang",
-        "url": "https://t.me/example_channel/206",  # 其他来源必须排除
-        "code": "OTHER-206",
+        "url": "https://t.me/example_channel/9999",  # 其他来源必须排除
+        "code": "OTHER-9999",
         "title": "其他来源",
     })
     export_calls = 0
@@ -697,14 +723,152 @@ def test_channel_history_backfills_from_momo_csv_and_ignores_non_channel_rows(tm
         return first, second
 
     first, second = asyncio.run(run())
-    assert first == {"status": "synced", "added": 2, "total": 2}
-    assert second == {"status": "cached", "added": 0, "total": 2}
+    assert first == {"status": "synced", "added": 240, "total": 240}
+    assert second == {"status": "cached", "added": 0, "total": 240}
     assert export_calls == 1
-    history = module.card.metrics["channel"]["history"]
-    assert [item["message_id"] for item in history] == [205, 201]
-    assert history[0]["code"] == "IPZZ-205"
-    assert history[0]["mode"] == "backfill"
-    assert history[0]["at"] == "2026-12-03 12:30:00"
-    assert history[1]["code"] == "SSIS-201"
-    assert history[1]["is_uncensored"] is True
+    assert module.card.metrics["channel"]["history_total"] == 240
     assert module.card.metrics["channel"]["history_backfilled"] is True
+    assert module.card.metrics["channel"]["history_full_backfilled"] is True
+
+    first_page = module.query_channel_history(page=1, page_size=20)
+    assert first_page["total_pages"] == 12
+    assert first_page["items"][0]["message_id"] == 240
+    assert first_page["items"][0]["code"] == "SSIS-240"
+    assert first_page["items"][0]["mode"] == "backfill"
+
+    last_page = module.query_channel_history(page=12, page_size=20)
+    assert last_page["items"][-1]["message_id"] == 1
+    assert last_page["items"][-1]["is_uncensored"] is True
+
+
+def test_channel_history_migrates_legacy_state_and_backfills_missing_older_rows(tmp_path: Path) -> None:
+    state_path = tmp_path / "runtime" / "data" / "magnet_import_state.json"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_history = [
+        {
+            "at": "2026-12-03 12:00:00",
+            "message_id": 205,
+            "code": "IPZZ-205",
+            "title": "本地实时记录",
+            "size": "6.40 GB",
+            "is_uncensored": False,
+            "status": "skipped",
+            "mode": "live",
+            "url": "https://t.me/example_channel/205",
+            "detail": "与 #100 文件相同，已跳过",
+        },
+        {
+            "at": "2026-12-03 11:00:00",
+            "message_id": 204,
+            "code": "SSIS-204",
+            "title": "旧版回填记录",
+            "size": "5.20 GB",
+            "is_uncensored": True,
+            "status": "imported",
+            "mode": "backfill",
+            "url": "https://t.me/example_channel/204",
+            "detail": "已存在于 MagnetBoard（历史回填）",
+        },
+    ]
+    state_path.write_text(
+        json.dumps(
+            {
+                "processed": {},
+                "imported": 0,
+                "channel": {
+                    "chat": CHANNEL,
+                    "last_message_id": 205,
+                    "imported": 200,
+                    "history": legacy_history,
+                    "history_backfilled": True,
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    out = io.StringIO()
+    writer = csv.DictWriter(out, fieldnames=CSV_COLUMNS)
+    writer.writeheader()
+    for mid in (1, 100, 204, 205):
+        writer.writerow({
+            "id": str(mid),
+            "source_site": "sample",
+            "url": f"https://t.me/example_channel/{mid}",
+            "code": f"CODE-{mid}",
+            "title": f"momo 标题 {mid}",
+            "size": "4.00 GB",
+            "is_uncensored": "False",
+            "created_at": "2026-12-01 00:00:00",
+        })
+
+    module = make_module(tmp_path, CsvImporter(), exporter=lambda *a, **k: out.getvalue())
+
+    # 旧 state['channel']['history'] 已迁移进 SQLite 并从 JSON 清理
+    saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert "history" not in saved_state["channel"]
+    assert module.card.metrics["channel"]["history_total"] == 2
+    assert module.card.metrics["channel"]["history_full_backfilled"] is False
+
+    # 升级后首次自动同步应补回旧版 200 条上限之外的 #1 与 #100，且不覆盖已有 #205 本地 skipped 记录
+    synced = asyncio.run(module.sync_channel_history(force=False))
+    assert synced == {"status": "synced", "added": 2, "total": 4}
+    assert module.card.metrics["channel"]["history_full_backfilled"] is True
+
+    items = module.query_channel_history(page=1, page_size=20)["items"]
+    assert [item["message_id"] for item in items] == [205, 204, 100, 1]
+    assert items[0]["status"] == "skipped"
+    assert items[0]["mode"] == "live"
+    assert items[2]["code"] == "CODE-100"
+    assert items[3]["code"] == "CODE-1"
+
+
+def test_admin_channel_history_http_endpoint_pagination_and_validation(tmp_path: Path) -> None:
+    import urllib.error
+    import urllib.request
+    from telegram_bot.admin.server import AdminServer
+    from telegram_bot.config import AdminConfig
+
+    importer = CsvImporter()
+    module = make_module(tmp_path, importer, channel_batch_size=50)
+    module.set_history_reader(history_of([make_message(i) for i in range(1, 26)]))
+
+    async def seed():
+        await module.start()
+        await module.wait_idle()
+        await module.stop()
+
+    asyncio.run(seed())
+
+    fake_app = SimpleNamespace(
+        config=SimpleNamespace(admin=AdminConfig(host="127.0.0.1", port=0)),
+        project_root=tmp_path,
+        query_magnet_channel_history=module.query_channel_history,
+    )
+    server = AdminServer(fake_app)
+    server.start()
+    try:
+        assert server.httpd is not None
+        port = server.httpd.server_address[1]
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/api/modules/magnet_import/channel-history?page=2&page_size=10&status=imported"
+        ) as resp:
+            assert resp.status == 200
+            payload = json.loads(resp.read().decode("utf-8"))
+        assert payload["page"] == 2
+        assert payload["page_size"] == 10
+        assert payload["total"] == 25
+        assert payload["filtered_total"] == 25
+        assert payload["total_pages"] == 3
+        assert [item["message_id"] for item in payload["items"]] == list(range(15, 5, -1))
+
+        try:
+            urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/api/modules/magnet_import/channel-history?page=bad"
+            )
+            raise AssertionError("expected HTTP 400 for invalid page parameter")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 400
+    finally:
+        server.stop()

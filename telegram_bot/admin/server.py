@@ -297,6 +297,23 @@ class AdminServer:
                         self._json(app.export_modules_config(selected))
                     except ValueError as exc:
                         self._json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                elif parsed.path == "/api/modules/magnet_import/channel-history":
+                    try:
+                        page = max(1, int(query.get("page", ["1"])[0]))
+                        page_size = max(1, min(int(query.get("page_size", ["20"])[0]), 200))
+                    except ValueError:
+                        self._json({"ok": False, "error": "invalid pagination parameter"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    status_filter = query.get("status", ["all"])[0]
+                    search_q = query.get("q", [""])[0]
+                    self._json(
+                        app.query_magnet_channel_history(
+                            page=page,
+                            page_size=page_size,
+                            status=status_filter,
+                            query=search_q,
+                        )
+                    )
                 elif parsed.path.startswith("/api/modules/"):
                     module_id = parsed.path.rsplit("/", 1)[-1]
                     module = app.modules.get(module_id)

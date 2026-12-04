@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable
 
 from telegram_bot.config import MagnetImportConfig
+from telegram_bot.persistence.magnet_channel_history import ChannelHistoryStore
 from telegram_bot.shared.magnet_post_parser import format_size, link_hashes, parse_magnet_post, primary_file_hash
 from telegram_bot.shared.magnetboard_api import (
     CSV_COLUMNS,
@@ -26,7 +27,6 @@ logger = logging.getLogger(__name__)
 HistoryReader = Callable[..., AsyncIterator[Any]]
 _IMPORT_COLUMNS = [*CSV_COLUMNS, "forum_name"]
 _LOCAL_TZ = timezone(timedelta(hours=8))  # MagnetBoard 的 published_at 存北京时间
-_HISTORY_LIMIT = 200
 
 
 def _ensure_large_csv_field_limit() -> None:
@@ -61,6 +61,7 @@ class ChannelMagnetImporter:
         exporter: Callable[..., str] = export_csv_sync,
         record_deleter: Callable[..., int] = delete_records_sync,
         import_lock: asyncio.Lock | None = None,
+        history_db_path: Path | None = None,
     ) -> None:
         self._get_config = get_config
         self.state = state
@@ -75,6 +76,8 @@ class ChannelMagnetImporter:
         self._index_lock = asyncio.Lock()
         self._work_dir = work_dir
         self._lock = import_lock if import_lock is not None else asyncio.Lock()
+        self._history = ChannelHistoryStore(history_db_path)
+        self._legacy_history_migrated = self._migrate_legacy_history()
         self._tasks: set[asyncio.Task] = set()
         self._scan_task: asyncio.Task | None = None
         self._scanning = False
@@ -84,14 +87,30 @@ class ChannelMagnetImporter:
     def config(self) -> MagnetImportConfig:
         return self._get_config()
 
+    def _migrate_legacy_history(self) -> bool:
+        """兼容旧版 state['history'] 列表：迁入独立 SQLite 并从主状态文件中清理。"""
+        legacy = self.state.get("history")
+        if not isinstance(legacy, list):
+            return False
+        if legacy:
+            self._history.migrate_legacy_entries(legacy)
+        self.state.pop("history", None)
+        return True
+
+    def consume_legacy_migrated(self) -> bool:
+        migrated = self._legacy_history_migrated
+        self._legacy_history_migrated = False
+        return migrated
+
     def _sync_chat(self) -> None:
-        """频道换了（消息 id 不再连续）就从头开始：清空进度游标和 hash 索引。"""
+        """频道换了（消息 id 不再连续）就从头开始：清空进度游标、监控记录和 hash 索引。"""
         chat = self.config.channel_chat
         if self.state.get("chat") == chat:
             return
         if self.state.get("chat") is not None or self.state.get("last_message_id"):
             logger.warning("Channel magnet source changed to %s; resetting progress", chat)
-        for key in ("last_message_id", "pending_from", "imported", "history", "history_backfilled"):
+        self._history.clear()
+        for key in ("last_message_id", "pending_from", "imported", "history", "history_backfilled", "history_full_backfilled"):
             self.state.pop(key, None)
         self.state["chat"] = chat
         self._hash_index = None
@@ -105,13 +124,37 @@ class ChannelMagnetImporter:
         return self._scanning
 
     def snapshot(self) -> dict[str, Any]:
+        counts = self._history.counts()
+        last = self.state.get("last")
         return {
             "imported": int(self.state.get("imported", 0)),
             "last_message_id": int(self.state.get("last_message_id", 0)),
             "scanning": self.scanning,
-            "last": self.state.get("last") or {},
-            "history": list(self._history_entries()),
+            "last": dict(last) if isinstance(last, dict) else {},
+            "history_total": counts["all"],
+            "history_counts": counts,
             "history_backfilled": bool(self.state.get("history_backfilled", False)),
+            "history_full_backfilled": bool(self.state.get("history_full_backfilled", False)),
+        }
+
+    def query_history(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+        status: str = "all",
+        query: str = "",
+    ) -> dict[str, Any]:
+        result = self._history.query(page=page, page_size=page_size, status=status, query=query)
+        last = self.state.get("last")
+        return {
+            **result,
+            "imported": int(self.state.get("imported", 0)),
+            "last_message_id": int(self.state.get("last_message_id", 0)),
+            "scanning": self.scanning,
+            "last": dict(last) if isinstance(last, dict) else {},
+            "history_backfilled": bool(self.state.get("history_backfilled", False)),
+            "history_full_backfilled": bool(self.state.get("history_full_backfilled", False)),
         }
 
     def handle(self, message: Any) -> bool:
@@ -230,8 +273,10 @@ class ChannelMagnetImporter:
             if rebuild:
                 deleted = await self._delete_existing()
                 self._hash_index = None  # 按库里剩余记录（如 AVDB）重建
-                self.state["history"] = []
+                self._history.clear()
+                self.state.pop("history", None)
                 self.state["history_backfilled"] = False
+                self.state["history_full_backfilled"] = False
                 self._set_last("scanning", f"{label}：已删除旧记录 {deleted} 条，开始重新导入")
             else:
                 self._set_last("scanning", f"{label}开始（从消息 #{min_id} 之后）")
@@ -250,6 +295,9 @@ class ChannelMagnetImporter:
             current_pending = int(self.state.get("pending_from", 0))
             if current_pending and (current_pending == pending_before or scanned_max_id >= current_pending):
                 self.state.pop("pending_from", None)
+            if rebuild:
+                self.state["history_backfilled"] = True
+                self.state["history_full_backfilled"] = True
             self._scanning = False
             self._set_last("imported", f"{label}完成：扫描 {scanned} 条 · {_result_text({'data': totals})}")
             logger.info("Channel magnet %s finished: scanned=%s %s", label, scanned, totals)
@@ -275,7 +323,7 @@ class ChannelMagnetImporter:
                 err_detail = f"{label}导入失败：{str(exc)[:160]}"
                 failed_entries = [
                     _row_history_entry(row, status="failed", mode=mode, detail=err_detail)
-                    for row in kept[-20:]
+                    for row in kept
                 ]
                 self._append_history(failed_entries)
                 raise
@@ -365,33 +413,30 @@ class ChannelMagnetImporter:
                     self._record_deleter, config.api_base_url, config.api_username, config.api_password, duplicate_ids
                 )
                 logger.warning("Channel magnet removed %s existing duplicate records: %s", len(duplicate_ids), duplicate_ids)
-            if not self._history_entries() and not self.state.get("history_backfilled") and (text or "").strip():
+            if not self.state.get("history_full_backfilled") and (text or "").strip():
                 items = await asyncio.to_thread(
                     extract_channel_history_from_csv,
                     text,
                     config.channel_source_site,
                     config.channel_url_prefix,
-                    limit=_HISTORY_LIMIT,
                 )
-                self._apply_backfilled_history(items, False)
+                self._apply_backfilled_history(items)
                 self._save_state()
             self._hash_index = index
             return index
 
     async def sync_history(self, *, force: bool = False) -> dict[str, Any]:
-        """当本地监控记录为空（或 force=True）时，按当前频道来源从 MagnetBoard 回填最近已导入记录。"""
-        existing = self._history_entries()
-        if not force and (existing or self.state.get("history_backfilled")):
-            return {"status": "cached", "added": 0, "total": len(existing)}
+        """按当前频道来源从 MagnetBoard 全量回填历史已导入记录（默认未完成全量回填或 force=True 时拉取）。"""
+        if not force and self.state.get("history_full_backfilled"):
+            return {"status": "cached", "added": 0, "total": self._history.total()}
         config = self.config
         if not config.api_username or not config.api_password:
             raise RuntimeError("未配置 MagnetBoard 用户名/密码")
         if not config.channel_source_site or not config.channel_url_prefix:
             raise RuntimeError("未配置频道来源标识或消息链接前缀")
         async with self._index_lock:
-            existing = self._history_entries()
-            if not force and (existing or self.state.get("history_backfilled")):
-                return {"status": "cached", "added": 0, "total": len(existing)}
+            if not force and self.state.get("history_full_backfilled"):
+                return {"status": "cached", "added": 0, "total": self._history.total()}
             text = await asyncio.to_thread(
                 self._exporter,
                 config.api_base_url,
@@ -405,11 +450,10 @@ class ChannelMagnetImporter:
                 text,
                 config.channel_source_site,
                 config.channel_url_prefix,
-                limit=_HISTORY_LIMIT,
             )
-            added = self._apply_backfilled_history(items, force)
+            added = self._apply_backfilled_history(items)
             self._save_state()
-            return {"status": "synced", "added": added, "total": len(self._history_entries())}
+            return {"status": "synced", "added": added, "total": self._history.total()}
 
     async def _delete_existing(self) -> int:
         config = self.config
@@ -460,45 +504,23 @@ class ChannelMagnetImporter:
         self._hash_index = None
 
     def reset_history_backfill_flag(self) -> None:
-        if not self._history_entries():
+        self.state.pop("history_full_backfilled", None)
+        if self._history.total() == 0:
             self.state.pop("history_backfilled", None)
-
-    def _history_entries(self) -> list[dict[str, Any]]:
-        raw = self.state.get("history")
-        if not isinstance(raw, list):
-            return []
-        return [item for item in raw if isinstance(item, dict)][:_HISTORY_LIMIT]
 
     def _append_history(self, entries: list[dict[str, Any]], *, save: bool = False) -> None:
         if not entries:
             return
-        existing = self._history_entries()
-        # entries 按处理先后（通常 message_id 升序）传入，反转后置顶保证最新在最前
-        merged = [*reversed(entries), *existing]
-        self.state["history"] = merged[:_HISTORY_LIMIT]
+        self._history.append(entries)
         if save:
             self._save_state()
 
-    def _apply_backfilled_history(self, items: list[dict[str, Any]], force: bool) -> int:
-        existing = self._history_entries()
-        if not existing:
-            self.state["history"] = items[:_HISTORY_LIMIT]
-            self.state["history_backfilled"] = True
-            return len(self.state["history"])
-        if not force:
-            self.state["history_backfilled"] = True
-            return 0
-        seen_ids = {
-            int(item["message_id"])
-            for item in existing
-            if str(item.get("message_id") or "").isdigit()
-        }
-        extra = [item for item in items if int(item.get("message_id") or 0) not in seen_ids]
-        combined = [*existing, *extra]
-        combined.sort(key=lambda item: (int(item.get("message_id") or 0), str(item.get("at") or "")), reverse=True)
-        self.state["history"] = combined[:_HISTORY_LIMIT]
+    def _apply_backfilled_history(self, items: list[dict[str, Any]]) -> int:
+        added = self._history.merge_backfill(items)
+        self.state.pop("history", None)
         self.state["history_backfilled"] = True
-        return len(extra)
+        self.state["history_full_backfilled"] = True
+        return added
 
     async def _enrich(self, rows: list[dict[str, Any]]) -> None:
         """按番号补封面/图片；补图失败不影响导入。"""
@@ -596,9 +618,9 @@ def extract_channel_history_from_csv(
     source_site: str,
     url_prefix: str,
     *,
-    limit: int = _HISTORY_LIMIT,
+    limit: int | None = None,
 ) -> list[dict[str, Any]]:
-    """从 MagnetBoard 导出的 CSV 中提取指定频道来源最近已导入记录，按消息 ID 倒序返回。"""
+    """从 MagnetBoard 导出的 CSV 中提取指定频道来源已导入记录，按消息 ID 倒序返回（默认全量）。"""
     if not (text or "").strip() or not source_site or not (url_prefix or "").strip():
         return []
     _ensure_large_csv_field_limit()
@@ -630,7 +652,9 @@ def extract_channel_history_from_csv(
             "detail": "已存在于 MagnetBoard（历史回填）",
         }
     items = [by_msg_id[mid] for mid in sorted(by_msg_id, reverse=True)]
-    return items[: max(1, limit)]
+    if limit is not None:
+        return items[: max(1, limit)]
+    return items
 
 
 def build_hash_index(text: str, source_site: str, url_prefix: str) -> tuple[dict[str, int], list[int]]:

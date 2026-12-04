@@ -86,6 +86,7 @@ class MagnetImportModule:
             exporter=exporter,
             record_deleter=record_deleter,
             import_lock=self._lock,
+            history_db_path=self._channel_history_db_path(),
         )
         self.avdb = AvdbReleaseImporter(
             lambda: self.config,
@@ -108,6 +109,8 @@ class MagnetImportModule:
             exporter=exporter,
         )
         self._running = False
+        if self.channel.consume_legacy_migrated():
+            self._save_state()
         self._sync_card_config()
         self._refresh_metrics()
 
@@ -144,7 +147,7 @@ class MagnetImportModule:
         return result
 
     async def sync_channel_history(self, *, force: bool = False) -> dict[str, Any]:
-        """按当前频道来源从 MagnetBoard 回填最近已导入记录（默认仅在本地记录为空时拉取）。"""
+        """按当前频道来源从 MagnetBoard 全量回填历史已导入记录。"""
         try:
             result = await self.channel.sync_history(force=force)
         except Exception as exc:
@@ -152,6 +155,16 @@ class MagnetImportModule:
             result = {"status": "failed", "detail": str(exc)[:200]}
         self._refresh_metrics()
         return result
+
+    def query_channel_history(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+        status: str = "all",
+        query: str = "",
+    ) -> dict[str, Any]:
+        return self.channel.query_history(page=page, page_size=page_size, status=status, query=query)
 
     async def start(self) -> None:
         self._clean_download_dir()
@@ -606,6 +619,12 @@ class MagnetImportModule:
 
     def _download_dir(self) -> Path:
         return self._resolve(self.config.download_dir)
+
+    def _channel_history_db_path(self) -> Path:
+        state_path = self._resolve(self.config.state_store)
+        if state_path.name == "magnet_import_state.json":
+            return state_path.with_name("magnet_channel_history.db")
+        return state_path.with_name(f"{state_path.stem}_channel_history.db")
 
     def _clean_download_dir(self) -> None:
         directory = self._download_dir().resolve()

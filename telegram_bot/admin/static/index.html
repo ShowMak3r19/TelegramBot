@@ -92,7 +92,7 @@
                 <span id="sidebarTgState">连接中</span>
               </button>
               <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.4.4，点击查看更新日志" aria-haspopup="dialog">
-                <span id="topbarVersionText">v1.4.4</span>
+                <span id="topbarVersionText">v1.4.5</span>
                 <span id="topbarVersionBadge" class="version-update-badge hidden" aria-hidden="true">新</span>
               </button>
               <div class="service-cluster">
@@ -2378,6 +2378,9 @@
                 <span class="nav-ico" data-icon="search"></span>
                 <input id="magnetChannelHistorySearch" type="search" placeholder="搜索番号、标题、消息 ID 或详情…" autocomplete="off" />
               </div>
+              <button id="magnetChannelHistorySync" type="button" class="ghost-btn compact-btn" title="从 momo 同步补全全部历史频道记录">
+                <span>同步历史</span>
+              </button>
               <button id="magnetChannelHistoryRefresh" type="button" class="ghost-btn compact-btn" title="刷新最新监控记录">
                 <span class="nav-ico mini-ico" data-icon="refresh"></span>
                 <span>刷新</span>
@@ -2387,8 +2390,9 @@
           <div id="magnetChannelHistoryMeta" class="magnet-history-meta"></div>
           <div id="magnetChannelHistoryList" class="magnet-history-list"></div>
         </div>
+        <nav id="magnetChannelHistoryPagination" class="magnet-history-pager hidden" aria-label="频道监控记录分页"></nav>
         <footer class="glass-dialog-foot">
-          <span id="magnetChannelHistoryFootHint" class="hint">按时间倒序保留最近 200 条频道监控记录；点击条目直达 momo 搜索相关影片。</span>
+          <span id="magnetChannelHistoryFootHint" class="hint">全量保留频道监控记录（按消息倒序分页浏览）；点击条目直达 momo 搜索相关影片。</span>
           <div class="transfer-foot-actions">
             <button type="button" class="primary" data-close-magnet-channel-history>关闭</button>
           </div>
@@ -2406,7 +2410,7 @@
             <div>
               <div class="changelog-head-row">
                 <h2 id="changelogDialogTitle">版本更新日志</h2>
-                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.4.4</span>
+                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.4.5</span>
                 <span id="changelogUpdateHeaderBadge" class="changelog-update-pill hidden"></span>
               </div>
               <p id="changelogDialogSubtitle">记录 Telebot 各版本的功能更新、问题修复与架构演进</p>

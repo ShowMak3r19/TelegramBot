@@ -468,24 +468,34 @@ def test_magnet_channel_history_button_modal_and_momo_link_present() -> None:
         "magnetChannelHistoryDialog",
         "magnetChannelHistoryFilter",
         "magnetChannelHistorySearch",
+        "magnetChannelHistorySync",
         "magnetChannelHistoryRefresh",
         "magnetChannelHistoryMeta",
         "magnetChannelHistoryList",
+        "magnetChannelHistoryPagination",
     ):
         assert f'id="{dom_id}"' in index_html
 
     assert 'name="web_base_url"' in index_html
+    assert "最近 200 条频道监控记录" not in index_html
+    assert "最近 200 条频道监控记录" not in app_js
     assert 'data-proxy-click="magnetChannelHistoryBtn"' in ui_studio
     assert '"magnetChannelHistoryDialog"' in ui_studio
     assert "openMagnetChannelHistoryDialog" in app_js
     assert "closeMagnetChannelHistoryDialog" in app_js
     assert "renderMagnetChannelHistoryList" in app_js
+    assert "renderMagnetChannelHistoryPagination" in app_js
+    assert "fetchMagnetChannelHistoryPage" in app_js
+    assert "buildChannelHistoryPageTokens" in app_js
     assert "buildMomoMovieSearchUrl" in app_js
     assert "normalizeSafeHttpUrl" in app_js
     assert "/data?search=" in app_js
+    assert "/api/modules/magnet_import/channel-history?" in app_js
     assert '"/api/modules/magnet_import/channel-history/sync"' in app_js
     assert ".magnet-channel-code" in styles_css
     assert ".magnet-channel-link" in styles_css
+    assert ".magnet-history-pager" in styles_css
+    assert ".magnet-pager-btn" in styles_css
 
 
 def test_topbar_version_update_badge_and_changelog_banner_controls() -> None:

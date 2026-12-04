@@ -571,6 +571,35 @@ class TelegramBotApplication:
             return {"status": "failed", "detail": "模块不可用"}
         return asyncio.run_coroutine_threadsafe(module.sync_channel_history(force=force), self.loop).result(timeout=120)
 
+    def query_magnet_channel_history(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+        status: str = "all",
+        query: str = "",
+    ) -> dict[str, Any]:
+        module = self.modules.get("magnet_import")
+        if module is None or not hasattr(module, "query_channel_history"):
+            return {
+                "items": [],
+                "page": 1,
+                "page_size": max(1, min(int(page_size or 20), 200)),
+                "total": 0,
+                "filtered_total": 0,
+                "total_pages": 1,
+                "status": "all",
+                "query": "",
+                "counts": {"all": 0, "imported": 0, "skipped": 0, "failed": 0},
+                "imported": 0,
+                "last_message_id": 0,
+                "scanning": False,
+                "last": {},
+                "history_backfilled": False,
+                "history_full_backfilled": False,
+            }
+        return module.query_channel_history(page=page, page_size=page_size, status=status, query=query)
+
     def update_settings(self, values: dict[str, Any]) -> dict[str, Any]:
         def _apply() -> tuple[bool, bool]:
             tg_cfg = self.config.telegram

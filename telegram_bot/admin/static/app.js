@@ -759,7 +759,7 @@ function renderDashboardKpis(data) {
   renderTelegramAccountRuntime(tg);
   window.uiStudio?.onSettingsUpdated?.(tg.monitored_groups || []);
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.4.4";
+    const versionText = project.version ? `v${project.version}` : "v1.4.5";
     const versionTextEl = document.getElementById("topbarVersionText");
     if (versionTextEl) {
       versionTextEl.textContent = versionText;
@@ -2046,7 +2046,14 @@ function fillMagnetImportSettings(module, notice = "") {
     renderMagnetImportHistoryList();
   }
   if (!document.getElementById("magnetChannelHistoryDialog")?.classList.contains("hidden")) {
-    renderMagnetChannelHistoryList();
+    const prev = magnetChannelHistoryState.data;
+    const totalChanged = prev && Number(channel.history_total ?? -1) !== Number(prev.total ?? -1);
+    const cursorChanged = prev && Number(channel.last_message_id ?? -1) !== Number(prev.last_message_id ?? -1);
+    if ((totalChanged || cursorChanged) && !magnetChannelHistoryState.loading && !magnetChannelHistoryState.syncing) {
+      void fetchMagnetChannelHistoryPage({ silent: true, scrollTop: false });
+    } else {
+      renderMagnetChannelHistoryList();
+    }
   }
 }
 
@@ -2454,8 +2461,14 @@ const MAGNET_CHANNEL_MODE_LABELS = {
 const magnetChannelHistoryState = {
   status: "all",
   query: "",
+  page: 1,
+  pageSize: 20,
   loading: false,
   syncing: false,
+  error: "",
+  requestSeq: 0,
+  searchTimer: null,
+  data: null,
 };
 
 function normalizeSafeHttpUrl(raw) {
@@ -2480,6 +2493,96 @@ function buildMomoMovieSearchUrl(config, item) {
   return `${baseNoSlash}/data?search=${encodeURIComponent(keyword)}`;
 }
 
+function buildChannelHistoryPageTokens(current, total) {
+  const safeTotal = Math.max(1, Number(total || 1));
+  const safeCurrent = Math.min(Math.max(1, Number(current || 1)), safeTotal);
+  if (safeTotal <= 7) {
+    return Array.from({ length: safeTotal }, (_, idx) => idx + 1);
+  }
+  const pages = new Set([1, safeTotal, safeCurrent]);
+  if (safeCurrent <= 3) {
+    pages.add(2);
+    pages.add(3);
+    pages.add(4);
+  } else if (safeCurrent >= safeTotal - 2) {
+    pages.add(safeTotal - 3);
+    pages.add(safeTotal - 2);
+    pages.add(safeTotal - 1);
+  } else {
+    pages.add(safeCurrent - 1);
+    pages.add(safeCurrent + 1);
+  }
+  const sorted = Array.from(pages).filter((p) => p >= 1 && p <= safeTotal).sort((a, b) => a - b);
+  const tokens = [];
+  for (let i = 0; i < sorted.length; i += 1) {
+    if (i > 0 && sorted[i] - sorted[i - 1] > 1) tokens.push("...");
+    tokens.push(sorted[i]);
+  }
+  return tokens;
+}
+
+function renderMagnetChannelHistoryPagination(pageData) {
+  const pagerEl = document.getElementById("magnetChannelHistoryPagination");
+  if (!pagerEl) return;
+  const filteredTotal = Number(pageData?.filtered_total || 0);
+  if (!pageData || filteredTotal <= 0) {
+    pagerEl.classList.add("hidden");
+    pagerEl.innerHTML = "";
+    return;
+  }
+  const page = Math.max(1, Number(pageData.page || magnetChannelHistoryState.page || 1));
+  const pageSize = Math.max(1, Number(pageData.page_size || magnetChannelHistoryState.pageSize || 20));
+  const totalPages = Math.max(1, Number(pageData.total_pages || 1));
+  const startIdx = (page - 1) * pageSize + 1;
+  const endIdx = Math.min(filteredTotal, page * pageSize);
+  const busy = Boolean(magnetChannelHistoryState.loading || magnetChannelHistoryState.syncing);
+  const tokens = buildChannelHistoryPageTokens(page, totalPages);
+  const sizeOptions = [20, 50, 100]
+    .map((size) => `<option value="${size}"${size === pageSize ? " selected" : ""}>${size} 条/页</option>`)
+    .join("");
+  const pageButtonsHtml = tokens
+    .map((token) => {
+      if (token === "...") {
+        return `<span class="magnet-pager-ellipsis" aria-hidden="true">…</span>`;
+      }
+      const isCurrent = token === page;
+      return `<button type="button" class="magnet-pager-btn magnet-pager-num${isCurrent ? " active" : ""}" data-channel-page="${token}"${
+        isCurrent ? ' aria-current="page"' : ""
+      }${busy ? " disabled" : ""}>${token}</button>`;
+    })
+    .join("");
+
+  pagerEl.classList.remove("hidden");
+  pagerEl.innerHTML = `
+    <div class="magnet-pager-info">
+      <span class="magnet-pager-range">第 ${startIdx}–${endIdx} 条 / 共 ${filteredTotal} 条</span>
+      <label class="magnet-pager-size-wrap">
+        <select id="magnetChannelHistoryPageSize" class="magnet-pager-size" aria-label="每页显示条数"${busy ? " disabled" : ""}>
+          ${sizeOptions}
+        </select>
+      </label>
+    </div>
+    <div class="magnet-pager-controls">
+      <button type="button" class="magnet-pager-btn" data-channel-page="1" title="首页" aria-label="首页"${page <= 1 || busy ? " disabled" : ""}>«</button>
+      <button type="button" class="magnet-pager-btn" data-channel-page="${Math.max(1, page - 1)}"${page <= 1 || busy ? " disabled" : ""}>上一页</button>
+      <div class="magnet-pager-pages">${pageButtonsHtml}</div>
+      <span class="magnet-pager-mobile-status">${page} / ${totalPages}</span>
+      <button type="button" class="magnet-pager-btn" data-channel-page="${Math.min(totalPages, page + 1)}"${page >= totalPages || busy ? " disabled" : ""}>下一页</button>
+      <button type="button" class="magnet-pager-btn" data-channel-page="${totalPages}" title="末页" aria-label="末页"${page >= totalPages || busy ? " disabled" : ""}>»</button>
+      ${
+        totalPages > 1
+          ? `
+            <form id="magnetChannelHistoryJumpForm" class="magnet-pager-jump">
+              <input type="number" min="1" max="${totalPages}" inputmode="numeric" placeholder="页码" aria-label="跳转页码"${busy ? " disabled" : ""} />
+              <button type="submit" class="magnet-pager-btn"${busy ? " disabled" : ""}>跳转</button>
+            </form>
+          `
+          : ""
+      }
+    </div>
+  `;
+}
+
 function renderMagnetChannelHistoryList() {
   const listEl = document.getElementById("magnetChannelHistoryList");
   const metaEl = document.getElementById("magnetChannelHistoryMeta");
@@ -2489,70 +2592,50 @@ function renderMagnetChannelHistoryList() {
   const module = findModule("magnet_import");
   const config = module?.config || {};
   const channel = module?.metrics?.channel || {};
-  const history = Array.isArray(channel.history) ? channel.history : [];
-  const last = channel.last || {};
-  const totalImported = Number(channel.imported || 0);
-  const lastMessageId = Number(channel.last_message_id || 0);
+  const pageData = magnetChannelHistoryState.data;
+  const items = Array.isArray(pageData?.items) ? pageData.items : [];
+  const counts = pageData?.counts || channel.history_counts || {};
+  const totalCount = Number(pageData?.total ?? channel.history_total ?? 0);
+  const filteredTotal = Number(pageData?.filtered_total ?? totalCount);
+  const currentPage = Number(pageData?.page ?? magnetChannelHistoryState.page ?? 1);
+  const totalPages = Math.max(1, Number(pageData?.total_pages ?? 1));
+  const last = (channel.last && Object.keys(channel.last).length ? channel.last : pageData?.last) || {};
+  const scanning = Boolean(channel.scanning ?? pageData?.scanning);
+  const totalImported = Number(channel.imported ?? pageData?.imported ?? 0);
+  const lastMessageId = Number(channel.last_message_id ?? pageData?.last_message_id ?? 0);
 
-  let okCount = 0;
-  let skipCount = 0;
-  let failCount = 0;
-  history.forEach((item) => {
-    if (item.status === "imported") okCount += 1;
-    else if (item.status === "skipped") skipCount += 1;
-    else if (item.status === "failed" || item.status === "cancelled") failCount += 1;
-  });
-
-  const q = magnetChannelHistoryState.query.trim().toLowerCase();
-  const filtered = history.filter((item) => {
-    const st = String(item.status || "");
-    if (magnetChannelHistoryState.status === "imported" && st !== "imported") return false;
-    if (magnetChannelHistoryState.status === "skipped" && st !== "skipped") return false;
-    if (magnetChannelHistoryState.status === "failed" && st !== "failed" && st !== "cancelled") return false;
-    if (!q) return true;
-    const modeLabel = MAGNET_CHANNEL_MODE_LABELS[item.mode] || item.mode || "";
-    const msgTag = item.message_id ? `#${item.message_id}` : "";
-    const hay = [
-      item.code,
-      item.title,
-      item.at,
-      item.detail,
-      item.size,
-      item.url,
-      msgTag,
-      modeLabel,
-      MAGNET_IMPORT_STATUS[st] || st,
-    ]
-      .filter(Boolean)
-      .join(" ")
-      .toLowerCase();
-    return hay.includes(q);
-  });
+  const okCount = Number(counts.imported || 0);
+  const skipCount = Number(counts.skipped || 0);
+  const failCount = Number(counts.failed || 0);
+  const q = magnetChannelHistoryState.query.trim();
 
   metaEl.innerHTML = `
     <span class="tag enabled">频道累计新增 ${totalImported} 条</span>
     <span class="tag">已处理到 #${lastMessageId}</span>
-    <span class="tag">已记录 ${history.length} 条</span>
+    <span class="tag">全量记录 ${totalCount} 条</span>
     ${okCount ? `<span class="tag">成功 ${okCount}</span>` : ""}
     ${skipCount ? `<span class="tag">跳过 ${skipCount}</span>` : ""}
     ${failCount ? `<span class="tag disabled">失败 ${failCount}</span>` : ""}
-    ${q || magnetChannelHistoryState.status !== "all" ? `<span class="tag">当前显示 ${filtered.length} 条</span>` : ""}
+    ${q || magnetChannelHistoryState.status !== "all" ? `<span class="tag">匹配 ${filteredTotal} 条</span>` : ""}
+    ${filteredTotal > 0 ? `<span class="tag">第 ${currentPage} / ${totalPages} 页</span>` : ""}
   `;
 
   if (footEl) {
     if (magnetChannelHistoryState.syncing) {
-      footEl.textContent = "正在从 momo 回填历史频道导入记录，请稍候…";
+      footEl.textContent = "正在从 momo 全量回填历史频道导入记录，请稍候…";
     } else if (magnetChannelHistoryState.loading) {
-      footEl.textContent = "正在从服务端同步最新监控记录…";
+      footEl.textContent = `正在加载第 ${magnetChannelHistoryState.page} 页频道监控记录…`;
+    } else if (magnetChannelHistoryState.error) {
+      footEl.textContent = `加载失败：${magnetChannelHistoryState.error}`;
     } else {
       const targetBase = String(config.web_base_url || config.api_base_url || "").trim();
       footEl.textContent = targetBase
-        ? "按时间倒序保留最近 200 条频道监控记录；点击条目直达 momo 搜索相关影片（需在浏览器登录 momo）。"
-        : "按时间倒序保留最近 200 条频道监控记录；配置 MagnetBoard / momo 地址后可点击直达影片页。";
+        ? "全量保留频道监控记录（按消息倒序分页浏览）；点击条目直达 momo 搜索相关影片（需在浏览器登录 momo）。"
+        : "全量保留频道监控记录（按消息倒序分页浏览）；配置 MagnetBoard / momo 地址后可点击直达影片页。";
     }
   }
 
-  const activeBanner = channel.scanning
+  const activeBanner = scanning
     ? `
       <div class="magnet-history-active-banner">
         <span class="magnet-history-badge accent">${escapeHtml(MAGNET_IMPORT_STATUS[last.status] || "扫描中")}</span>
@@ -2562,18 +2645,23 @@ function renderMagnetChannelHistoryList() {
     `
     : "";
 
-  if (!filtered.length) {
+  if (!items.length) {
     let emptyMsg = "暂无频道监控记录。启用频道来源后，实时监听与补漏导入的影片会显示在这里。";
     if (magnetChannelHistoryState.syncing) {
-      emptyMsg = "正在从 momo 自动回填历史频道记录…";
-    } else if (history.length) {
+      emptyMsg = "正在从 momo 全量回填历史频道记录…";
+    } else if (magnetChannelHistoryState.loading && !pageData) {
+      emptyMsg = "正在加载频道监控记录…";
+    } else if (magnetChannelHistoryState.error) {
+      emptyMsg = `加载频道监控记录失败：${magnetChannelHistoryState.error}`;
+    } else if (totalCount > 0) {
       emptyMsg = "没有符合当前筛选条件的监控记录。";
     }
     listEl.innerHTML = `${activeBanner}<div class="empty-state">${escapeHtml(emptyMsg)}</div>`;
+    renderMagnetChannelHistoryPagination(pageData);
     return;
   }
 
-  const rowsHtml = filtered
+  const rowsHtml = items
     .map((item) => {
       const status = String(item.status || "");
       const statusLabel = MAGNET_IMPORT_STATUS[status] || status || "未知";
@@ -2646,6 +2734,7 @@ function renderMagnetChannelHistoryList() {
     .join("");
 
   listEl.innerHTML = `${activeBanner}${rowsHtml}`;
+  renderMagnetChannelHistoryPagination(pageData);
 }
 
 function applyMagnetModuleSnapshot(updated) {
@@ -2658,44 +2747,115 @@ function applyMagnetModuleSnapshot(updated) {
   }
 }
 
-async function refreshMagnetChannelHistory(silent = false) {
+function syncMagnetChannelHistoryButtons() {
+  const busy = Boolean(magnetChannelHistoryState.loading || magnetChannelHistoryState.syncing);
   const refreshBtn = document.getElementById("magnetChannelHistoryRefresh");
+  const syncBtn = document.getElementById("magnetChannelHistorySync");
+  if (refreshBtn) refreshBtn.disabled = busy;
+  if (syncBtn) {
+    syncBtn.disabled = busy;
+    const label = syncBtn.querySelector("span");
+    if (label) label.textContent = magnetChannelHistoryState.syncing ? "同步中…" : "同步历史";
+  }
+}
+
+async function fetchMagnetChannelHistoryPage({
+  page = magnetChannelHistoryState.page,
+  pageSize = magnetChannelHistoryState.pageSize,
+  silent = false,
+  scrollTop = false,
+} = {}) {
+  const targetPage = Math.max(1, Number(page || 1));
+  const targetSize = Math.max(1, Math.min(Number(pageSize || 20), 200));
+  magnetChannelHistoryState.page = targetPage;
+  magnetChannelHistoryState.pageSize = targetSize;
+  const seq = ++magnetChannelHistoryState.requestSeq;
   magnetChannelHistoryState.loading = true;
-  if (refreshBtn) refreshBtn.disabled = true;
+  magnetChannelHistoryState.error = "";
+  syncMagnetChannelHistoryButtons();
   renderMagnetChannelHistoryList();
   try {
-    const updated = await getJson("/api/modules/magnet_import");
+    const params = new URLSearchParams({
+      page: String(targetPage),
+      page_size: String(targetSize),
+      status: magnetChannelHistoryState.status || "all",
+    });
+    if (magnetChannelHistoryState.query.trim()) {
+      params.set("q", magnetChannelHistoryState.query.trim());
+    }
+    const result = await getJson(`/api/modules/magnet_import/channel-history?${params.toString()}`);
+    if (seq !== magnetChannelHistoryState.requestSeq) return result;
+    magnetChannelHistoryState.data = result;
+    magnetChannelHistoryState.page = Number(result?.page || targetPage);
+    magnetChannelHistoryState.pageSize = Number(result?.page_size || targetSize);
+    if (scrollTop) {
+      const body = document.querySelector("#magnetChannelHistoryDialog .glass-dialog-body");
+      if (body) body.scrollTop = 0;
+    }
+    return result;
+  } catch (error) {
+    if (seq !== magnetChannelHistoryState.requestSeq) return null;
+    magnetChannelHistoryState.error = error.message || "请求失败";
+    if (!silent) showToast(`加载频道监控记录失败：${error.message}`, "error");
+    return null;
+  } finally {
+    if (seq === magnetChannelHistoryState.requestSeq) {
+      magnetChannelHistoryState.loading = false;
+      syncMagnetChannelHistoryButtons();
+      renderMagnetChannelHistoryList();
+    }
+  }
+}
+
+async function syncMagnetChannelHistory({ force = false, silent = false } = {}) {
+  if (magnetChannelHistoryState.syncing) return;
+  magnetChannelHistoryState.syncing = true;
+  syncMagnetChannelHistoryButtons();
+  renderMagnetChannelHistoryList();
+  try {
+    const synced = await postJson("/api/modules/magnet_import/channel-history/sync", { force: Boolean(force) });
+    if (synced?.module) applyMagnetModuleSnapshot(synced.module);
+    const added = Number(synced?.result?.added || 0);
+    const total = Number(synced?.result?.total || 0);
+    if (added > 0) {
+      showToast(`已从 momo 同步回填 ${added} 条历史频道记录（共 ${total} 条）`, "success");
+    } else if (force && !silent) {
+      showToast(`已是最新，共 ${total} 条频道监控记录`, "info");
+    }
+  } catch (syncErr) {
+    if (!silent) showToast(`回填历史频道记录失败：${syncErr.message}`, "error");
+  } finally {
+    magnetChannelHistoryState.syncing = false;
+    syncMagnetChannelHistoryButtons();
+  }
+  await fetchMagnetChannelHistoryPage({ page: force ? 1 : magnetChannelHistoryState.page, silent: true, scrollTop: force });
+}
+
+async function refreshMagnetChannelHistory(silent = false) {
+  magnetChannelHistoryState.loading = true;
+  syncMagnetChannelHistoryButtons();
+  renderMagnetChannelHistoryList();
+  try {
+    const [updated] = await Promise.all([
+      getJson("/api/modules/magnet_import"),
+      fetchMagnetChannelHistoryPage({ silent, scrollTop: false }),
+    ]);
     applyMagnetModuleSnapshot(updated);
     const channel = updated?.metrics?.channel || {};
     const cfg = updated?.config || {};
-    const emptyHistory = !Array.isArray(channel.history) || channel.history.length === 0;
     const canAutoBackfill =
-      emptyHistory &&
-      !channel.history_backfilled &&
+      !channel.history_full_backfilled &&
       Boolean(cfg.has_api_password) &&
       Boolean(cfg.channel_source_site) &&
       Boolean(cfg.channel_url_prefix);
     if (canAutoBackfill && !magnetChannelHistoryState.syncing) {
-      magnetChannelHistoryState.syncing = true;
-      renderMagnetChannelHistoryList();
-      try {
-        const synced = await postJson("/api/modules/magnet_import/channel-history/sync", { force: false });
-        if (synced?.module) applyMagnetModuleSnapshot(synced.module);
-        const added = Number(synced?.result?.added || 0);
-        if (added > 0) {
-          showToast(`已从 momo 自动回填 ${added} 条历史频道记录`, "success");
-        }
-      } catch (syncErr) {
-        if (!silent) showToast(`回填历史频道记录失败：${syncErr.message}`, "error");
-      } finally {
-        magnetChannelHistoryState.syncing = false;
-      }
+      await syncMagnetChannelHistory({ force: false, silent });
     }
   } catch (error) {
     if (!silent) showToast(`刷新监控记录失败：${error.message}`, "error");
   } finally {
     magnetChannelHistoryState.loading = false;
-    if (refreshBtn) refreshBtn.disabled = false;
+    syncMagnetChannelHistoryButtons();
     renderMagnetChannelHistoryList();
   }
 }
@@ -2703,8 +2863,14 @@ async function refreshMagnetChannelHistory(silent = false) {
 function openMagnetChannelHistoryDialog() {
   const dialog = document.getElementById("magnetChannelHistoryDialog");
   if (!dialog) return;
+  if (magnetChannelHistoryState.searchTimer) {
+    window.clearTimeout(magnetChannelHistoryState.searchTimer);
+    magnetChannelHistoryState.searchTimer = null;
+  }
   magnetChannelHistoryState.status = "all";
   magnetChannelHistoryState.query = "";
+  magnetChannelHistoryState.page = 1;
+  magnetChannelHistoryState.error = "";
   const searchInput = document.getElementById("magnetChannelHistorySearch");
   if (searchInput) searchInput.value = "";
   document.querySelectorAll("#magnetChannelHistoryFilter .seg-btn").forEach((btn) => {
@@ -2721,6 +2887,10 @@ function openMagnetChannelHistoryDialog() {
 function closeMagnetChannelHistoryDialog() {
   const dialog = document.getElementById("magnetChannelHistoryDialog");
   if (!dialog || dialog.classList.contains("hidden")) return false;
+  if (magnetChannelHistoryState.searchTimer) {
+    window.clearTimeout(magnetChannelHistoryState.searchTimer);
+    magnetChannelHistoryState.searchTimer = null;
+  }
   dialog.classList.add("hidden");
   syncMagnetHistoryScrollLock();
   return true;
@@ -2743,14 +2913,58 @@ document.getElementById("magnetChannelHistoryFilter")?.addEventListener("click",
   document.querySelectorAll("#magnetChannelHistoryFilter .seg-btn").forEach((item) => {
     item.classList.toggle("active", item === btn);
   });
-  renderMagnetChannelHistoryList();
+  void fetchMagnetChannelHistoryPage({ page: 1, scrollTop: true });
 });
 document.getElementById("magnetChannelHistorySearch")?.addEventListener("input", (event) => {
   magnetChannelHistoryState.query = event.currentTarget.value || "";
-  renderMagnetChannelHistoryList();
+  if (magnetChannelHistoryState.searchTimer) {
+    window.clearTimeout(magnetChannelHistoryState.searchTimer);
+  }
+  magnetChannelHistoryState.searchTimer = window.setTimeout(() => {
+    magnetChannelHistoryState.searchTimer = null;
+    void fetchMagnetChannelHistoryPage({ page: 1, scrollTop: true });
+  }, 220);
+});
+document.getElementById("magnetChannelHistorySearch")?.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") return;
+  event.preventDefault();
+  if (magnetChannelHistoryState.searchTimer) {
+    window.clearTimeout(magnetChannelHistoryState.searchTimer);
+    magnetChannelHistoryState.searchTimer = null;
+  }
+  void fetchMagnetChannelHistoryPage({ page: 1, scrollTop: true });
+});
+document.getElementById("magnetChannelHistorySync")?.addEventListener("click", () => {
+  void syncMagnetChannelHistory({ force: true, silent: false });
 });
 document.getElementById("magnetChannelHistoryRefresh")?.addEventListener("click", () => {
   void refreshMagnetChannelHistory(false);
+});
+document.getElementById("magnetChannelHistoryPagination")?.addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-channel-page]");
+  if (!btn || btn.disabled) return;
+  const targetPage = Number(btn.dataset.channelPage || 1);
+  if (!Number.isFinite(targetPage) || targetPage < 1) return;
+  if (targetPage === magnetChannelHistoryState.page && !magnetChannelHistoryState.error) return;
+  void fetchMagnetChannelHistoryPage({ page: targetPage, scrollTop: true });
+});
+document.getElementById("magnetChannelHistoryPagination")?.addEventListener("change", (event) => {
+  const select = event.target.closest("#magnetChannelHistoryPageSize");
+  if (!select) return;
+  const nextSize = Number(select.value || 20);
+  if (!Number.isFinite(nextSize) || nextSize < 1) return;
+  void fetchMagnetChannelHistoryPage({ page: 1, pageSize: nextSize, scrollTop: true });
+});
+document.getElementById("magnetChannelHistoryPagination")?.addEventListener("submit", (event) => {
+  const form = event.target.closest("#magnetChannelHistoryJumpForm");
+  if (!form) return;
+  event.preventDefault();
+  const input = form.querySelector("input[type='number']");
+  const raw = Number(input?.value || "");
+  const totalPages = Math.max(1, Number(magnetChannelHistoryState.data?.total_pages || 1));
+  if (!Number.isFinite(raw) || raw < 1) return;
+  const targetPage = Math.min(totalPages, Math.max(1, Math.trunc(raw)));
+  void fetchMagnetChannelHistoryPage({ page: targetPage, scrollTop: true });
 });
 document.getElementById("magnetChannelHistoryList")?.addEventListener("click", (event) => {
   if (event.target.closest("a, button")) return;
@@ -2832,7 +3046,7 @@ function renderTopbarVersionUpdateIndicator() {
 
   const project = state.status?.project || {};
   const update = state.imageUpdate || changelogState.data?.update || null;
-  const versionText = project.version ? `v${project.version}` : "v1.4.4";
+  const versionText = project.version ? `v${project.version}` : "v1.4.5";
   const hasUpdate = Boolean(update?.update_available && update?.latest_tag);
 
   topbarVersion.classList.toggle("has-update", hasUpdate);
@@ -3033,9 +3247,9 @@ function renderChangelogDialog() {
 
   const data = changelogState.data;
   const update = state.imageUpdate || data?.update || null;
-  const fallbackVersion = String(state.status?.project?.version || "1.4.4").replace(/^v/i, "");
+  const fallbackVersion = String(state.status?.project?.version || "1.4.5").replace(/^v/i, "");
   const currentVersion = String(data?.current_version || fallbackVersion).replace(/^v/i, "");
-  const currentTag = currentVersion ? `v${currentVersion}` : "v1.4.4";
+  const currentTag = currentVersion ? `v${currentVersion}` : "v1.4.5";
   if (badgeEl) badgeEl.textContent = `当前 ${currentTag}`;
   if (subtitleEl && data?.intro) subtitleEl.textContent = data.intro;
   if (refreshBtn) {
