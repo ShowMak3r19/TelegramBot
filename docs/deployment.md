@@ -21,16 +21,12 @@ docker compose up -d
 
 > 请保持 `./config:/app/config` **目录挂载**，不要改成单文件挂载 `./config.json:/app/config.json`，否则后台保存配置执行原子替换时可能触发 Docker `Device or resource busy` 错误。
 
-### 2. 首次交互登录 Telegram（用户号）
+### 2. 在后台配置代理并扫码登录 Telegram（零终端）
 
-如果还没有现成的 `sessions/*.session` 登录态，先暂停后台容器并交互运行一次完成手机号/验证码登录：
+容器启动后未检测到登录态不会阻塞启动，直接打开 Web 后台 `http://<宿主机或NAS内网IP>:8088` → 「系统配置」：
 
-```bash
-docker compose stop telebot
-docker compose run --rm -it telebot
-# 登录成功并生成 sessions/*.session 后按 Ctrl+C 退出，再恢复后台运行：
-docker compose up -d
-```
+1. **网络代理（按需）**：若宿主机未部署透明代理 / 旁路由，打开「网络代理」填写 SOCKS5 / HTTP(S) 代理（或直接粘贴代理链接解析），支持独立勾选作用于 Telegram 与外部 HTTP 请求，并可先点击「测试代理连通性」。
+2. **Telegram 账号与登录**：填入 `api_id` 与 `api_hash` 后点击「生成二维码」，用手机 Telegram（设置 → 设备 → 链接桌面设备）扫码确认；如账号开启了两步验证（2FA），在弹窗中输入云密码即可完成登录并自动热连上线。
 
 ### 3. 日常更新与维护
 
@@ -46,7 +42,7 @@ docker compose down
 ```
 
 - 默认端口映射为 `8088:8088`，内网访问 `http://<宿主机或NAS内网IP>:8088`。如仅本机访问，可改为 `127.0.0.1:8088:8088`。
-- 如需代理，可在 `docker-compose.yml` 的 `environment` 中取消 `HTTP_PROXY` / `HTTPS_PROXY` 注释并填写代理地址。
+- 如需通过环境变量预设代理，可在 `docker-compose.yml` 的 `environment` 中取消 `TGBOT_PROXY_URL`（或 `HTTP_PROXY` / `HTTPS_PROXY`）注释并填写代理地址。
 - 如需从源码自行构建镜像，克隆仓库后在 `docker-compose.yml` 中注释 `image:`、取消注释 `build: .`，然后执行 `docker compose up -d --build`。
 - 容器内已配置健康检查（探活 `/api/auth`），可通过 `docker ps` 查看健康状态。
 

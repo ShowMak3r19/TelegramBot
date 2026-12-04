@@ -7193,6 +7193,260 @@ svg.ui-badge-svg .ico-line {
   }
 }
 
+/* ==========================================================================
+   Telegram QR Login & Network Proxy Settings Modals
+   ========================================================================== */
+
+.tg-account-stack,
+.proxy-config-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 1.05rem;
+}
+
+.tg-status-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+  padding: 0.95rem 1.05rem;
+  border-radius: 0.95rem;
+  border: 1px solid var(--border);
+  background: var(--surface-recessed);
+}
+
+.tg-status-banner-main {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  min-width: 0;
+  flex: 1 1 16rem;
+}
+
+.tg-status-title-row {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.tg-status-title-row strong {
+  font-size: 0.98rem;
+  color: var(--ink);
+  word-break: break-word;
+}
+
+.tg-status-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.danger-ghost {
+  color: var(--danger);
+  border-color: var(--danger-border);
+}
+
+.danger-ghost:hover {
+  background: var(--danger-soft);
+  border-color: var(--danger);
+}
+
+.tg-qr-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+  padding: 1rem 1.05rem;
+  border-radius: 0.95rem;
+  border: 1px solid var(--border);
+  background: linear-gradient(180deg, var(--surface-elevated), var(--surface-recessed));
+}
+
+.tg-qr-panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.9rem;
+  flex-wrap: wrap;
+}
+
+.tg-qr-panel-head h3 {
+  margin: 0 0 0.25rem;
+  font-size: 0.96rem;
+}
+
+.tg-qr-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.tg-qr-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.85rem 0.5rem 0.35rem;
+  text-align: center;
+}
+
+.tg-qr-frame {
+  width: 14.5rem;
+  height: 14.5rem;
+  padding: 0.75rem;
+  border-radius: 1rem;
+  background: #ffffff;
+  box-shadow: 0 10px 28px -10px rgba(0, 0, 0, 0.45);
+  display: grid;
+  place-items: center;
+}
+
+.tg-qr-frame img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  image-rendering: pixelated;
+}
+
+.tg-qr-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.tg-qr-meta strong {
+  font-size: 0.92rem;
+  color: var(--ink);
+}
+
+.tg-qr-2fa {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 0.9rem 1rem;
+  border-radius: 0.85rem;
+  border: 1px solid var(--amber-border);
+  background: var(--amber-soft);
+}
+
+.tg-qr-2fa-copy strong {
+  display: block;
+  margin-bottom: 0.2rem;
+  font-size: 0.95rem;
+}
+
+.tg-qr-2fa-row {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.tg-qr-2fa-row .secret-input {
+  flex: 1 1 14rem;
+}
+
+.tg-qr-feedback {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  padding: 0.72rem 0.9rem;
+  border-radius: 0.8rem;
+  font-size: 0.88rem;
+  border: 1px solid var(--border);
+  background: var(--surface-recessed);
+}
+
+.tg-qr-feedback.is-error {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.tg-qr-feedback.is-success {
+  border-color: var(--emerald-border);
+  background: var(--emerald-soft);
+  color: var(--emerald);
+}
+
+.tg-advanced-details {
+  border: 1px solid var(--border-subtle);
+  border-radius: 0.8rem;
+  padding: 0.65rem 0.85rem;
+  background: var(--surface-recessed);
+}
+
+.tg-advanced-details summary {
+  cursor: pointer;
+  font-size: 0.86rem;
+  color: var(--muted);
+  user-select: none;
+}
+
+.tg-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  margin-top: 0.75rem;
+}
+
+.proxy-quick-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.proxy-quick-bar input {
+  flex: 1 1 16rem;
+}
+
+.proxy-scope-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  padding: 0.85rem 0.95rem;
+  border-radius: 0.9rem;
+  border: 1px solid var(--border);
+  background: var(--surface-recessed);
+}
+
+.proxy-scope-box h4 {
+  margin: 0;
+  font-size: 0.88rem;
+  color: var(--ink-secondary);
+}
+
+.proxy-test-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+  flex-wrap: wrap;
+  padding: 0.8rem 0.95rem;
+  border-radius: 0.85rem;
+  border: 1px solid var(--border);
+  background: var(--surface-recessed);
+}
+
+.proxy-test-ok {
+  color: var(--emerald) !important;
+}
+
+.proxy-test-err {
+  color: var(--danger) !important;
+}
+
+.summary-pill.err {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

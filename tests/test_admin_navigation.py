@@ -349,6 +349,50 @@ def test_dashboard_omits_host_monitor_panels() -> None:
     assert "drawCharts" not in ui_studio
 
 
+def test_settings_hub_exposes_telegram_qr_login_and_proxy_controls() -> None:
+    admin_static = ROOT / "telegram_bot" / "admin" / "static"
+    index_html = (admin_static / "index.html").read_text(encoding="utf-8")
+    app_js = (admin_static / "app.js").read_text(encoding="utf-8")
+    ui_studio = (admin_static / "ui_studio.js").read_text(encoding="utf-8")
+
+    for dom_id in (
+        "settingsTelegramAccountCard",
+        "settingsProxyCard",
+        "settingsTgAccountBadge",
+        "settingsProxyBadge",
+        "tgAccountForm",
+        "tgQrStartBtn",
+        "tgQrImage",
+        "tgQr2faInput",
+        "tgQr2faSubmitBtn",
+        "tgReconnectBtn",
+        "tgLogoutBtn",
+        "saveTelegramAccountBtn",
+        "proxyQuickUrl",
+        "parseProxyUrlBtn",
+        "proxySettingsForm",
+        "testProxyBtn",
+        "saveProxyConfigBtn",
+    ):
+        assert f'id="{dom_id}"' in index_html
+
+    for endpoint in (
+        "/api/telegram/qr/start",
+        "/api/telegram/qr/status",
+        "/api/telegram/qr/password",
+        "/api/telegram/qr/cancel",
+        "/api/telegram/logout",
+        "/api/telegram/reconnect",
+        "/api/proxy/test",
+    ):
+        assert f'"{endpoint}"' in app_js
+
+    assert "telegram:" in app_js
+    assert "proxy:" in app_js
+    assert "openSettingsSection" in ui_studio
+    assert "getActiveModalSaveBtnId" in ui_studio
+
+
 def test_admin_sections_are_balanced_and_panels_belong_to_views() -> None:
     from html.parser import HTMLParser
 

@@ -41,7 +41,7 @@ from telegram_bot.shared.telegram_media import (
     media_size_bytes,
 )
 from telegram_bot.shared.contracts import HandlerResult
-from telegram_bot.shared.net import ensure_http_url
+from telegram_bot.shared.net import ensure_http_url, urlopen_with_proxy
 
 from .base import ModuleCard
 
@@ -526,7 +526,7 @@ class AIImageModule:
         )
         request.add_unredirected_header("Authorization", f"Bearer {api_key}")
         try:
-            with urllib.request.urlopen(request, timeout=self.config.image.timeout_seconds) as response:
+            with urlopen_with_proxy(request, timeout=self.config.image.timeout_seconds) as response:
                 data = json.loads(response.read().decode("utf-8"))
                 self._record_ai_usage(feature, "images", self.image_model, True, started_at, data)
         except urllib.error.HTTPError as exc:
@@ -573,7 +573,7 @@ class AIImageModule:
         )
         request.add_unredirected_header("Authorization", f"Bearer {api_key}")
         try:
-            with urllib.request.urlopen(request, timeout=self.config.image.timeout_seconds) as response:
+            with urlopen_with_proxy(request, timeout=self.config.image.timeout_seconds) as response:
                 data = json.loads(response.read().decode("utf-8"))
                 self._record_ai_usage("image_generation_responses_tool", "responses", model, True, started_at, data)
         except Exception as exc:
@@ -622,7 +622,7 @@ class AIImageModule:
         )
         request.add_unredirected_header("Authorization", f"Bearer {api_key}")
         try:
-            with urllib.request.urlopen(request, timeout=self.config.reply.timeout_seconds) as response:
+            with urlopen_with_proxy(request, timeout=self.config.reply.timeout_seconds) as response:
                 data = json.loads(response.read().decode("utf-8"))
                 self._record_ai_usage("reference_image_understanding", "chat_completions", model, True, started_at, data)
         except Exception as exc:
@@ -984,7 +984,7 @@ def save_image_api_result(
             # Keep the credential out of redirected requests so a provider cannot
             # forward it to a different image/CDN origin.
             image_request.add_unredirected_header("Authorization", f"Bearer {api_key}")
-        with urllib.request.urlopen(image_request, timeout=timeout_seconds) as response:
+        with urlopen_with_proxy(image_request, timeout=timeout_seconds) as response:
             try:
                 raw = response.read(MAX_IMAGE_DOWNLOAD_BYTES + 1)
             except TypeError:

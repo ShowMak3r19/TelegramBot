@@ -1892,8 +1892,12 @@
     if (active.tabPane) active.tabPane.classList.remove("has-open-modal");
     document.getElementById("glassModalBackdrop")?.classList.add("hidden");
     const closedViewId = active.viewId;
+    const closedCardId = active.cardEl?.id || "";
     studioState.activeModal = null;
     if (!hasAnyOpenModal()) setModalScrollLock(false);
+    if (closedCardId === "settingsTelegramAccountCard" && typeof window.onTelegramAccountModalClosed === "function") {
+      window.onTelegramAccountModalClosed();
+    }
     if (refreshSummary && closedViewId) {
       renderSummaryHubForView(closedViewId);
     }
@@ -2929,6 +2933,76 @@
       aiBadge.textContent = reply.model ? `${reply.model}${reply.has_api_key ? " · 已配 Key" : ""}` : "未配置模型";
       aiBadge.className = `summary-pill ${reply.has_api_key ? "ok" : "warn"}`;
     }
+
+    const tgAccountBadge = document.getElementById("settingsTgAccountBadge");
+    const tgAccountPreview = document.getElementById("settingsTgAccountPreview");
+    const tgCfg = state.settings?.telegram || {};
+    const tgRuntime = state.status?.telegram || state.settings?.telegram_runtime || {};
+    if (tgAccountBadge) {
+      if (tgRuntime.connected) {
+        const who = tgRuntime.account?.username
+          ? `@${tgRuntime.account.username}`
+          : tgRuntime.account?.display_name || "已登录";
+        tgAccountBadge.textContent = `已连接 · ${who}`;
+        tgAccountBadge.className = "summary-pill ok";
+      } else if (tgRuntime.auth_state === "needs_login") {
+        tgAccountBadge.textContent = "待扫码登录";
+        tgAccountBadge.className = "summary-pill warn";
+      } else if (tgCfg.enabled === false) {
+        tgAccountBadge.textContent = "已禁用";
+        tgAccountBadge.className = "summary-pill";
+      } else if (!tgCfg.api_id || !tgCfg.has_api_hash) {
+        tgAccountBadge.textContent = "未配置凭据";
+        tgAccountBadge.className = "summary-pill warn";
+      } else if (tgRuntime.auth_state === "error") {
+        tgAccountBadge.textContent = "连接异常";
+        tgAccountBadge.className = "summary-pill err";
+      } else {
+        tgAccountBadge.textContent = "未连接";
+        tgAccountBadge.className = "summary-pill warn";
+      }
+    }
+    if (tgAccountPreview) {
+      const chips = [];
+      chips.push(tgCfg.api_id ? `API ID ${tgCfg.api_id}` : "未填 API ID");
+      chips.push(tgCfg.session_name ? `Session: ${tgCfg.session_name}` : "默认 Session");
+      if (tgRuntime.proxy_active) chips.push("经代理连接");
+      tgAccountPreview.innerHTML = chips.map((t) => `<span class="summary-chip">${escapeHtml(t)}</span>`).join("");
+    }
+
+    const proxyBadge = document.getElementById("settingsProxyBadge");
+    const proxyPreview = document.getElementById("settingsProxyPreview");
+    const proxyCfg = state.settings?.proxy || {};
+    if (proxyBadge) {
+      if (proxyCfg.enabled && proxyCfg.host) {
+        proxyBadge.textContent = `${String(proxyCfg.scheme || "socks5").toUpperCase()} · ${proxyCfg.host}:${proxyCfg.port || 7890}`;
+        proxyBadge.className = "summary-pill ok";
+      } else {
+        proxyBadge.textContent = "直连 / 透明代理";
+        proxyBadge.className = "summary-pill";
+      }
+    }
+    if (proxyPreview) {
+      const chips = [];
+      if (proxyCfg.enabled && proxyCfg.host) {
+        if (proxyCfg.apply_to_telegram !== false) chips.push("Telegram 走代理");
+        if (proxyCfg.apply_to_http) chips.push("外部 HTTP 走代理");
+        chips.push("内网自动直连");
+      } else {
+        chips.push("代理未启用");
+        chips.push("所有流量直连");
+      }
+      proxyPreview.innerHTML = chips.map((t) => `<span class="summary-chip">${escapeHtml(t)}</span>`).join("");
+    }
+  }
+
+  function openSettingsSection(sectionId) {
+    const card = document.querySelector(`#settings [data-open-section="${sectionId}"]`);
+    const target = document.getElementById(sectionId);
+    if (!target) return;
+    const saveBtnId = card?.dataset?.saveBtn || "saveGroups";
+    const saveLabel = card?.dataset?.saveLabel || "保存配置";
+    openCardModal(target, { saveBtnId, saveLabel });
   }
 
   function bindSettingsHubEvents() {
@@ -2942,8 +3016,7 @@
 
     document.querySelectorAll("#settings [data-open-section]").forEach((card) => {
       const open = () => {
-        const target = document.getElementById(card.dataset.openSection);
-        if (target) openCardModal(target, { saveBtnId: "saveGroups", saveLabel: "保存监听群组" });
+        openSettingsSection(card.dataset.openSection);
       };
       card.addEventListener("click", open);
       card.addEventListener("keydown", (event) => {
@@ -2964,7 +3037,11 @@
   window.uiStudio = {
     openAppearanceModal,
     closeAppearanceModal,
+    openSettingsSection,
     closeCardModal,
+    getActiveModalSaveBtnId() {
+      return studioState.activeModal?.saveBtnId || "";
+    },
     handleEscape() {
       if (closeAppearanceModal()) return true;
       if (closeCardModal(true)) return true;
@@ -2998,8 +3075,8 @@
         openCardModal(cardEl, { title, subtitle: "填写新规则详情并点击保存", icon: viewIconMap[viewId] || "modules" });
       }
     },
-    onSaveSucceeded(viewId) {
-      if (studioState.activeModal) {
+    onSaveSucceeded(viewId, options = {}) {
+      if (studioState.activeModal && !options.keepModalOpen) {
         closeCardModal(false);
       }
       window.setTimeout(() => {

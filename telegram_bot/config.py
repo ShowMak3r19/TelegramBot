@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from telegram_bot import __version__
+from telegram_bot.shared.net import parse_proxy_url
 from telegram_bot.shared.telegram_io import atomic_write_text
 
 
@@ -47,6 +48,20 @@ class TelegramConfig:
     session_dir: str = "sessions"
     monitored_groups: list[str] = field(default_factory=list)
     monitored_group_meta: dict[str, dict[str, str]] = field(default_factory=dict)
+
+
+@dataclass
+class ProxyConfig:
+    enabled: bool = False
+    scheme: str = "socks5"
+    host: str = ""
+    port: int = 7890
+    username: str = ""
+    password: str = ""
+    rdns: bool = True
+    apply_to_telegram: bool = True
+    apply_to_http: bool = False
+    no_proxy: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -509,6 +524,7 @@ class AppConfig:
     version: str = __version__
     admin: AdminConfig = field(default_factory=AdminConfig)
     telegram: TelegramConfig = field(default_factory=TelegramConfig)
+    proxy: ProxyConfig = field(default_factory=ProxyConfig)
     logs: LogConfig = field(default_factory=LogConfig)
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
     chat_history: ChatHistoryConfig = field(default_factory=ChatHistoryConfig)
@@ -560,6 +576,7 @@ class AppConfig:
             version=data.get("version", cls.version),
             admin=AdminConfig(**_filter_dataclass_kwargs(AdminConfig, data.get("admin", {}))),
             telegram=TelegramConfig(**_filter_dataclass_kwargs(TelegramConfig, data.get("telegram", {}))),
+            proxy=proxy_config_from_dict(data.get("proxy", {})),
             logs=LogConfig(**_filter_dataclass_kwargs(LogConfig, data.get("logs", {}))),
             runtime=RuntimeConfig(**_filter_dataclass_kwargs(RuntimeConfig, data.get("runtime", {}))),
             chat_history=chat_history_config_from_dict(data.get("chat_history", {})),
@@ -626,6 +643,8 @@ class AppConfig:
             data["telegram"]["api_hash"] = _mask_secret(data["telegram"]["api_hash"])
         if data["telegram"].get("bot_token"):
             data["telegram"]["bot_token"] = _mask_secret(data["telegram"]["bot_token"])
+        if data["proxy"].get("password"):
+            data["proxy"]["password"] = _mask_secret(data["proxy"]["password"])
         if data["admin"].get("password"):
             data["admin"]["password"] = _mask_secret(data["admin"]["password"])
         if data["magnet_import"].get("api_password"):
@@ -647,8 +666,33 @@ def _apply_env_overrides(config: dict[str, Any]) -> None:
         "TGBOT_TELEGRAM_API_HASH": ("telegram", "api_hash", "str"),
         "TGBOT_TELEGRAM_BOT_TOKEN": ("telegram", "bot_token", "str"),
         "TGBOT_TELEGRAM_ENABLED": ("telegram", "enabled", "bool"),
+        "TGBOT_PROXY_ENABLED": ("proxy", "enabled", "bool"),
+        "TGBOT_PROXY_SCHEME": ("proxy", "scheme", "str"),
+        "TGBOT_PROXY_HOST": ("proxy", "host", "str"),
+        "TGBOT_PROXY_PORT": ("proxy", "port", "int"),
+        "TGBOT_PROXY_USERNAME": ("proxy", "username", "str"),
+        "TGBOT_PROXY_PASSWORD": ("proxy", "password", "str"),
+        "TGBOT_PROXY_RDNS": ("proxy", "rdns", "bool"),
+        "TGBOT_PROXY_APPLY_TO_TELEGRAM": ("proxy", "apply_to_telegram", "bool"),
+        "TGBOT_PROXY_APPLY_TO_HTTP": ("proxy", "apply_to_http", "bool"),
         "TGBOT_LOG_LEVEL": ("logs", "level", "str"),
     }
+    raw_proxy_url = os.getenv("TGBOT_PROXY_URL")
+    if raw_proxy_url and raw_proxy_url.strip():
+        try:
+            parsed_proxy = parse_proxy_url(raw_proxy_url)
+        except ValueError:
+            parsed_proxy = None
+        if parsed_proxy is not None:
+            proxy_section = config.setdefault("proxy", {})
+            proxy_section.update(parsed_proxy)
+            if os.getenv("TGBOT_PROXY_ENABLED") is None:
+                proxy_section["enabled"] = True
+    raw_no_proxy = os.getenv("TGBOT_PROXY_NO_PROXY")
+    if raw_no_proxy is not None:
+        config.setdefault("proxy", {})["no_proxy"] = [
+            item.strip() for item in re.split(r"[\s,;]+", raw_no_proxy) if item.strip()
+        ]
     for env_name, (section, key, kind) in env_map.items():
         raw = os.getenv(env_name)
         if raw is None:
@@ -680,6 +724,38 @@ def _coerce_env_value(value: str, kind: str = "auto") -> Any:
         return int(value)
     except ValueError:
         return value
+
+
+def proxy_config_from_dict(data: Any) -> ProxyConfig:
+    defaults = ProxyConfig()
+    if not isinstance(data, dict):
+        return defaults
+    raw_scheme = str(data.get("scheme") or defaults.scheme).strip().lower()
+    rdns = bool(data.get("rdns", defaults.rdns))
+    if raw_scheme == "socks5h":
+        scheme = "socks5"
+        rdns = True
+    elif raw_scheme in {"socks5", "http", "https"}:
+        scheme = raw_scheme
+    else:
+        scheme = defaults.scheme
+    raw_no_proxy = data.get("no_proxy", defaults.no_proxy)
+    if isinstance(raw_no_proxy, str):
+        no_proxy = [item.strip() for item in re.split(r"[\s,;]+", raw_no_proxy) if item.strip()]
+    else:
+        no_proxy = _clean_string_list(raw_no_proxy)
+    return ProxyConfig(
+        enabled=bool(data.get("enabled", defaults.enabled)),
+        scheme=scheme,
+        host=str(data.get("host") or "").strip(),
+        port=_clamped_int(data.get("port"), defaults.port, 1, 65535),
+        username=str(data.get("username") or "").strip(),
+        password=str(data.get("password") or ""),
+        rdns=rdns,
+        apply_to_telegram=bool(data.get("apply_to_telegram", defaults.apply_to_telegram)),
+        apply_to_http=bool(data.get("apply_to_http", defaults.apply_to_http)),
+        no_proxy=no_proxy,
+    )
 
 
 def chat_history_config_from_dict(data: Any) -> ChatHistoryConfig:

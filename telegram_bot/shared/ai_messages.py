@@ -12,6 +12,7 @@ import logging
 import re
 from typing import Any
 
+from telegram_bot.shared.net import make_httpx_async_client, make_httpx_sync_client
 from telegram_bot.shared.telegram_io import obj_get
 
 try:
@@ -48,13 +49,23 @@ def is_chat_completions_provider(provider_type: str | None) -> bool:
 def make_async_anthropic_client(api_key: str, base_url: str, timeout: float) -> Any:
     if AsyncAnthropic is None:
         raise RuntimeError("缺少 anthropic 依赖，请重新安装 requirements.txt。")
-    return AsyncAnthropic(**_client_kwargs(api_key, base_url, timeout))
+    kwargs = _client_kwargs(api_key, base_url, timeout)
+    target_url = kwargs.get("base_url") or "https://api.anthropic.com"
+    http_client = make_httpx_async_client(target_url, timeout=timeout)
+    if http_client is not None:
+        kwargs["http_client"] = http_client
+    return AsyncAnthropic(**kwargs)
 
 
 def make_sync_anthropic_client(api_key: str, base_url: str, timeout: float) -> Any:
     if Anthropic is None:
         raise RuntimeError("缺少 anthropic 依赖，请重新安装 requirements.txt。")
-    return Anthropic(**_client_kwargs(api_key, base_url, timeout))
+    kwargs = _client_kwargs(api_key, base_url, timeout)
+    target_url = kwargs.get("base_url") or "https://api.anthropic.com"
+    http_client = make_httpx_sync_client(target_url, timeout=timeout)
+    if http_client is not None:
+        kwargs["http_client"] = http_client
+    return Anthropic(**kwargs)
 
 
 def _client_kwargs(api_key: str, base_url: str, timeout: float) -> dict[str, Any]:

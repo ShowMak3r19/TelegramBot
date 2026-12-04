@@ -10,7 +10,7 @@ import logging
 import urllib.request
 from typing import Any
 
-from telegram_bot.shared.net import ensure_http_url
+from telegram_bot.shared.net import ensure_http_url, urlopen_with_proxy
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +85,7 @@ def generate_quote_sync(api_url: str, payload: dict[str, Any], timeout: float) -
         headers={"Content-Type": "application/json", "User-Agent": "TeleBox/0.2.1"},
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with urlopen_with_proxy(request, timeout=timeout) as response:
         data = response.read(_MAX_QUOTE_RESPONSE_BYTES + 1)
     if len(data) > _MAX_QUOTE_RESPONSE_BYTES:
         raise ValueError("quote-api 返回图片超过大小上限")

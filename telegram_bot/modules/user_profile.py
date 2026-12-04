@@ -31,6 +31,7 @@ from telegram_bot.shared.ai_responses import (
     extract_usage_counts,
 )
 from telegram_bot.shared.contracts import HandlerResult
+from telegram_bot.shared.net import make_httpx_async_client
 from telegram_bot.shared.telegram_io import (
     event_message,
     get_reply_message,
@@ -1282,6 +1283,12 @@ class UserProfileModule:
         client_kwargs: dict[str, Any] = {"api_key": provider.api_key, "timeout": self.config.timeout_seconds}
         if provider.base_url.strip():
             client_kwargs["base_url"] = provider.base_url.rstrip("/")
+        http_client = make_httpx_async_client(
+            client_kwargs.get("base_url") or "https://api.openai.com/v1",
+            timeout=self.config.timeout_seconds,
+        )
+        if http_client is not None:
+            client_kwargs["http_client"] = http_client
         client = AsyncOpenAI(**client_kwargs)
         try:
             return await client.responses.create(
@@ -1298,6 +1305,11 @@ class UserProfileModule:
                 await client.close()
             except Exception:
                 pass
+            if http_client is not None and not getattr(http_client, "is_closed", True):
+                try:
+                    await http_client.aclose()
+                except Exception:
+                    pass
 
     async def _call_openai_chat_completions(self, prompt: str, system_prompt: str = PROFILE_SYSTEM_PROMPT) -> Any:
         if AsyncOpenAI is None:
@@ -1306,6 +1318,12 @@ class UserProfileModule:
         client_kwargs: dict[str, Any] = {"api_key": provider.api_key, "timeout": self.config.timeout_seconds}
         if provider.base_url.strip():
             client_kwargs["base_url"] = provider.base_url.rstrip("/")
+        http_client = make_httpx_async_client(
+            client_kwargs.get("base_url") or "https://api.openai.com/v1",
+            timeout=self.config.timeout_seconds,
+        )
+        if http_client is not None:
+            client_kwargs["http_client"] = http_client
         client = AsyncOpenAI(**client_kwargs)
         try:
             return await client.chat.completions.create(
@@ -1323,6 +1341,11 @@ class UserProfileModule:
                 await client.close()
             except Exception:
                 pass
+            if http_client is not None and not getattr(http_client, "is_closed", True):
+                try:
+                    await http_client.aclose()
+                except Exception:
+                    pass
 
     async def _call_anthropic(self, prompt: str, system_prompt: str = PROFILE_SYSTEM_PROMPT) -> Any:
         provider = self.ai_config.reply_provider

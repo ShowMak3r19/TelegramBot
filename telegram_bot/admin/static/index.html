@@ -50,7 +50,7 @@
         } catch (_e) {}
       })();
     </script>
-    <link rel="stylesheet" href="/styles.css?v=20261202e" />
+    <link rel="stylesheet" href="/styles.css?v=20261204a" />
   </head>
   <body>
     <!-- Full-Viewport Ambient Wallpaper & Dynamic Motion Stage -->
@@ -87,11 +87,11 @@
 
           <div class="topbar-right-cluster">
             <div class="topbar-status-pills">
-              <button type="button" class="topbar-meta-pill" data-jump-view="dashboard" title="Telegram 连接状态">
+              <button id="topbarTgStatusBtn" type="button" class="topbar-meta-pill" title="查看或登录 Telegram 账号">
                 <span id="sidebarTgDot" class="pulse-dot" aria-hidden="true"></span>
                 <span id="sidebarTgState">连接中</span>
               </button>
-              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.2.7，点击查看更新日志" aria-haspopup="dialog">v1.2.7</button>
+              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.3.0，点击查看更新日志" aria-haspopup="dialog">v1.3.0</button>
               <div class="service-cluster">
                 <span id="serviceState" class="status-pill">启动中</span>
                 <div id="serviceMenu" class="service-menu">
@@ -294,7 +294,7 @@
           </section>
 
           <div class="kpi-strip" aria-label="核心运行指标">
-            <article class="kpi-tile kpi-accent-emerald">
+            <article id="kpiTgCard" class="kpi-tile kpi-accent-emerald" role="button" tabindex="0" title="点击管理 Telegram 登录与连接">
               <div class="kpi-top">
                 <span class="kpi-label">Telegram 网关</span>
                 <span id="kpiTgBadge" class="mini-badge">检测中</span>
@@ -1695,7 +1695,37 @@
             <div class="settings-hub-section">
               <div class="settings-hub-label">设置 · 连接与监听</div>
               <div class="summary-card-grid">
-                <article class="summary-card" data-open-section="settingsGroupsCard" data-search-terms="telegram 监听 群组 频道 groups" tabindex="0" role="button">
+                <article class="summary-card" data-open-section="settingsTelegramAccountCard" data-save-btn="saveTelegramAccountBtn" data-save-label="保存账号配置" data-search-terms="telegram 账号 登录 扫码 二维码 qr api_id api_hash 2fa session" tabindex="0" role="button">
+                  <div class="summary-card-top">
+                    <div class="summary-card-title-row">
+                      <span class="summary-card-ico" data-icon="telegram"></span>
+                      <h3>Telegram 账号与登录</h3>
+                    </div>
+                    <div class="summary-card-right">
+                      <span id="settingsTgAccountBadge" class="summary-pill">检测中</span>
+                      <span class="summary-card-more" aria-hidden="true">⋯</span>
+                    </div>
+                  </div>
+                  <p class="summary-card-desc">配置 API 凭据、通过二维码扫码登录个人账号（支持两步验证）与管理会话。</p>
+                  <div id="settingsTgAccountPreview" class="summary-card-chips"></div>
+                </article>
+
+                <article class="summary-card" data-open-section="settingsProxyCard" data-save-btn="saveProxyConfigBtn" data-save-label="保存代理配置" data-search-terms="代理 proxy socks5 http https 透明代理 节点 连通性 no_proxy" tabindex="0" role="button">
+                  <div class="summary-card-top">
+                    <div class="summary-card-title-row">
+                      <span class="summary-card-ico" data-icon="proxy"></span>
+                      <h3>网络代理</h3>
+                    </div>
+                    <div class="summary-card-right">
+                      <span id="settingsProxyBadge" class="summary-pill">未启用</span>
+                      <span class="summary-card-more" aria-hidden="true">⋯</span>
+                    </div>
+                  </div>
+                  <p class="summary-card-desc">无透明代理环境可配置 SOCKS5 / HTTP(S) 代理，支持按 Telegram 与外部 HTTP 独立开关。</p>
+                  <div id="settingsProxyPreview" class="summary-card-chips"></div>
+                </article>
+
+                <article class="summary-card" data-open-section="settingsGroupsCard" data-save-btn="saveGroups" data-save-label="保存监听群组" data-search-terms="telegram 监听 群组 频道 groups" tabindex="0" role="button">
                   <div class="summary-card-top">
                     <div class="summary-card-title-row">
                       <span class="summary-card-ico" data-icon="settings"></span>
@@ -1759,6 +1789,199 @@
               </div>
             </div>
           </div>
+
+          <section id="settingsTelegramAccountCard" class="panel settings-panel section-card modal-card-source" data-modal-title="Telegram 账号与登录" data-modal-subtitle="填写 API 凭据并通过二维码扫码登录个人账号，保存后自动热重连" data-modal-icon="telegram">
+            <div class="tg-account-stack">
+              <div id="tgAccountStatusBanner" class="tg-status-banner">
+                <div class="tg-status-banner-main">
+                  <div class="tg-status-title-row">
+                    <span id="tgAccountStatusPill" class="summary-pill">检测中</span>
+                    <strong id="tgAccountDisplayName">尚未登录 Telegram 账号</strong>
+                  </div>
+                  <p id="tgAccountStatusDetail" class="hint">配置 API ID / API Hash 后点击下方按钮扫码登录；无透明代理环境请先配置网络代理。</p>
+                </div>
+                <div class="tg-status-banner-actions">
+                  <button id="tgReconnectBtn" type="button" class="ghost-btn compact-btn">重新连接</button>
+                  <button id="tgLogoutBtn" type="button" class="ghost-btn compact-btn danger-ghost hidden">退出登录</button>
+                </div>
+              </div>
+
+              <div class="tg-qr-panel">
+                <div class="tg-qr-panel-head">
+                  <div>
+                    <h3>二维码扫码登录</h3>
+                    <p class="hint">手机打开 Telegram → 设置 → 设备 → 链接桌面设备，扫描下方二维码即可完成登录。</p>
+                  </div>
+                  <div class="tg-qr-head-actions">
+                    <button id="tgQrStartBtn" type="button" class="primary compact-btn">生成二维码</button>
+                    <button id="tgQrRefreshBtn" type="button" class="ghost-btn compact-btn hidden">刷新二维码</button>
+                    <button id="tgQrCancelBtn" type="button" class="ghost-btn compact-btn hidden">取消</button>
+                  </div>
+                </div>
+
+                <div id="tgQrStage" class="tg-qr-stage hidden">
+                  <div class="tg-qr-frame">
+                    <img id="tgQrImage" src="" alt="Telegram 登录二维码" />
+                  </div>
+                  <div class="tg-qr-meta">
+                    <strong id="tgQrCountdown">等待手机扫码确认…</strong>
+                    <small class="hint">二维码到期将自动刷新，确认后本后台会自动上线，无需重启容器。</small>
+                  </div>
+                </div>
+
+                <div id="tgQr2faBox" class="tg-qr-2fa hidden">
+                  <div class="tg-qr-2fa-copy">
+                    <strong>需要两步验证密码（2FA）</strong>
+                    <p id="tgQrPasswordHint" class="hint">手机已确认扫码，请输入当前 Telegram 账号的两步验证云密码。</p>
+                  </div>
+                  <div class="tg-qr-2fa-row">
+                    <div class="secret-input">
+                      <input id="tgQr2faInput" type="password" placeholder="输入 Telegram 两步验证密码" autocomplete="off" data-secret-input data-no-dirty />
+                      <button type="button" class="secret-toggle" data-secret-toggle aria-pressed="false">显示</button>
+                    </div>
+                    <button id="tgQr2faSubmitBtn" type="button" class="primary">验证并登录</button>
+                  </div>
+                </div>
+
+                <div id="tgQrFeedback" class="tg-qr-feedback hidden" role="status" aria-live="polite">
+                  <span id="tgQrFeedbackText"></span>
+                  <button id="tgQrOpenProxyBtn" type="button" class="ghost-btn compact-btn hidden">前往配置代理</button>
+                </div>
+              </div>
+
+              <form id="tgAccountForm" class="setting-form form-grid">
+                <label class="inline-setting toggle-row wide-field">
+                  <div>
+                    <span>启用 Telegram 连接</span>
+                    <small>关闭时仅运行 Web 管理后台，不连接 Telegram</small>
+                  </div>
+                  <input name="enabled" type="checkbox" />
+                </label>
+                <label class="field">
+                  <span>API ID</span>
+                  <input name="api_id" type="number" min="1" step="1" class="mono-input" placeholder="从 my.telegram.org 获取的纯数字 ID" />
+                </label>
+                <label class="field">
+                  <span>Session 名称</span>
+                  <input name="session_name" type="text" class="mono-input" placeholder="telegram_bot" />
+                </label>
+                <label class="field wide-field">
+                  <span>API Hash <small id="tgApiHashState" class="hint"></small></span>
+                  <div class="secret-input">
+                    <input name="api_hash" type="password" class="mono-input" placeholder="输入 Telegram API Hash" autocomplete="off" data-secret-input />
+                    <button type="button" class="secret-toggle" data-secret-toggle aria-pressed="false">显示</button>
+                  </div>
+                </label>
+                <details class="tg-advanced-details wide-field">
+                  <summary>高级选项：Bot Token（仅机器人模式，个人账号扫码请留空）</summary>
+                  <div class="tg-advanced-body">
+                    <label class="field">
+                      <span>Bot Token <small id="tgBotTokenState" class="hint"></small></span>
+                      <div class="secret-input">
+                        <input name="bot_token" type="password" class="mono-input" placeholder="留空表示个人账号扫码模式" autocomplete="off" data-secret-input />
+                        <button type="button" class="secret-toggle" data-secret-toggle aria-pressed="false">显示</button>
+                      </div>
+                    </label>
+                    <label id="tgClearBotTokenWrap" class="inline-setting hidden">
+                      <input id="tgClearBotToken" type="checkbox" />
+                      <span>保存时清空已配置的 Bot Token（切回个人账号扫码模式）</span>
+                    </label>
+                  </div>
+                </details>
+                <button id="saveTelegramAccountBtn" class="primary hidden" type="button">保存账号配置</button>
+              </form>
+            </div>
+          </section>
+
+          <section id="settingsProxyCard" class="panel settings-panel section-card modal-card-source" data-modal-title="网络代理配置" data-modal-subtitle="无透明代理环境可配置 SOCKS5 / HTTP(S) 代理，保存后自动热重连 Telegram" data-modal-icon="proxy">
+            <div class="proxy-config-stack">
+              <div class="proxy-quick-bar">
+                <input id="proxyQuickUrl" type="text" class="mono-input" placeholder="粘贴代理地址一键解析，如 socks5://127.0.0.1:7890 或 http://user:pass@host.docker.internal:7890" autocomplete="off" data-no-dirty />
+                <button id="parseProxyUrlBtn" type="button" class="ghost-btn compact-btn">解析填充</button>
+              </div>
+
+              <form id="proxySettingsForm" class="setting-form form-grid">
+                <label class="inline-setting toggle-row wide-field">
+                  <div>
+                    <span>启用网络代理</span>
+                    <small>如果你已使用透明代理 / 旁路由，请保持关闭，行为与直连完全一致</small>
+                  </div>
+                  <input name="enabled" type="checkbox" />
+                </label>
+
+                <label class="field">
+                  <span>代理协议</span>
+                  <select name="scheme">
+                    <option value="socks5">SOCKS5（推荐）</option>
+                    <option value="http">HTTP</option>
+                    <option value="https">HTTPS</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>代理主机</span>
+                  <input name="host" type="text" class="mono-input" placeholder="例如 127.0.0.1 或局域网代理 IP" />
+                </label>
+                <label class="field">
+                  <span>代理端口</span>
+                  <input name="port" type="number" min="1" max="65535" step="1" class="mono-input" placeholder="7890" />
+                </label>
+                <label class="field">
+                  <span>用户名（可选）</span>
+                  <input name="username" type="text" class="mono-input" placeholder="无认证留空" autocomplete="off" />
+                </label>
+                <label class="field wide-field">
+                  <span>密码（可选） <small id="proxyPasswordState" class="hint"></small></span>
+                  <div class="secret-input">
+                    <input name="password" type="password" class="mono-input" placeholder="无认证留空" autocomplete="new-password" data-secret-input />
+                    <button type="button" class="secret-toggle" data-secret-toggle aria-pressed="false">显示</button>
+                  </div>
+                </label>
+                <label id="proxyClearPasswordWrap" class="inline-setting wide-field hidden">
+                  <input id="proxyClearPassword" type="checkbox" />
+                  <span>保存时清空已保存的代理密码</span>
+                </label>
+
+                <div class="proxy-scope-box wide-field">
+                  <h4>代理生效范围</h4>
+                  <div class="toggle-stack">
+                    <label class="inline-setting toggle-row">
+                      <div>
+                        <span>用于 Telegram 连接</span>
+                        <small>Telethon 扫码登录、消息监听与收发走此代理（默认开启）</small>
+                      </div>
+                      <input name="apply_to_telegram" type="checkbox" checked />
+                    </label>
+                    <label class="inline-setting toggle-row">
+                      <div>
+                        <span>用于外部 HTTP / AI / 语录 / GitHub 请求</span>
+                        <small>开启后外部 API 走此代理，本机与局域网私网地址始终自动直连</small>
+                      </div>
+                      <input name="apply_to_http" type="checkbox" />
+                    </label>
+                    <label class="inline-setting toggle-row">
+                      <div>
+                        <span>SOCKS5 远程 DNS 解析（RDNS）</span>
+                        <small>由代理端解析域名，避免本地 DNS 污染导致无法连通</small>
+                      </div>
+                      <input name="rdns" type="checkbox" checked />
+                    </label>
+                  </div>
+                </div>
+
+                <label class="field wide-field">
+                  <span>额外直连绕过列表（No Proxy，每行一条）</span>
+                  <textarea name="no_proxy" rows="3" class="mono-input" placeholder=".cn&#10;api.deepseek.com&#10;100.64.0.0/10"></textarea>
+                  <small class="hint">localhost、127.0.0.0/8、10.x、172.16-31.x、192.168.x、*.local 等内网地址已默认自动直连，无需重复填写。</small>
+                </label>
+                <button id="saveProxyConfigBtn" class="primary hidden" type="button">保存代理配置</button>
+              </form>
+
+              <div class="proxy-test-bar">
+                <button id="testProxyBtn" type="button" class="ghost-btn">测试代理连通性</button>
+                <span id="proxyTestResult" class="hint">可先测试能否经代理连通 Telegram，再点击保存生效。</span>
+              </div>
+            </div>
+          </section>
 
           <section id="settingsGroupsCard" class="panel settings-panel section-card modal-card-source" data-modal-title="Telegram 监听群组" data-modal-subtitle="加载当前账号可见的群组与频道，勾选后实时生效" data-modal-icon="settings">
             <div class="panel-head">
@@ -2129,7 +2352,7 @@
             <div>
               <div class="changelog-head-row">
                 <h2 id="changelogDialogTitle">版本更新日志</h2>
-                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.2.7</span>
+                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.3.0</span>
               </div>
               <p id="changelogDialogSubtitle">记录 Telebot 各版本的功能更新、问题修复与架构演进</p>
             </div>
@@ -2167,7 +2390,7 @@
     </div>
 
     <div id="toastHost" class="toast-host" aria-live="polite" aria-atomic="true"></div>
-    <script src="/app.js?v=20261202e"></script>
-    <script src="/ui_studio.js?v=20261202e"></script>
+    <script src="/app.js?v=20261204a"></script>
+    <script src="/ui_studio.js?v=20261204a"></script>
   </body>
 </html>

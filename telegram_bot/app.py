@@ -4,6 +4,7 @@ import asyncio
 import logging
 import math
 import os
+import re
 import signal
 import sys
 import time
@@ -14,14 +15,22 @@ from typing import Any, Callable, TypeVar
 
 from . import __version__
 from .admin import AdminServer
-from .config import AIProviderConfig, AppConfig
+from .config import AIProviderConfig, AppConfig, ProxyConfig, _mask_secret
 from .jobs import ChatHistoryBackfillJob
 from .logging_setup import RecentLogBuffer, configure_logging
 from .modules import ModuleRegistry, create_default_registry
 from .persistence import ChatHistoryStore
 from .runtime import RuntimeMetrics, ensure_runtime_dirs, system_snapshot
+from .shared.net import (
+    normalize_proxy_scheme,
+    parse_proxy_url,
+    set_active_proxy_config,
+    test_proxy_connectivity,
+)
 from .telegram import TelegramAdapter
 from .usage import build_ai_usage_stats
+
+_SAFE_SESSION_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 T = TypeVar("T")
 logger = logging.getLogger(__name__)
@@ -57,11 +66,18 @@ class TelegramBotApplication:
         self.config = config
         self.config_path = config_path
         self.project_root = Path(project_root) if project_root is not None else Path(__file__).resolve().parents[1]
+        set_active_proxy_config(config.proxy)
         self.metrics = RuntimeMetrics()
         self.chat_history = ChatHistoryStore(config.chat_history, self.project_root)
         self.modules: ModuleRegistry = create_default_registry(config, self.project_root, self.chat_history)
         self.recent_logs: RecentLogBuffer = RecentLogBuffer()
-        self.telegram = TelegramAdapter(config.telegram, self.project_root, self._on_telegram_message)
+        self.telegram = TelegramAdapter(
+            config.telegram,
+            self.project_root,
+            self._on_telegram_message,
+            proxy_config=config.proxy,
+        )
+        self.telegram.add_authorized_listener(self._on_telegram_authorized)
         self.chat_history_backfill = ChatHistoryBackfillJob(
             config.chat_history,
             config.telegram,
@@ -330,7 +346,98 @@ class TelegramBotApplication:
         return self.ai_snapshot()
 
     def settings_snapshot(self) -> dict[str, Any]:
-        return self.config.public_dict()
+        data = self.config.public_dict()
+        data["telegram"]["has_api_hash"] = bool(self.config.telegram.api_hash)
+        data["telegram"]["has_bot_token"] = bool(self.config.telegram.bot_token)
+        data["proxy"]["has_password"] = bool(self.config.proxy.password)
+        data["telegram_runtime"] = self.telegram.status()
+        return data
+
+    async def _on_telegram_authorized(self) -> None:
+        if not self.config.telegram.enabled:
+            self.config.telegram.enabled = True
+        self.config.save(self.config_path)
+        if self.service_state == "running":
+            await self.chat_history_backfill.start()
+            await self.modules.start_enabled()
+
+    def _run_coro_on_loop(self, coro_factory: Callable[[], Any], *, timeout: float = 35.0) -> Any:
+        loop = getattr(self, "loop", None)
+        if loop is None or not loop.is_running():
+            raise RuntimeError("应用事件循环尚未就绪")
+        return asyncio.run_coroutine_threadsafe(coro_factory(), loop).result(timeout=timeout)
+
+    def telegram_qr_start(self, *, force: bool = False) -> dict[str, Any]:
+        return self._run_coro_on_loop(lambda: self.telegram.start_qr_login(force=force), timeout=35.0)
+
+    def telegram_qr_status(self) -> dict[str, Any]:
+        return self._call_on_loop(self.telegram.qr_login_status)
+
+    def telegram_qr_password(self, password: str) -> dict[str, Any]:
+        return self._run_coro_on_loop(lambda: self.telegram.submit_2fa_password(password), timeout=35.0)
+
+    def telegram_qr_cancel(self) -> dict[str, Any]:
+        return self._run_coro_on_loop(self.telegram.cancel_qr_login, timeout=15.0)
+
+    def telegram_logout(self) -> dict[str, Any]:
+        return self._run_coro_on_loop(self.telegram.logout, timeout=25.0)
+
+    def telegram_reconnect(self) -> dict[str, Any]:
+        return self._run_coro_on_loop(self._reconnect_telegram_and_sync, timeout=35.0)
+
+    async def _reconnect_telegram_and_sync(self) -> dict[str, Any]:
+        status = await self.telegram.reconnect()
+        if self.telegram.connected and self.service_state == "running":
+            await self.chat_history_backfill.start()
+            await self.modules.start_enabled()
+        return status
+
+    def test_proxy(self, values: dict[str, Any] | None = None) -> dict[str, Any]:
+        candidate = self._build_proxy_candidate(values if isinstance(values, dict) else {})
+        return test_proxy_connectivity(candidate)
+
+    def _build_proxy_candidate(self, values: dict[str, Any]) -> ProxyConfig:
+        current = self.config.proxy
+        raw_url = str(values.get("url") or "").strip()
+        parsed_url: dict[str, Any] = {}
+        if raw_url:
+            parsed_url = parse_proxy_url(raw_url)
+        scheme = normalize_proxy_scheme(parsed_url.get("scheme", values.get("scheme", current.scheme)))
+        host = str(parsed_url.get("host", values.get("host", current.host)) or "").strip()
+        raw_port = parsed_url.get("port", values.get("port", current.port))
+        try:
+            port = int(raw_port)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("代理端口必须为 1~65535 的整数") from exc
+        if not (1 <= port <= 65535):
+            raise ValueError("代理端口必须为 1~65535 的整数")
+        username = str(parsed_url.get("username", values.get("username", current.username)) or "").strip()
+        if values.get("clear_password"):
+            password = ""
+        elif parsed_url and "password" in parsed_url and parsed_url["password"]:
+            password = str(parsed_url["password"])
+        elif "password" in values:
+            raw_pwd = str(values.get("password") or "")
+            masked_current = _mask_secret(current.password) if current.password else ""
+            if raw_pwd and raw_pwd != masked_current:
+                password = raw_pwd
+            else:
+                password = current.password
+        else:
+            password = current.password
+        rdns = bool(parsed_url.get("rdns", values.get("rdns", current.rdns)))
+        return ProxyConfig(
+            enabled=True,
+            scheme=scheme,
+            host=host,
+            port=port,
+            username=username,
+            password=password,
+            rdns=rdns,
+            apply_to_telegram=bool(values.get("apply_to_telegram", current.apply_to_telegram)),
+            apply_to_http=bool(values.get("apply_to_http", current.apply_to_http)),
+            no_proxy=list(current.no_proxy),
+        )
 
     def list_groups(self) -> list[dict[str, Any]]:
         if not self.loop:
@@ -394,18 +501,156 @@ class TelegramBotApplication:
             return {"status": "failed", "detail": "模块不可用"}
         return asyncio.run_coroutine_threadsafe(module.run_channel_export(), self.loop).result(timeout=600)
 
-    def update_settings(self, values: dict[str, Any]) -> None:
-        def _apply() -> None:
-            telegram = values.get("telegram", {})
-            if isinstance(telegram, dict) and "monitored_groups" in telegram:
-                groups = telegram["monitored_groups"]
-                if isinstance(groups, list):
-                    meta = telegram.get("monitored_group_meta")
-                    self.telegram.update_monitored_groups(groups, meta if isinstance(meta, dict) else None)
+    def update_settings(self, values: dict[str, Any]) -> dict[str, Any]:
+        def _apply() -> tuple[bool, bool]:
+            tg_cfg = self.config.telegram
+            proxy_cfg = self.config.proxy
+            prev_tg_conn = (
+                tg_cfg.enabled,
+                tg_cfg.api_id,
+                tg_cfg.api_hash,
+                tg_cfg.bot_token,
+                tg_cfg.session_name,
+            )
+            prev_tg_proxy = (
+                proxy_cfg.enabled,
+                proxy_cfg.scheme,
+                proxy_cfg.host,
+                proxy_cfg.port,
+                proxy_cfg.username,
+                proxy_cfg.password,
+                proxy_cfg.rdns,
+                proxy_cfg.apply_to_telegram,
+            )
+
+            telegram = values.get("telegram")
+            if isinstance(telegram, dict):
+                if "monitored_groups" in telegram:
+                    groups = telegram["monitored_groups"]
+                    if isinstance(groups, list):
+                        meta = telegram.get("monitored_group_meta")
+                        self.telegram.update_monitored_groups(groups, meta if isinstance(meta, dict) else None)
+                if "enabled" in telegram:
+                    tg_cfg.enabled = bool(telegram["enabled"])
+                if "api_id" in telegram:
+                    raw_api_id = telegram.get("api_id")
+                    if raw_api_id is None or str(raw_api_id).strip() == "":
+                        tg_cfg.api_id = None
+                    else:
+                        try:
+                            parsed_id = int(str(raw_api_id).strip())
+                        except ValueError as exc:
+                            raise ValueError("Telegram API ID 必须为正整数") from exc
+                        if parsed_id <= 0:
+                            raise ValueError("Telegram API ID 必须为正整数")
+                        tg_cfg.api_id = parsed_id
+                if telegram.get("clear_api_hash"):
+                    tg_cfg.api_hash = ""
+                elif "api_hash" in telegram:
+                    raw_hash = str(telegram.get("api_hash") or "").strip()
+                    masked_hash = _mask_secret(tg_cfg.api_hash) if tg_cfg.api_hash else ""
+                    if raw_hash and raw_hash != masked_hash:
+                        tg_cfg.api_hash = raw_hash
+                if telegram.get("clear_bot_token"):
+                    tg_cfg.bot_token = ""
+                elif "bot_token" in telegram:
+                    raw_token = str(telegram.get("bot_token") or "").strip()
+                    masked_token = _mask_secret(tg_cfg.bot_token) if tg_cfg.bot_token else ""
+                    if raw_token and raw_token != masked_token:
+                        tg_cfg.bot_token = raw_token
+                if "session_name" in telegram:
+                    raw_name = str(telegram.get("session_name") or "").strip() or "telegram_bot"
+                    if ".." in raw_name or not _SAFE_SESSION_NAME_RE.fullmatch(raw_name):
+                        raise ValueError("Session 名称仅允许字母、数字、点、下划线和短横线")
+                    tg_cfg.session_name = raw_name
+
+            proxy = values.get("proxy")
+            if isinstance(proxy, dict):
+                raw_url = str(proxy.get("url") or "").strip()
+                parsed_url: dict[str, Any] = parse_proxy_url(raw_url) if raw_url else {}
+                new_enabled = bool(proxy.get("enabled", proxy_cfg.enabled))
+                new_scheme = normalize_proxy_scheme(parsed_url.get("scheme", proxy.get("scheme", proxy_cfg.scheme)))
+                new_host = str(parsed_url.get("host", proxy.get("host", proxy_cfg.host)) or "").strip()
+                raw_port = parsed_url.get("port", proxy.get("port", proxy_cfg.port))
+                try:
+                    new_port = int(raw_port)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("代理端口必须为 1~65535 的整数") from exc
+                if not (1 <= new_port <= 65535):
+                    raise ValueError("代理端口必须为 1~65535 的整数")
+                if new_enabled and not new_host:
+                    raise ValueError("启用代理时必须填写代理主机地址")
+                new_username = str(parsed_url.get("username", proxy.get("username", proxy_cfg.username)) or "").strip()
+                if proxy.get("clear_password"):
+                    new_password = ""
+                elif parsed_url and parsed_url.get("password"):
+                    new_password = str(parsed_url["password"])
+                elif "password" in proxy:
+                    raw_pwd = str(proxy.get("password") or "")
+                    masked_pwd = _mask_secret(proxy_cfg.password) if proxy_cfg.password else ""
+                    new_password = raw_pwd if (raw_pwd and raw_pwd != masked_pwd) else proxy_cfg.password
+                else:
+                    new_password = proxy_cfg.password
+                new_rdns = bool(parsed_url.get("rdns", proxy.get("rdns", proxy_cfg.rdns)))
+                new_apply_tg = bool(proxy.get("apply_to_telegram", proxy_cfg.apply_to_telegram))
+                new_apply_http = bool(proxy.get("apply_to_http", proxy_cfg.apply_to_http))
+                if "no_proxy" in proxy:
+                    raw_no_proxy = proxy.get("no_proxy")
+                    if isinstance(raw_no_proxy, str):
+                        new_no_proxy = [item.strip() for item in re.split(r"[\s,;]+", raw_no_proxy) if item.strip()]
+                    elif isinstance(raw_no_proxy, list):
+                        new_no_proxy = [str(item).strip() for item in raw_no_proxy if str(item).strip()]
+                    else:
+                        new_no_proxy = list(proxy_cfg.no_proxy)
+                else:
+                    new_no_proxy = list(proxy_cfg.no_proxy)
+
+                proxy_cfg.enabled = new_enabled
+                proxy_cfg.scheme = new_scheme
+                proxy_cfg.host = new_host
+                proxy_cfg.port = new_port
+                proxy_cfg.username = new_username
+                proxy_cfg.password = new_password
+                proxy_cfg.rdns = new_rdns
+                proxy_cfg.apply_to_telegram = new_apply_tg
+                proxy_cfg.apply_to_http = new_apply_http
+                proxy_cfg.no_proxy = new_no_proxy
+                set_active_proxy_config(proxy_cfg)
+
             self.config.save(self.config_path)
             logger.info("Settings updated from admin UI")
 
-        self._call_on_loop(_apply)
+            next_tg_conn = (
+                tg_cfg.enabled,
+                tg_cfg.api_id,
+                tg_cfg.api_hash,
+                tg_cfg.bot_token,
+                tg_cfg.session_name,
+            )
+            next_tg_proxy = (
+                proxy_cfg.enabled,
+                proxy_cfg.scheme,
+                proxy_cfg.host,
+                proxy_cfg.port,
+                proxy_cfg.username,
+                proxy_cfg.password,
+                proxy_cfg.rdns,
+                proxy_cfg.apply_to_telegram,
+            )
+            reconnect_requested = bool(values.get("reconnect_telegram", True))
+            needs_reconnect = reconnect_requested and (next_tg_conn != prev_tg_conn or next_tg_proxy != prev_tg_proxy)
+            return needs_reconnect, bool(self.loop and self.loop.is_running() and self.service_state == "running")
+
+        needs_reconnect, can_reconnect = self._call_on_loop(_apply)
+        reconnected = False
+        if needs_reconnect and can_reconnect:
+            self.telegram_reconnect()
+            reconnected = True
+        return {
+            "reconnected": reconnected,
+            "telegram": self.telegram.status(),
+            "settings": self.settings_snapshot(),
+        }
 
     def update_module(self, module_id: str, values: dict[str, Any]) -> dict[str, Any] | None:
         return self._call_on_loop(lambda: self._update_module_sync(module_id, values))
@@ -503,6 +748,7 @@ class TelegramBotApplication:
             "excluded": [
                 "admin",
                 "telegram",
+                "proxy",
                 "logs",
                 "runtime",
                 "chat_history",

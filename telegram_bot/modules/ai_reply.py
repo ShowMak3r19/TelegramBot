@@ -13,6 +13,7 @@ from typing import Any, Callable
 from telegram_bot.config import AIConfig, AIReplyConfig
 from telegram_bot.shared import telegram_media
 from telegram_bot.shared.contracts import HandlerResult
+from telegram_bot.shared.net import make_httpx_async_client
 from telegram_bot.shared.ai_responses import (
     build_sources_html,
     build_token_stats,
@@ -349,6 +350,12 @@ class AIReplyModule:
         client_kwargs: dict[str, Any] = {"api_key": provider.api_key, "timeout": reply.timeout_seconds}
         if provider.base_url.strip():
             client_kwargs["base_url"] = provider.base_url.rstrip("/")
+        http_client = make_httpx_async_client(
+            client_kwargs.get("base_url") or "https://api.openai.com/v1",
+            timeout=reply.timeout_seconds,
+        )
+        if http_client is not None:
+            client_kwargs["http_client"] = http_client
         input_items: list[dict[str, Any]] = []
         developer_prompt = build_developer_prompt(reply)
         if developer_prompt:
@@ -408,6 +415,11 @@ class AIReplyModule:
                 await client.close()
             except Exception:
                 pass
+            if http_client is not None and not getattr(http_client, "is_closed", True):
+                try:
+                    await http_client.aclose()
+                except Exception:
+                    pass
 
         status = str(obj_get(response, "status", "") or "").strip().lower()
         incomplete_details = obj_get(response, "incomplete_details", {}) or {}
@@ -449,6 +461,12 @@ class AIReplyModule:
         client_kwargs: dict[str, Any] = {"api_key": provider.api_key, "timeout": reply.timeout_seconds}
         if provider.base_url.strip():
             client_kwargs["base_url"] = provider.base_url.rstrip("/")
+        http_client = make_httpx_async_client(
+            client_kwargs.get("base_url") or "https://api.openai.com/v1",
+            timeout=reply.timeout_seconds,
+        )
+        if http_client is not None:
+            client_kwargs["http_client"] = http_client
         request_kwargs: dict[str, Any] = {
             "model": provider.model,
             "messages": build_openai_chat_messages(
@@ -487,6 +505,11 @@ class AIReplyModule:
                 await client.close()
             except Exception:
                 pass
+            if http_client is not None and not getattr(http_client, "is_closed", True):
+                try:
+                    await http_client.aclose()
+                except Exception:
+                    pass
 
         answer, sources = collect_chat_completions_text_and_sources(response)
         reasoning_summary = collect_chat_completions_reasoning(response)

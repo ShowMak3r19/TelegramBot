@@ -1,6 +1,6 @@
 {
   "project_name": "Telebot",
-  "version": "1.2.7",
+  "version": "1.3.0",
   "admin": {
     "host": "127.0.0.1",
     "port": 8088,
@@ -16,6 +16,18 @@
     "session_dir": "sessions",
     "monitored_groups": [],
     "monitored_group_meta": {}
+  },
+  "proxy": {
+    "enabled": false,
+    "scheme": "socks5",
+    "host": "",
+    "port": 7890,
+    "username": "",
+    "password": "",
+    "rdns": true,
+    "apply_to_telegram": true,
+    "apply_to_http": false,
+    "no_proxy": []
   },
   "logs": {
     "level": "INFO",

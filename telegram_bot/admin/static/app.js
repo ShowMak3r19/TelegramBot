@@ -89,6 +89,10 @@ const BADGE_ICONS = {
     '<rect class="ico-soft" x="9" y="9" width="6" height="6" rx="1"/><path class="ico-line" d="M18 3.6a2.6 2.6 0 0 0-2.6 2.6v11.6a2.6 2.6 0 1 0 2.6-2.6H6a2.6 2.6 0 1 0 2.6 2.6V6.2A2.6 2.6 0 1 0 6 8.8h12a2.6 2.6 0 0 0 0-5.2z"/>',
   spark:
     '<path class="ico-solid" d="M12 3.5c.45 4.4 2.6 6.55 7 7-4.4.45-6.55 2.6-7 7-.45-4.4-2.6-6.55-7-7 4.4-.45 6.55-2.6 7-7z"/>',
+  telegram:
+    '<path class="ico-soft" d="M20.4 4.8L3.8 11.4a.85.85 0 0 0 .06 1.6l4.4 1.35 1.55 4.85a.8.8 0 0 0 1.38.28l2.45-2.6 4.1 3.05a.95.95 0 0 0 1.5-.56l2.35-13.5a.9.9 0 0 0-1.19-1.07z"/><path class="ico-line" d="M8.4 14.3L18.4 7.4"/>',
+  proxy:
+    '<circle class="ico-soft" cx="12" cy="12" r="8.2"/><ellipse class="ico-line" cx="12" cy="12" rx="3.8" ry="8.2"/><path class="ico-line" d="M4.2 12h15.6"/><circle class="ico-solid" cx="18.2" cy="6.2" r="2.2"/>',
 };
 
 const ICONS = {
@@ -302,8 +306,9 @@ document.addEventListener("keydown", (event) => {
     toggleCommandPalette();
   }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+    const activeModalSaveId = window.uiStudio?.getActiveModalSaveBtnId?.();
     const activeView = document.querySelector(".view.active");
-    const saveId = activeView?.id === "moduleRedPacket" ? "saveRedPacketTemplates" : activeView?.dataset?.saveBtn;
+    const saveId = activeModalSaveId || (activeView?.id === "moduleRedPacket" ? "saveRedPacketTemplates" : activeView?.dataset?.saveBtn);
     const saveBtn = saveId ? document.getElementById(saveId) : null;
     if (saveBtn && !saveBtn.disabled) {
       event.preventDefault();
@@ -333,6 +338,8 @@ if (logRefreshIntervalInput) {
 }
 document.getElementById("loadGroups").addEventListener("click", loadGroups);
 bindSaveButton("saveGroups", saveGroups, "监听群组已保存并实时生效");
+bindSaveButton("saveTelegramAccountBtn", saveTelegramAccountSettings, "Telegram 账号配置已保存");
+bindSaveButton("saveProxyConfigBtn", saveProxySettings, "网络代理配置已保存");
 bindSaveButton("saveAiServicesConfig", saveAiServicesConfig, "AI 服务配置已保存");
 bindSaveButton("saveAiReplyConfig", saveAiReplyConfig, "AI 自动回复配置已保存");
 bindSaveButton("saveUserProfileConfig", saveUserProfileConfig, "群友画像配置已保存");
@@ -608,8 +615,8 @@ async function withSaveFeedback(button, handler, successMessage = "已保存") {
     }
     const ownerView = button.closest(".view")?.id || state.currentView;
     if (ownerView) clearViewDirty(ownerView);
-    window.uiStudio?.onSaveSucceeded?.(ownerView);
-    showToast(successMessage, "success");
+    window.uiStudio?.onSaveSucceeded?.(ownerView, { keepModalOpen: Boolean(result?.keepModalOpen) });
+    showToast(result?.toastMessage || successMessage, "success");
     return result;
   } catch (error) {
     showToast(`保存失败：${error.message}`, "error");
@@ -659,26 +666,67 @@ function renderDashboardKpis(data) {
   const tgValue = document.getElementById("kpiTgValue");
   const tgSub = document.getElementById("kpiTgSub");
   const connected = Boolean(tg.connected);
+  const authState = String(tg.auth_state || "");
   if (tgBadge) {
-    tgBadge.textContent = connected ? "在线" : tg.enabled === false ? "已禁用" : "离线";
-    tgBadge.className = `mini-badge ${connected ? "ok" : tg.enabled === false ? "warn" : "err"}`;
+    if (connected) {
+      tgBadge.textContent = tg.proxy_active ? "在线 · 代理" : "在线";
+      tgBadge.className = "mini-badge ok";
+    } else if (authState === "needs_login") {
+      tgBadge.textContent = "待扫码";
+      tgBadge.className = "mini-badge warn";
+    } else if (tg.enabled === false) {
+      tgBadge.textContent = "已禁用";
+      tgBadge.className = "mini-badge warn";
+    } else if (authState === "unconfigured") {
+      tgBadge.textContent = "未配置";
+      tgBadge.className = "mini-badge warn";
+    } else {
+      tgBadge.textContent = "离线";
+      tgBadge.className = "mini-badge err";
+    }
   }
-  if (tgValue) tgValue.textContent = connected ? "已连接" : "未连接";
+  if (tgValue) {
+    if (connected) {
+      tgValue.textContent = "已连接";
+    } else if (authState === "needs_login") {
+      tgValue.textContent = "待扫码登录";
+    } else if (tg.enabled === false) {
+      tgValue.textContent = "已禁用";
+    } else {
+      tgValue.textContent = "未连接";
+    }
+  }
   if (tgSub) {
+    const accountName = tg.account?.username
+      ? `@${tg.account.username}`
+      : tg.account?.display_name || "";
     const parts = [
+      accountName,
       groupCount ? `监听 ${groupCount} 个群组` : "监听全部可见群",
       metrics.pid ? `PID ${metrics.pid}` : "",
     ].filter(Boolean);
-    tgSub.textContent = tg.last_error ? `异常：${tg.last_error}` : parts.join(" · ");
+    tgSub.textContent = tg.last_error
+      ? (authState === "needs_login" ? "点击前往系统配置扫码登录" : `异常：${tg.last_error}`)
+      : parts.join(" · ");
   }
 
   const sidebarDot = document.getElementById("sidebarTgDot");
   const sidebarState = document.getElementById("sidebarTgState");
   const topbarVersion = document.getElementById("topbarVersion");
   if (sidebarDot) sidebarDot.className = `pulse-dot ${connected ? "online" : "offline"}`;
-  if (sidebarState) sidebarState.textContent = connected ? "Telegram 已连接" : "Telegram 未连接";
+  if (sidebarState) {
+    if (connected) {
+      sidebarState.textContent = "Telegram 已连接";
+    } else if (authState === "needs_login") {
+      sidebarState.textContent = "Telegram 待扫码";
+    } else {
+      sidebarState.textContent = "Telegram 未连接";
+    }
+  }
+  renderTelegramAccountRuntime(tg);
+  window.uiStudio?.onSettingsUpdated?.(tg.monitored_groups || []);
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.2.7";
+    const versionText = project.version ? `v${project.version}` : "v1.3.0";
     topbarVersion.textContent = versionText;
     topbarVersion.title = `${project.name || "Telebot"} ${versionText} · 点击查看更新日志`;
     topbarVersion.setAttribute("aria-label", `当前版本 ${versionText}，点击查看更新日志`);
@@ -3693,11 +3741,611 @@ async function runLogRefreshLoop() {
 async function refreshSettings() {
   const data = await getJson("/api/settings");
   state.settings = data;
+  fillTelegramAccountSettings(data);
+  fillProxySettings(data);
   rememberGroupNamesFromConfig(data.telegram?.monitored_group_meta || {});
   if (!state.groups.length) {
     renderGroupsFromConfig(data.telegram.monitored_groups);
   } else {
     updateGroupCount();
+  }
+  window.uiStudio?.onSettingsUpdated?.(data.telegram?.monitored_groups || []);
+}
+
+let tgQrPollTimer = null;
+let tgQrCountdownTimer = null;
+let tgQrState = {
+  state: "idle",
+  expiresAt: 0,
+  version: 0,
+};
+
+function openTelegramLoginModal() {
+  showView("settings");
+  void refreshSettings();
+  window.setTimeout(() => {
+    window.uiStudio?.openSettingsSection?.("settingsTelegramAccountCard");
+  }, 20);
+}
+
+function openProxyConfigModal() {
+  showView("settings");
+  void refreshSettings();
+  window.setTimeout(() => {
+    window.uiStudio?.openSettingsSection?.("settingsProxyCard");
+  }, 20);
+}
+
+function fillTelegramAccountSettings(settingsData) {
+  const form = document.getElementById("tgAccountForm");
+  const tg = settingsData?.telegram || {};
+  if (form) {
+    if (form.elements.enabled) form.elements.enabled.checked = Boolean(tg.enabled);
+    if (form.elements.api_id) form.elements.api_id.value = tg.api_id != null ? String(tg.api_id) : "";
+    if (form.elements.session_name) form.elements.session_name.value = tg.session_name || "telegram_bot";
+    if (form.elements.api_hash) {
+      form.elements.api_hash.value = "";
+      form.elements.api_hash.placeholder = tg.has_api_hash ? "已配置（留空保持不变）" : "粘贴 Telegram API Hash";
+      resetSecretInput(form.elements.api_hash);
+    }
+    if (form.elements.bot_token) {
+      form.elements.bot_token.value = "";
+      form.elements.bot_token.placeholder = tg.has_bot_token ? "已配置 Bot Token（留空保持不变）" : "留空表示个人账号扫码模式";
+      resetSecretInput(form.elements.bot_token);
+    }
+  }
+  const hashState = document.getElementById("tgApiHashState");
+  if (hashState) hashState.textContent = tg.has_api_hash ? "· 已配置" : "· 未配置";
+  const tokenState = document.getElementById("tgBotTokenState");
+  if (tokenState) tokenState.textContent = tg.has_bot_token ? "· 已配置（当前为机器人模式）" : "· 未配置";
+  const clearTokenWrap = document.getElementById("tgClearBotTokenWrap");
+  const clearTokenCheck = document.getElementById("tgClearBotToken");
+  if (clearTokenWrap) clearTokenWrap.classList.toggle("hidden", !tg.has_bot_token);
+  if (clearTokenCheck) clearTokenCheck.checked = false;
+
+  const runtime = settingsData?.telegram_runtime || state.status?.telegram || {};
+  renderTelegramAccountRuntime(runtime);
+}
+
+function renderTelegramAccountRuntime(tg) {
+  if (!tg || typeof tg !== "object") return;
+  const pill = document.getElementById("tgAccountStatusPill");
+  const nameEl = document.getElementById("tgAccountDisplayName");
+  const detailEl = document.getElementById("tgAccountStatusDetail");
+  const logoutBtn = document.getElementById("tgLogoutBtn");
+  const qrStartBtn = document.getElementById("tgQrStartBtn");
+  const connected = Boolean(tg.connected);
+  const authState = String(tg.auth_state || "");
+  const account = tg.account || null;
+
+  if (pill) {
+    if (connected) {
+      pill.textContent = tg.proxy_active ? "已连接 · 代理中" : "已连接";
+      pill.className = "summary-pill ok";
+    } else if (authState === "needs_login") {
+      pill.textContent = "待扫码登录";
+      pill.className = "summary-pill warn";
+    } else if (tg.enabled === false) {
+      pill.textContent = "已禁用";
+      pill.className = "summary-pill";
+    } else if (authState === "unconfigured") {
+      pill.textContent = "未配置凭据";
+      pill.className = "summary-pill warn";
+    } else {
+      pill.textContent = "未连接";
+      pill.className = "summary-pill err";
+    }
+  }
+  if (nameEl) {
+    if (connected && account) {
+      const handle = account.username ? ` (@${account.username})` : "";
+      const idText = account.id != null ? ` · ID ${account.id}` : "";
+      nameEl.textContent = `${account.display_name || "Telegram 账号"}${handle}${idText}`;
+    } else if (connected) {
+      nameEl.textContent = "Telegram 会话已在线";
+    } else if (authState === "needs_login") {
+      nameEl.textContent = "尚未登录 Telegram 账号";
+    } else {
+      nameEl.textContent = "Telegram 未连接";
+    }
+  }
+  if (detailEl) {
+    if (connected) {
+      const modeText = account?.is_bot ? "机器人会话" : "个人账号会话";
+      const netText = tg.proxy_active ? "当前通过系统代理连接" : "当前直连 / 透明代理连接";
+      detailEl.textContent = `${modeText} · Session: ${tg.session_name || "telegram_bot"} · ${netText}`;
+    } else if (tg.last_error) {
+      detailEl.textContent = tg.last_error;
+    } else {
+      detailEl.textContent = "配置 API ID / API Hash 后点击「生成二维码」即可扫码登录。";
+    }
+  }
+  if (logoutBtn) {
+    logoutBtn.classList.toggle("hidden", !connected);
+  }
+  if (qrStartBtn && tgQrState.state !== "pending" && tgQrState.state !== "password_required") {
+    qrStartBtn.textContent = connected ? "重新扫码 / 切换账号" : "生成二维码";
+  }
+}
+
+function collectTelegramAccountPayload() {
+  const form = document.getElementById("tgAccountForm");
+  if (!form) return {};
+  const apiIdRaw = String(form.elements.api_id?.value || "").trim();
+  const payload = {
+    enabled: Boolean(form.elements.enabled?.checked),
+    api_id: apiIdRaw ? Number(apiIdRaw) : null,
+    session_name: String(form.elements.session_name?.value || "").trim() || "telegram_bot",
+  };
+  const apiHash = String(form.elements.api_hash?.value || "").trim();
+  if (apiHash) payload.api_hash = apiHash;
+  const clearBotToken = Boolean(document.getElementById("tgClearBotToken")?.checked);
+  const botToken = String(form.elements.bot_token?.value || "").trim();
+  if (clearBotToken) {
+    payload.clear_bot_token = true;
+  } else if (botToken) {
+    payload.bot_token = botToken;
+  }
+  return payload;
+}
+
+async function saveTelegramAccountSettings() {
+  const payload = collectTelegramAccountPayload();
+  const result = await putJson("/api/settings", { telegram: payload, reconnect_telegram: true });
+  state.settings = result.settings;
+  if (state.status && result.telegram) {
+    state.status.telegram = result.telegram;
+  }
+  fillTelegramAccountSettings(result.settings);
+  await refreshStatus();
+  const authState = result.telegram?.auth_state;
+  const keepModalOpen = !result.telegram?.connected;
+  let toastMessage = "Telegram 账号配置已保存";
+  if (result.telegram?.connected) {
+    toastMessage = "Telegram 账号配置已保存并连接上线";
+  } else if (authState === "needs_login") {
+    toastMessage = "凭据已保存，请点击「生成二维码」扫码登录";
+  } else if (result.telegram?.last_error) {
+    toastMessage = `配置已保存：${result.telegram.last_error}`;
+  }
+  return { ...result, keepModalOpen, toastMessage };
+}
+
+function stopTelegramQrTimers() {
+  if (tgQrPollTimer) {
+    window.clearInterval(tgQrPollTimer);
+    tgQrPollTimer = null;
+  }
+  if (tgQrCountdownTimer) {
+    window.clearInterval(tgQrCountdownTimer);
+    tgQrCountdownTimer = null;
+  }
+}
+
+function setQrFeedback(message, { isError = false, showProxyBtn = false } = {}) {
+  const box = document.getElementById("tgQrFeedback");
+  const textEl = document.getElementById("tgQrFeedbackText");
+  const proxyBtn = document.getElementById("tgQrOpenProxyBtn");
+  if (!box || !textEl) return;
+  if (!message) {
+    box.classList.add("hidden");
+    box.classList.remove("is-error", "is-success");
+    return;
+  }
+  textEl.textContent = message;
+  box.classList.remove("hidden", "is-error", "is-success");
+  box.classList.add(isError ? "is-error" : "is-success");
+  if (proxyBtn) proxyBtn.classList.toggle("hidden", !showProxyBtn);
+}
+
+function updateQrCountdownText() {
+  const el = document.getElementById("tgQrCountdown");
+  if (!el || tgQrState.state !== "pending") return;
+  const left = Math.max(0, Math.ceil(tgQrState.expiresAt - Date.now() / 1000));
+  el.textContent = left > 0 ? `有效期剩余 ${left} 秒 · 等待手机扫码确认` : "二维码即将自动刷新…";
+}
+
+function renderTelegramQrView(data) {
+  if (!data || typeof data !== "object") return;
+  const qrState = String(data.state || "idle");
+  tgQrState.state = qrState;
+  tgQrState.version = Number(data.version || 0);
+  if (qrState === "pending") {
+    const expiresIn = Number(data.expires_in || 30);
+    tgQrState.expiresAt = Date.now() / 1000 + Math.max(1, expiresIn);
+  } else {
+    tgQrState.expiresAt = 0;
+  }
+
+  const stage = document.getElementById("tgQrStage");
+  const img = document.getElementById("tgQrImage");
+  const box2fa = document.getElementById("tgQr2faBox");
+  const hint2fa = document.getElementById("tgQrPasswordHint");
+  const startBtn = document.getElementById("tgQrStartBtn");
+  const refreshBtn = document.getElementById("tgQrRefreshBtn");
+  const cancelBtn = document.getElementById("tgQrCancelBtn");
+
+  if (qrState === "pending") {
+    if (img && data.qr_image) img.src = data.qr_image;
+    stage?.classList.remove("hidden");
+    box2fa?.classList.add("hidden");
+    startBtn?.classList.add("hidden");
+    refreshBtn?.classList.remove("hidden");
+    cancelBtn?.classList.remove("hidden");
+    updateQrCountdownText();
+    setQrFeedback("");
+  } else if (qrState === "password_required") {
+    stage?.classList.add("hidden");
+    box2fa?.classList.remove("hidden");
+    startBtn?.classList.add("hidden");
+    refreshBtn?.classList.add("hidden");
+    cancelBtn?.classList.remove("hidden");
+    if (hint2fa) {
+      hint2fa.textContent = data.password_hint
+        ? `手机已确认扫码，请输入两步验证密码（提示：${data.password_hint}）。`
+        : "手机已确认扫码，请输入当前 Telegram 账号的两步验证云密码。";
+    }
+    setQrFeedback("");
+    const input = document.getElementById("tgQr2faInput");
+    if (input && document.activeElement !== input) {
+      window.setTimeout(() => input.focus(), 40);
+    }
+  } else if (qrState === "authorized") {
+    stopTelegramQrTimers();
+    stage?.classList.add("hidden");
+    box2fa?.classList.add("hidden");
+    startBtn?.classList.remove("hidden");
+    refreshBtn?.classList.add("hidden");
+    cancelBtn?.classList.add("hidden");
+    const who = data.account?.username ? `@${data.account.username}` : data.account?.display_name || "Telegram 账号";
+    setQrFeedback(`登录成功：${who} 已自动连接上线！`, { isError: false });
+  } else if (qrState === "expired" || qrState === "error") {
+    stopTelegramQrTimers();
+    stage?.classList.add("hidden");
+    box2fa?.classList.add("hidden");
+    startBtn?.classList.remove("hidden");
+    refreshBtn?.classList.toggle("hidden", qrState !== "expired");
+    cancelBtn?.classList.add("hidden");
+    const errText = data.error || (qrState === "expired" ? "二维码已过期，请重新生成" : "扫码登录失败");
+    const maybeProxy = /代理|连接|timeout|timed out|refused|reset/i.test(errText);
+    setQrFeedback(errText, { isError: true, showProxyBtn: maybeProxy });
+  } else {
+    stopTelegramQrTimers();
+    stage?.classList.add("hidden");
+    box2fa?.classList.add("hidden");
+    startBtn?.classList.remove("hidden");
+    refreshBtn?.classList.add("hidden");
+    cancelBtn?.classList.add("hidden");
+    setQrFeedback("");
+  }
+}
+
+async function pollTelegramQrStatus() {
+  try {
+    const data = await getJson("/api/telegram/qr/status");
+    renderTelegramQrView(data);
+    if (data.state === "authorized") {
+      await Promise.all([refreshStatus(), refreshSettings()]);
+      showToast("Telegram 扫码登录成功，已自动上线", "success");
+    }
+  } catch (error) {
+    stopTelegramQrTimers();
+    setQrFeedback(`轮询扫码状态失败：${error.message}`, { isError: true });
+  }
+}
+
+async function startTelegramQrLogin(force = false) {
+  const startBtn = document.getElementById("tgQrStartBtn");
+  const refreshBtn = document.getElementById("tgQrRefreshBtn");
+  const activeBtn = force && refreshBtn && !refreshBtn.classList.contains("hidden") ? refreshBtn : startBtn;
+  const origLabel = activeBtn?.textContent || "";
+  if (activeBtn) {
+    activeBtn.disabled = true;
+    activeBtn.textContent = "连接中...";
+  }
+  setQrFeedback("");
+  try {
+    // 若用户刚在表单里填了 API ID / API Hash 但未先点保存，自动先保存凭据再拉取二维码。
+    const formPayload = collectTelegramAccountPayload();
+    const curTg = state.settings?.telegram || {};
+    const hasUnsavedCreds =
+      Boolean(formPayload.api_hash) ||
+      Boolean(formPayload.clear_bot_token) ||
+      (formPayload.api_id && formPayload.api_id !== curTg.api_id) ||
+      (formPayload.session_name && formPayload.session_name !== curTg.session_name) ||
+      !curTg.enabled;
+    if (hasUnsavedCreds && (formPayload.api_id || curTg.api_id) && (formPayload.api_hash || curTg.has_api_hash)) {
+      formPayload.enabled = true;
+      const saved = await putJson("/api/settings", { telegram: formPayload, reconnect_telegram: false });
+      state.settings = saved.settings;
+      fillTelegramAccountSettings(saved.settings);
+      clearViewDirty("settings");
+    }
+
+    const result = await postJson("/api/telegram/qr/start", { force: Boolean(force) });
+    renderTelegramQrView(result);
+    if (result.state === "authorized") {
+      await Promise.all([refreshStatus(), refreshSettings()]);
+      showToast("检测到已有登录会话，已直接连接上线", "success");
+      return;
+    }
+    if (result.state === "pending") {
+      stopTelegramQrTimers();
+      tgQrPollTimer = window.setInterval(() => void pollTelegramQrStatus(), 1500);
+      tgQrCountdownTimer = window.setInterval(updateQrCountdownText, 1000);
+    }
+  } catch (error) {
+    const maybeProxy = /代理|连接|timeout|timed out|refused|reset|python-socks/i.test(error.message || "");
+    setQrFeedback(error.message || "生成二维码失败", { isError: true, showProxyBtn: maybeProxy });
+    showToast(`生成二维码失败：${error.message}`, "error");
+  } finally {
+    if (activeBtn) {
+      activeBtn.disabled = false;
+      activeBtn.textContent = origLabel;
+    }
+  }
+}
+
+async function submitTelegram2faPassword() {
+  const input = document.getElementById("tgQr2faInput");
+  const btn = document.getElementById("tgQr2faSubmitBtn");
+  const password = String(input?.value || "");
+  if (!password) {
+    setQrFeedback("请输入两步验证密码", { isError: true });
+    input?.focus();
+    return;
+  }
+  const origText = btn?.textContent || "验证并登录";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "验证中...";
+  }
+  try {
+    const result = await postJson("/api/telegram/qr/password", { password });
+    if (input) {
+      input.value = "";
+      resetSecretInput(input);
+    }
+    if (result.settings) state.settings = result.settings;
+    renderTelegramQrView(result);
+    await Promise.all([refreshStatus(), refreshSettings()]);
+    showToast("两步验证通过，Telegram 已连接上线", "success");
+  } catch (error) {
+    setQrFeedback(error.message || "两步验证失败", { isError: true });
+    if (input) {
+      input.select();
+      input.focus();
+    }
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+  }
+}
+
+async function cancelTelegramQrLogin() {
+  stopTelegramQrTimers();
+  try {
+    const result = await postJson("/api/telegram/qr/cancel", {});
+    renderTelegramQrView(result);
+  } catch {
+    renderTelegramQrView({ state: "idle" });
+  }
+}
+
+async function reconnectTelegramAccount() {
+  const btn = document.getElementById("tgReconnectBtn");
+  const orig = btn?.textContent || "重新连接";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "重连中...";
+  }
+  try {
+    const result = await postJson("/api/telegram/reconnect", {});
+    if (result.settings) state.settings = result.settings;
+    if (state.status && result.telegram) state.status.telegram = result.telegram;
+    await refreshStatus();
+    if (result.telegram?.connected) {
+      showToast("Telegram 已重新连接上线", "success");
+    } else {
+      showToast(result.telegram?.last_error || "Telegram 未连接", "error");
+    }
+  } catch (error) {
+    showToast(`重新连接失败：${error.message}`, "error");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  }
+}
+
+async function logoutTelegramAccount() {
+  if (!window.confirm("确定要退出当前 Telegram 账号吗？退出后会清理本地会话，需重新扫码登录。")) {
+    return;
+  }
+  const btn = document.getElementById("tgLogoutBtn");
+  const orig = btn?.textContent || "退出登录";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "退出中...";
+  }
+  try {
+    stopTelegramQrTimers();
+    const result = await postJson("/api/telegram/logout", {});
+    if (result.settings) state.settings = result.settings;
+    if (state.status && result.telegram) state.status.telegram = result.telegram;
+    renderTelegramQrView({ state: "idle" });
+    await Promise.all([refreshStatus(), refreshSettings()]);
+    showToast("已退出当前 Telegram 账号，可重新扫码登录", "success");
+  } catch (error) {
+    showToast(`退出登录失败：${error.message}`, "error");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  }
+}
+
+window.onTelegramAccountModalClosed = () => {
+  const wasActive = tgQrState.state === "pending" || tgQrState.state === "password_required";
+  stopTelegramQrTimers();
+  if (wasActive) {
+    void postJson("/api/telegram/qr/cancel", {}).catch(() => {});
+    renderTelegramQrView({ state: "idle" });
+  }
+};
+
+function fillProxySettings(settingsData) {
+  const form = document.getElementById("proxySettingsForm");
+  const proxy = settingsData?.proxy || {};
+  if (!form) return;
+  if (form.elements.enabled) form.elements.enabled.checked = Boolean(proxy.enabled);
+  if (form.elements.scheme) form.elements.scheme.value = proxy.scheme || "socks5";
+  if (form.elements.host) form.elements.host.value = proxy.host || "";
+  if (form.elements.port) form.elements.port.value = String(proxy.port || 7890);
+  if (form.elements.username) form.elements.username.value = proxy.username || "";
+  if (form.elements.password) {
+    form.elements.password.value = "";
+    form.elements.password.placeholder = proxy.has_password ? "已保存密码（留空保持不变）" : "无认证留空";
+    resetSecretInput(form.elements.password);
+  }
+  if (form.elements.rdns) form.elements.rdns.checked = proxy.rdns !== false;
+  if (form.elements.apply_to_telegram) form.elements.apply_to_telegram.checked = proxy.apply_to_telegram !== false;
+  if (form.elements.apply_to_http) form.elements.apply_to_http.checked = Boolean(proxy.apply_to_http);
+  if (form.elements.no_proxy) {
+    form.elements.no_proxy.value = Array.isArray(proxy.no_proxy) ? proxy.no_proxy.join("\n") : "";
+  }
+  const pwdState = document.getElementById("proxyPasswordState");
+  if (pwdState) pwdState.textContent = proxy.has_password ? "· 已配置" : "";
+  const clearWrap = document.getElementById("proxyClearPasswordWrap");
+  const clearCheck = document.getElementById("proxyClearPassword");
+  if (clearWrap) clearWrap.classList.toggle("hidden", !proxy.has_password);
+  if (clearCheck) clearCheck.checked = false;
+  const quickInput = document.getElementById("proxyQuickUrl");
+  if (quickInput) quickInput.value = "";
+  const testResult = document.getElementById("proxyTestResult");
+  if (testResult) {
+    testResult.textContent = "可先测试能否经代理连通 Telegram，再点击保存生效。";
+    testResult.className = "hint";
+  }
+}
+
+function parseProxyQuickUrl() {
+  const input = document.getElementById("proxyQuickUrl");
+  const form = document.getElementById("proxySettingsForm");
+  const raw = String(input?.value || "").trim();
+  if (!raw || !form) {
+    showToast("请先粘贴代理地址，例如 socks5://127.0.0.1:7890", "error");
+    return;
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    showToast("代理地址格式无效，请包含协议头（如 socks5:// 或 http://）", "error");
+    return;
+  }
+  const rawScheme = parsed.protocol.replace(":", "").toLowerCase();
+  if (!["socks5", "socks5h", "http", "https"].includes(rawScheme)) {
+    showToast(`不支持的代理协议：${rawScheme}（仅支持 socks5 / http / https）`, "error");
+    return;
+  }
+  const port = Number(parsed.port);
+  if (!parsed.hostname || !Number.isInteger(port) || port < 1 || port > 65535) {
+    showToast("代理地址必须包含有效主机和端口（1~65535）", "error");
+    return;
+  }
+  form.elements.enabled.checked = true;
+  form.elements.scheme.value = rawScheme === "socks5h" ? "socks5" : rawScheme;
+  form.elements.host.value = parsed.hostname.replace(/^\[|\]$/g, "");
+  form.elements.port.value = String(port);
+  form.elements.username.value = decodeURIComponent(parsed.username || "");
+  if (parsed.password) {
+    form.elements.password.value = decodeURIComponent(parsed.password);
+    const clearCheck = document.getElementById("proxyClearPassword");
+    if (clearCheck) clearCheck.checked = false;
+  }
+  if (rawScheme === "socks5h" && form.elements.rdns) {
+    form.elements.rdns.checked = true;
+  }
+  markViewDirty("settings");
+  showToast(`已解析 ${form.elements.scheme.value.toUpperCase()} 代理 ${form.elements.host.value}:${port}，点击保存生效`, "success");
+}
+
+function collectProxyPayload() {
+  const form = document.getElementById("proxySettingsForm");
+  if (!form) return {};
+  const payload = {
+    enabled: Boolean(form.elements.enabled?.checked),
+    scheme: String(form.elements.scheme?.value || "socks5"),
+    host: String(form.elements.host?.value || "").trim(),
+    port: Number(form.elements.port?.value || 7890),
+    username: String(form.elements.username?.value || "").trim(),
+    rdns: Boolean(form.elements.rdns?.checked),
+    apply_to_telegram: Boolean(form.elements.apply_to_telegram?.checked),
+    apply_to_http: Boolean(form.elements.apply_to_http?.checked),
+    no_proxy: splitLines(form.elements.no_proxy?.value || ""),
+  };
+  const clearPassword = Boolean(document.getElementById("proxyClearPassword")?.checked);
+  const password = String(form.elements.password?.value || "");
+  if (clearPassword) {
+    payload.clear_password = true;
+  } else if (password) {
+    payload.password = password;
+  }
+  return payload;
+}
+
+async function saveProxySettings() {
+  const payload = collectProxyPayload();
+  const result = await putJson("/api/settings", { proxy: payload, reconnect_telegram: true });
+  state.settings = result.settings;
+  if (state.status && result.telegram) {
+    state.status.telegram = result.telegram;
+  }
+  fillProxySettings(result.settings);
+  await refreshStatus();
+  let toastMessage = payload.enabled ? "网络代理配置已保存" : "已关闭网络代理，恢复直连";
+  if (result.reconnected) {
+    toastMessage += result.telegram?.connected ? "，Telegram 已热重连上线" : "，已触发 Telegram 重连";
+  }
+  return { ...result, toastMessage };
+}
+
+async function testProxyConnection() {
+  const btn = document.getElementById("testProxyBtn");
+  const resultEl = document.getElementById("proxyTestResult");
+  const orig = btn?.textContent || "测试代理连通性";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "测试中...";
+  }
+  if (resultEl) {
+    resultEl.textContent = "正在通过代理探测 Telegram 接口连通性…";
+    resultEl.className = "hint";
+  }
+  try {
+    const payload = collectProxyPayload();
+    const res = await postJson("/api/proxy/test", { proxy: payload });
+    if (resultEl) {
+      resultEl.textContent = res.detail || (res.ok ? "代理可用" : "代理不可用");
+      resultEl.className = `hint ${res.ok ? "proxy-test-ok" : "proxy-test-err"}`;
+    }
+    showToast(res.ok ? "代理连通性测试通过" : `代理测试失败：${res.detail || "无法连接"}`, res.ok ? "success" : "error");
+  } catch (error) {
+    if (resultEl) {
+      resultEl.textContent = `测试失败：${error.message}`;
+      resultEl.className = "hint proxy-test-err";
+    }
+    showToast(`测试失败：${error.message}`, "error");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
   }
 }
 
@@ -4428,6 +5076,24 @@ function buildCommandItems() {
         showToast(`界面密度已切换为：${next === "compact" ? "紧凑" : next === "spacious" ? "舒适" : "标准"}`, "success");
       },
     },
+    {
+      group: "系统配置",
+      title: "Telegram 扫码登录与账号配置",
+      subtitle: "填写 API ID / Hash、扫描二维码登录或退出切换账号",
+      icon: "telegram",
+      tag: "登录",
+      keywords: "telegram qr login 扫码 二维码 登录 账号 2fa session".toLowerCase(),
+      run: () => openTelegramLoginModal(),
+    },
+    {
+      group: "系统配置",
+      title: "网络代理配置（SOCKS5 / HTTP）",
+      subtitle: "配置 Telegram 与外部 HTTP 请求代理及连通性测试",
+      icon: "proxy",
+      tag: "代理",
+      keywords: "proxy socks5 http https 代理 透明代理 no_proxy 测试".toLowerCase(),
+      run: () => openProxyConfigModal(),
+    },
   );
   return items;
 }
@@ -4723,16 +5389,52 @@ function initWorkspaceEnhancements() {
   });
   syncLogToolbarUI();
 
-  // Settings group search
+  // Settings group search & Telegram / Proxy quick actions
   document.getElementById("groupSearchInput")?.addEventListener("input", (event) => {
     state.groupSearchQuery = event.target.value || "";
     applyGroupSearchFilter();
   });
+  document.getElementById("topbarTgStatusBtn")?.addEventListener("click", () => {
+    openTelegramLoginModal();
+  });
+  const kpiTgCard = document.getElementById("kpiTgCard");
+  if (kpiTgCard) {
+    kpiTgCard.addEventListener("click", () => openTelegramLoginModal());
+    kpiTgCard.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        openTelegramLoginModal();
+      }
+    });
+  }
+  document.getElementById("tgQrStartBtn")?.addEventListener("click", () => void startTelegramQrLogin(false));
+  document.getElementById("tgQrRefreshBtn")?.addEventListener("click", () => void startTelegramQrLogin(true));
+  document.getElementById("tgQrCancelBtn")?.addEventListener("click", () => void cancelTelegramQrLogin());
+  document.getElementById("tgQr2faSubmitBtn")?.addEventListener("click", () => void submitTelegram2faPassword());
+  document.getElementById("tgQr2faInput")?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      void submitTelegram2faPassword();
+    }
+  });
+  document.getElementById("tgQrOpenProxyBtn")?.addEventListener("click", () => {
+    window.uiStudio?.openSettingsSection?.("settingsProxyCard");
+  });
+  document.getElementById("tgReconnectBtn")?.addEventListener("click", () => void reconnectTelegramAccount());
+  document.getElementById("tgLogoutBtn")?.addEventListener("click", () => void logoutTelegramAccount());
+  document.getElementById("parseProxyUrlBtn")?.addEventListener("click", () => parseProxyQuickUrl());
+  document.getElementById("proxyQuickUrl")?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      parseProxyQuickUrl();
+    }
+  });
+  document.getElementById("testProxyBtn")?.addEventListener("click", () => void testProxyConnection());
 
   // Dirty form tracking & floating save bar
   document.addEventListener("input", (event) => {
     const target = event.target;
-    if (!target || target.type === "search" || target.closest("#commandPalette")) return;
+    if (!target || target.type === "search" || target.closest("#commandPalette") || target.hasAttribute("data-no-dirty")) return;
     if (target.closest("[data-module-toggle]") || target.id === "logRefreshInterval" || target.id === "autoRefreshLogs" || target.id === "usageRange") return;
     const view = target.closest(".view");
     if (view && (view.dataset.saveBtn || view.id === "moduleRedPacket")) {
@@ -4741,7 +5443,7 @@ function initWorkspaceEnhancements() {
   });
   document.addEventListener("change", (event) => {
     const target = event.target;
-    if (!target || target.type === "search" || target.closest("#commandPalette")) return;
+    if (!target || target.type === "search" || target.closest("#commandPalette") || target.hasAttribute("data-no-dirty")) return;
     if (target.hasAttribute("data-module-toggle") || target.id === "autoRefreshLogs" || target.id === "usageRange") return;
     const view = target.closest(".view");
     if (view && (view.dataset.saveBtn || view.id === "moduleRedPacket")) {
@@ -4750,8 +5452,9 @@ function initWorkspaceEnhancements() {
   });
 
   document.getElementById("dirtySaveBtn")?.addEventListener("click", () => {
+    const activeModalSaveId = window.uiStudio?.getActiveModalSaveBtnId?.();
     const activeView = document.querySelector(".view.active");
-    const saveId = activeView?.id === "moduleRedPacket" ? "saveRedPacketTemplates" : activeView?.dataset?.saveBtn;
+    const saveId = activeModalSaveId || (activeView?.id === "moduleRedPacket" ? "saveRedPacketTemplates" : activeView?.dataset?.saveBtn);
     if (saveId) document.getElementById(saveId)?.click();
   });
 

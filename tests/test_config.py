@@ -164,3 +164,49 @@ def test_runtime_version_ignores_stale_config_version_and_matches_changelog(tmp_
     changelog_path = Path(__file__).resolve().parents[1] / "CHANGELOG.md"
     assert changelog_path.is_file()
     assert f"v{__version__}" in changelog_path.read_text(encoding="utf-8")
+
+
+def test_proxy_config_roundtrip_masking_and_env_override(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "config.json"
+    config = AppConfig.from_dict(
+        {
+            "proxy": {
+                "enabled": True,
+                "scheme": "socks5h",
+                "host": "proxy.example.com",
+                "port": 10808,
+                "username": "alice",
+                "password": "super-secret-password",
+                "apply_to_telegram": True,
+                "apply_to_http": True,
+                "no_proxy": [".cn", "api.deepseek.com"],
+            }
+        }
+    )
+    config.save(path)
+
+    loaded = AppConfig.load(path)
+    assert loaded.proxy.enabled is True
+    assert loaded.proxy.scheme == "socks5"
+    assert loaded.proxy.rdns is True
+    assert loaded.proxy.host == "proxy.example.com"
+    assert loaded.proxy.port == 10808
+    assert loaded.proxy.username == "alice"
+    assert loaded.proxy.password == "super-secret-password"
+    assert loaded.proxy.apply_to_http is True
+    assert loaded.proxy.no_proxy == [".cn", "api.deepseek.com"]
+    assert loaded.public_dict()["proxy"]["password"] != "super-secret-password"
+    assert "***" in loaded.public_dict()["proxy"]["password"]
+
+    monkeypatch.setenv("TGBOT_PROXY_URL", "http://bob:envpass@127.0.0.1:7891")
+    monkeypatch.setenv("TGBOT_PROXY_APPLY_TO_HTTP", "false")
+    monkeypatch.setenv("TGBOT_PROXY_NO_PROXY", "a.example.com, b.example.com")
+    env_loaded = AppConfig.load(path)
+    assert env_loaded.proxy.enabled is True
+    assert env_loaded.proxy.scheme == "http"
+    assert env_loaded.proxy.host == "127.0.0.1"
+    assert env_loaded.proxy.port == 7891
+    assert env_loaded.proxy.username == "bob"
+    assert env_loaded.proxy.password == "envpass"
+    assert env_loaded.proxy.apply_to_http is False
+    assert env_loaded.proxy.no_proxy == ["a.example.com", "b.example.com"]

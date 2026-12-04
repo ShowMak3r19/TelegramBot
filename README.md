@@ -61,15 +61,10 @@ services:
 docker compose up -d
 ```
 
-2. 在**内网**打开 `http://<宿主机或NAS内网IP>:8088`（或编辑 `./config/config.json`），填入你自己的 Telegram `api_id`、`api_hash`（按需填写 `bot_token`）与监听群组；AI 功能需另行填写模型服务地址、模型名与 API Key。
-3. 首次使用 Telegram 用户账号登录时，请用交互式终端运行一次完成手机号/验证码/两步验证登录（已有 `sessions/*.session` 可跳过）：
-
-```bash
-docker compose stop telebot
-docker compose run --rm -it telebot
-# 登录成功并生成 sessions/*.session 后按 Ctrl+C 退出，再恢复后台运行：
-docker compose up -d
-```
+2. 在**内网**打开 `http://<宿主机或NAS内网IP>:8088`，进入「系统配置」完成初始化：
+   - 若部署环境没有透明代理，先在「网络代理」配置 SOCKS5 / HTTP(S) 代理并点击测试连通性；
+   - 在「Telegram 账号与登录」填入你的 `api_id`、`api_hash`，点击「生成二维码」用手机 Telegram 扫码登录（支持两步验证 2FA 密码），登录成功后自动热连上线，全程无需进入命令行终端；
+   - 在「Telegram 监听群组」勾选需要监听的群组，AI 功能按需在「AI 服务」填写模型地址与 API Key。
 
 日常更新与维护：
 
@@ -131,7 +126,7 @@ chmod +x nas-install-miniconda.sh nas-conda-setup.sh nas-conda-run.sh
 - `config.example.json`：无凭据的默认配置参考；本地直接运行使用 `config.json`，Docker 部署默认使用 `config/config.json`。
 - `sessions/`：Telegram 登录会话，具有账号访问权限，应严格保密。
 - `runtime/`：数据库、状态、日志和生成文件；日志单文件 5 MB，最多保留 5 份。
-- 支持 `TGBOT_CONFIG`、`TGBOT_ADMIN_HOST`、`TGBOT_ADMIN_PORT`、`TGBOT_ADMIN_USERNAME`、`TGBOT_ADMIN_PASSWORD`、`TGBOT_TELEGRAM_ENABLED`、`TGBOT_TELEGRAM_API_ID`、`TGBOT_TELEGRAM_API_HASH`、`TGBOT_TELEGRAM_BOT_TOKEN`、`TGBOT_LOG_LEVEL` 等环境变量。
+- 支持 `TGBOT_CONFIG`、`TGBOT_ADMIN_HOST`、`TGBOT_ADMIN_PORT`、`TGBOT_ADMIN_USERNAME`、`TGBOT_ADMIN_PASSWORD`、`TGBOT_TELEGRAM_ENABLED`、`TGBOT_TELEGRAM_API_ID`、`TGBOT_TELEGRAM_API_HASH`、`TGBOT_TELEGRAM_BOT_TOKEN`、`TGBOT_PROXY_URL`（及 `TGBOT_PROXY_*`）、`TGBOT_LOG_LEVEL` 等环境变量。
 
 聊天归档默认保存监听范围内的新消息文字；历史回填默认关闭。群友画像及 AI 功能会将处理所需内容发送至配置的模型服务。语录贴纸会将消息和头像交给配置的 quote-api 服务，可改用自建地址。请按自己的群聊和数据管理要求决定启用范围。
 

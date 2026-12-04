@@ -37,6 +37,7 @@ from telegram_bot.shared.telegram_io import (
     message_text as _message_text,
 )
 from telegram_bot.shared.contracts import HandlerResult
+from telegram_bot.shared.net import make_httpx_async_client
 
 from .base import ModuleCard
 
@@ -187,6 +188,12 @@ class AIDecryptModule:
         client_kwargs: dict[str, Any] = {"api_key": provider.api_key, "timeout": self.config.timeout_seconds}
         if provider.base_url.strip():
             client_kwargs["base_url"] = provider.base_url.rstrip("/")
+        http_client = make_httpx_async_client(
+            client_kwargs.get("base_url") or "https://api.openai.com/v1",
+            timeout=self.config.timeout_seconds,
+        )
+        if http_client is not None:
+            client_kwargs["http_client"] = http_client
         user_content: list[dict[str, Any]] = [{"type": "input_text", "text": text.strip()}]
         for image_input in image_inputs:
             image_url = image_input.get("url", "")
@@ -214,6 +221,11 @@ class AIDecryptModule:
                 await client.close()
             except Exception:
                 pass
+            if http_client is not None and not getattr(http_client, "is_closed", True):
+                try:
+                    await http_client.aclose()
+                except Exception:
+                    pass
         answer, _sources = collect_response_text_and_sources(response)
         return answer
 
@@ -234,6 +246,12 @@ class AIDecryptModule:
         client_kwargs: dict[str, Any] = {"api_key": provider.api_key, "timeout": self.config.timeout_seconds}
         if provider.base_url.strip():
             client_kwargs["base_url"] = provider.base_url.rstrip("/")
+        http_client = make_httpx_async_client(
+            client_kwargs.get("base_url") or "https://api.openai.com/v1",
+            timeout=self.config.timeout_seconds,
+        )
+        if http_client is not None:
+            client_kwargs["http_client"] = http_client
         request_kwargs = {
             "model": provider.model,
             "messages": build_openai_chat_messages(
@@ -262,6 +280,11 @@ class AIDecryptModule:
                 await client.close()
             except Exception:
                 pass
+            if http_client is not None and not getattr(http_client, "is_closed", True):
+                try:
+                    await http_client.aclose()
+                except Exception:
+                    pass
         answer, _sources = collect_chat_completions_text_and_sources(response)
         return answer
 

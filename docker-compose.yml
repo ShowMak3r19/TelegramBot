@@ -24,9 +24,12 @@ services:
       # 可选：启用后台基础登录页（默认留空即无登录鉴权）
       # TGBOT_ADMIN_USERNAME: admin
       # TGBOT_ADMIN_PASSWORD: change-me
-      # 可选：如需代理访问 Telegram 或 AI API，取消下方注释
-      # HTTP_PROXY: http://127.0.0.1:7890
-      # HTTPS_PROXY: http://127.0.0.1:7890
+      # 可选：无透明代理环境也可直接通过环境变量配置代理（或启动后在后台「系统配置 → 网络代理」可视化配置）
+      # TGBOT_PROXY_URL: socks5://host.docker.internal:7890
+      # TGBOT_PROXY_APPLY_TO_TELEGRAM: "true"
+      # TGBOT_PROXY_APPLY_TO_HTTP: "false"
+      # HTTP_PROXY: http://host.docker.internal:7890
+      # HTTPS_PROXY: http://host.docker.internal:7890
     volumes:
       # 使用目录挂载，首次启动自动生成 config/config.json，避免原子保存触发文件占用错误
       - ./config:/app/config

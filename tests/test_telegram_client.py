@@ -9,8 +9,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from telegram_bot.config import TelegramConfig
-from telegram_bot.telegram.client import ProgrammaticMessageTracker, TelegramAdapter
+from datetime import datetime, timedelta, timezone
+from telegram_bot.config import ProxyConfig, TelegramConfig
+from telegram_bot.telegram.client import ProgrammaticMessageTracker, TelegramAdapter, render_qr_svg_data_url
 
 
 def test_programmatic_tracker_covers_event_before_send_returns() -> None:
@@ -138,5 +139,196 @@ def test_watchdog_reconnects_dropped_client_and_notifies_listeners(tmp_path: Pat
         assert calls == ["sync", "async"]
         await adapter.stop()
         assert adapter._watchdog_task is None
+
+    asyncio.run(scenario())
+
+
+def test_render_qr_svg_data_url_produces_offline_svg() -> None:
+    data_url = render_qr_svg_data_url("tg://login?token=demo-token-123")
+    assert data_url.startswith("data:image/svg+xml;base64,")
+
+
+def test_start_nonblocking_when_session_unauthorized_and_passes_proxy(tmp_path: Path) -> None:
+    created: list[dict[str, object]] = []
+
+    class FakeUnauthorizedClient:
+        def __init__(self, session_path: str, api_id: int, api_hash: str, proxy=None) -> None:
+            created.append({"session": session_path, "api_id": api_id, "api_hash": api_hash, "proxy": proxy})
+            self.disconnected = False
+
+        async def connect(self) -> None:
+            return None
+
+        async def is_user_authorized(self) -> bool:
+            return False
+
+        async def start(self, *args, **kwargs) -> None:
+            raise AssertionError("Must not call blocking interactive client.start()")
+
+        async def disconnect(self) -> None:
+            self.disconnected = True
+
+    async def scenario() -> None:
+        cfg = TelegramConfig(enabled=True, api_id=12345, api_hash="abcdef123456")
+        proxy = ProxyConfig(enabled=True, scheme="socks5", host="127.0.0.1", port=7890)
+        adapter = TelegramAdapter(cfg, tmp_path, lambda event: asyncio.sleep(0), proxy_config=proxy)
+        adapter._client_factory = FakeUnauthorizedClient
+        await adapter.start()
+        assert adapter.connected is False
+        assert adapter.auth_state == "needs_login"
+        assert adapter.status()["proxy_active"] is True
+        assert created[0]["proxy"] == {
+            "proxy_type": "socks5",
+            "addr": "127.0.0.1",
+            "port": 7890,
+            "rdns": True,
+        }
+
+    asyncio.run(scenario())
+
+
+def test_qr_login_success_and_logout(tmp_path: Path) -> None:
+    class FakeQRLogin:
+        def __init__(self, done_event: asyncio.Event) -> None:
+            self._done = done_event
+            self.url = "tg://login?token=abc123"
+            self.expires = datetime.now(timezone.utc) + timedelta(seconds=30)
+
+        async def wait(self, timeout=None) -> object:
+            await self._done.wait()
+            return SimpleNamespace(id=777, first_name="Alice", username="alice_tg", bot=False)
+
+    class FakeClient:
+        def __init__(self, done_event: asyncio.Event) -> None:
+            self._done = done_event
+            self.logged_out = False
+            self._connected = False
+
+        def is_connected(self) -> bool:
+            return self._connected
+
+        async def connect(self) -> None:
+            self._connected = True
+
+        async def disconnect(self) -> None:
+            self._connected = False
+
+        async def is_user_authorized(self) -> bool:
+            return False
+
+        async def qr_login(self) -> FakeQRLogin:
+            return FakeQRLogin(self._done)
+
+        async def get_me(self) -> object:
+            return SimpleNamespace(id=777, first_name="Alice", last_name="", username="alice_tg", bot=False)
+
+        async def log_out(self) -> None:
+            self.logged_out = True
+
+    async def scenario() -> None:
+        done_event = asyncio.Event()
+        fake_client = FakeClient(done_event)
+        authorized_hits: list[str] = []
+        cfg = TelegramConfig(enabled=True, api_id=12345, api_hash="abcdef123456")
+        adapter = TelegramAdapter(cfg, tmp_path, lambda event: asyncio.sleep(0))
+        adapter._client_factory = lambda *args, **kwargs: fake_client
+        adapter.add_authorized_listener(lambda: authorized_hits.append("ok"))
+
+        # 预置伪 session 文件以验证 logout 清理
+        session_file = tmp_path / "sessions" / "telegram_bot.session"
+        session_file.parent.mkdir(parents=True, exist_ok=True)
+        session_file.write_bytes(b"fake-session")
+
+        started = await adapter.start_qr_login()
+        assert started["state"] == "pending"
+        assert started["qr_image"].startswith("data:image/svg+xml;base64,")
+
+        done_event.set()
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if adapter.qr_login_status()["state"] == "authorized":
+                break
+        status = adapter.qr_login_status()
+        assert status["state"] == "authorized"
+        assert status["connected"] is True
+        assert status["account"]["username"] == "alice_tg"
+        assert authorized_hits == ["ok"]
+
+        logged_out = await adapter.logout()
+        assert fake_client.logged_out is True
+        assert logged_out["connected"] is False
+        assert logged_out["account"] is None
+        assert not session_file.exists()
+
+    asyncio.run(scenario())
+
+
+def test_qr_login_2fa_password_flow(tmp_path: Path) -> None:
+    class SessionPasswordNeededError(Exception):
+        pass
+
+    class PasswordHashInvalidError(Exception):
+        pass
+
+    class FakeQRLogin:
+        url = "tg://login?token=2fa-token"
+        expires = datetime.now(timezone.utc) + timedelta(seconds=30)
+
+        async def wait(self, timeout=None) -> object:
+            raise SessionPasswordNeededError("SESSION_PASSWORD_NEEDED")
+
+    class Fake2FAClient:
+        def __init__(self) -> None:
+            self._connected = False
+
+        def is_connected(self) -> bool:
+            return self._connected
+
+        async def connect(self) -> None:
+            self._connected = True
+
+        async def disconnect(self) -> None:
+            self._connected = False
+
+        async def is_user_authorized(self) -> bool:
+            return False
+
+        async def qr_login(self) -> FakeQRLogin:
+            return FakeQRLogin()
+
+        async def sign_in(self, *, password: str) -> object:
+            if password != "correct-2fa":
+                raise PasswordHashInvalidError("PASSWORD_HASH_INVALID")
+            return SimpleNamespace(id=888, first_name="Bob", username="bob2fa", bot=False)
+
+        async def get_me(self) -> object:
+            return SimpleNamespace(id=888, first_name="Bob", last_name="", username="bob2fa", bot=False)
+
+    async def scenario() -> None:
+        fake_client = Fake2FAClient()
+        cfg = TelegramConfig(enabled=True, api_id=12345, api_hash="abcdef123456")
+        adapter = TelegramAdapter(cfg, tmp_path, lambda event: asyncio.sleep(0))
+        adapter._client_factory = lambda *args, **kwargs: fake_client
+
+        await adapter.start_qr_login()
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if adapter.qr_login_status()["state"] == "password_required":
+                break
+        assert adapter.qr_login_status()["state"] == "password_required"
+
+        wrong_raised = False
+        try:
+            await adapter.submit_2fa_password("wrong")
+        except ValueError:
+            wrong_raised = True
+        assert wrong_raised is True
+        assert adapter.qr_login_status()["state"] == "password_required"
+
+        done = await adapter.submit_2fa_password("correct-2fa")
+        assert done["state"] == "authorized"
+        assert done["connected"] is True
+        assert done["account"]["username"] == "bob2fa"
+        await adapter.stop()
 
     asyncio.run(scenario())

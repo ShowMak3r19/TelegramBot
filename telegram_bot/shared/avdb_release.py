@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from telegram_bot.shared.net import ensure_http_url
+from telegram_bot.shared.net import ensure_http_url, resolve_http_proxy_url
 
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _MAX_ASSET_BYTES = 2 * 1024 * 1024 * 1024
@@ -71,12 +71,16 @@ def latest_asset_sync(repo: str, pattern: str, *, timeout: float = 30.0) -> Rele
     cleaned_repo = str(repo or "").strip().strip("/")
     if not _REPO_RE.fullmatch(cleaned_repo):
         raise AvdbReleaseError(f"非法的 GitHub 仓库名：{repo!r}")
-    response = httpx.get(
-        f"https://api.github.com/repos/{cleaned_repo}/releases/latest",
-        headers={"Accept": "application/vnd.github+json"},
-        timeout=timeout,
-        follow_redirects=True,
-    )
+    release_url = f"https://api.github.com/repos/{cleaned_repo}/releases/latest"
+    proxy_url = resolve_http_proxy_url(release_url)
+    get_kwargs: dict[str, Any] = {
+        "headers": {"Accept": "application/vnd.github+json"},
+        "timeout": timeout,
+        "follow_redirects": True,
+    }
+    if proxy_url:
+        get_kwargs["proxy"] = proxy_url
+    response = httpx.get(release_url, **get_kwargs)
     if response.status_code >= 400:
         raise AvdbReleaseError(f"GitHub 查询 release 失败（{response.status_code}）")
     release = response.json()
@@ -102,8 +106,15 @@ def download_asset_sync(asset: ReleaseAsset, dest: Path, *, timeout: float = 600
     dest.parent.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256()
     written = 0
+    proxy_url = resolve_http_proxy_url(url)
+    stream_kwargs: dict[str, Any] = {
+        "timeout": httpx.Timeout(timeout, connect=15.0),
+        "follow_redirects": True,
+    }
+    if proxy_url:
+        stream_kwargs["proxy"] = proxy_url
     try:
-        with httpx.stream("GET", url, timeout=httpx.Timeout(timeout, connect=15.0), follow_redirects=True) as response:
+        with httpx.stream("GET", url, **stream_kwargs) as response:
             if response.status_code >= 400:
                 raise AvdbReleaseError(f"下载资源包失败（{response.status_code}）")
             with dest.open("wb") as fh:

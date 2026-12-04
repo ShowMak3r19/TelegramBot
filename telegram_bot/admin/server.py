@@ -300,6 +300,8 @@ class AdminServer:
                     self._json(app.ai_usage_snapshot(range_key))
                 elif parsed.path == "/api/settings":
                     self._json(app.settings_snapshot())
+                elif parsed.path == "/api/telegram/qr/status":
+                    self._json(app.telegram_qr_status())
                 elif parsed.path == "/api/groups":
                     try:
                         self._json({"groups": app.list_groups()})
@@ -364,6 +366,37 @@ class AdminServer:
                     elif parsed.path == "/api/service/restart":
                         app.request_service_action("restart")
                         self._json({"ok": True, "action": "restart"})
+                    elif parsed.path == "/api/telegram/qr/start":
+                        body = self._body_json()
+                        try:
+                            qr_status = app.telegram_qr_start(force=bool(body.get("force", False)))
+                            self._json({"ok": True, **qr_status})
+                        except ValueError as exc:
+                            self._json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                        except RuntimeError as exc:
+                            self._json({"ok": False, "error": str(exc)}, HTTPStatus.SERVICE_UNAVAILABLE)
+                    elif parsed.path == "/api/telegram/qr/password":
+                        body = self._body_json()
+                        try:
+                            qr_status = app.telegram_qr_password(str(body.get("password") or ""))
+                            self._json({"ok": True, **qr_status, "settings": app.settings_snapshot()})
+                        except ValueError as exc:
+                            self._json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                        except RuntimeError as exc:
+                            self._json({"ok": False, "error": str(exc)}, HTTPStatus.SERVICE_UNAVAILABLE)
+                    elif parsed.path == "/api/telegram/qr/cancel":
+                        qr_status = app.telegram_qr_cancel()
+                        self._json({"ok": True, **qr_status})
+                    elif parsed.path == "/api/telegram/logout":
+                        tg_status = app.telegram_logout()
+                        self._json({"ok": True, "telegram": tg_status, "settings": app.settings_snapshot()})
+                    elif parsed.path == "/api/telegram/reconnect":
+                        tg_status = app.telegram_reconnect()
+                        self._json({"ok": True, "telegram": tg_status, "settings": app.settings_snapshot()})
+                    elif parsed.path == "/api/proxy/test":
+                        body = self._body_json()
+                        result = app.test_proxy(body.get("proxy", body) if isinstance(body, dict) else {})
+                        self._json(result)
                     elif parsed.path == "/api/modules/export":
                         body = self._body_json()
                         raw_modules = body.get("modules")
@@ -499,8 +532,13 @@ class AdminServer:
                         self._json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
                 elif parsed.path == "/api/settings":
                     try:
-                        app.update_settings(body)
-                        self._json({"ok": True, "settings": app.settings_snapshot()})
+                        updated = app.update_settings(body)
+                        if isinstance(updated, dict) and "settings" in updated:
+                            self._json({"ok": True, **updated})
+                        else:
+                            self._json({"ok": True, "settings": app.settings_snapshot()})
+                    except ValueError as exc:
+                        self._json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
                     except Exception as exc:
                         logger.exception("Failed to update settings")
                         self._json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)

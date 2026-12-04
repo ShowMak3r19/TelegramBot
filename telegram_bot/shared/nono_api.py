@@ -24,7 +24,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
-from telegram_bot.shared.net import ensure_http_url
+from telegram_bot.shared.net import ensure_http_url, resolve_http_proxy_url
 
 
 class NonoApiError(RuntimeError):
@@ -83,6 +83,10 @@ class NonoClient:
         handlers: list[Any] = []
         if bypass_proxy:
             handlers.append(urllib.request.ProxyHandler({}))
+        else:
+            proxy_url = resolve_http_proxy_url(self.base_url)
+            if proxy_url and proxy_url.startswith(("http://", "https://")):
+                handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
         handlers.append(urllib.request.HTTPCookieProcessor(self._cookie_jar))
         self._opener = urllib.request.build_opener(*handlers)
         self._authed = False

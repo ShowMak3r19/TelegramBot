@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import html
 import logging
 import re
+import time
 from collections import deque
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from telegram_bot.config import TelegramConfig
+from telegram_bot.config import ProxyConfig, TelegramConfig
+from telegram_bot.shared.net import build_telethon_proxy
 
 logger = logging.getLogger(__name__)
 MessageCallback = Callable[[Any], Awaitable[None]]
@@ -18,6 +22,8 @@ _PROGRAMMATIC_MESSAGE_HISTORY_LIMIT = 1024
 _TRACKED_CLIENT_METHODS = ("send_message", "send_file", "forward_messages", "edit_message")
 # Telethon 自动重连 5 次失败后会彻底断开且不再重试，由看门狗兜底
 _WATCHDOG_INTERVAL_SECONDS = 30.0
+_QR_MAX_REFRESH_ROUNDS = 6
+_CONNECT_TIMEOUT_SECONDS = 20.0
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
 
@@ -100,45 +106,134 @@ class ProgrammaticMessageTracker:
             self._keys.discard(self._history.popleft())
 
 
+def render_qr_svg_data_url(content: str) -> str:
+    """将文本渲染为离线可用的纯 SVG Data URL，不依赖外部 CDN。"""
+    text = str(content or "").strip()
+    if not text:
+        raise ValueError("二维码内容不能为空")
+    try:
+        import qrcode
+    except ImportError as exc:
+        raise RuntimeError("缺少 qrcode 依赖，请重新安装 requirements.txt 后重试") from exc
+
+    qr = qrcode.QRCode(
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        box_size=8,
+        border=2,
+    )
+    qr.add_data(text)
+    qr.make(fit=True)
+    matrix = qr.get_matrix()
+    size = len(matrix)
+    commands: list[str] = []
+    for y, row in enumerate(matrix):
+        x = 0
+        while x < size:
+            if not row[x]:
+                x += 1
+                continue
+            run_start = x
+            while x < size and row[x]:
+                x += 1
+            commands.append(f"M{run_start} {y}h{x - run_start}v1h-{x - run_start}z")
+    path_data = "".join(commands)
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}" '
+        f'width="280" height="280" shape-rendering="crispEdges">'
+        f'<rect width="100%" height="100%" fill="#ffffff"/>'
+        f'<path fill="#111111" d="{path_data}"/>'
+        f"</svg>"
+    )
+    encoded = base64.b64encode(svg.encode("utf-8")).decode("ascii")
+    return f"data:image/svg+xml;base64,{encoded}"
+
+
 class TelegramAdapter:
-    def __init__(self, config: TelegramConfig, project_root: Path, callback: MessageCallback) -> None:
+    def __init__(
+        self,
+        config: TelegramConfig,
+        project_root: Path,
+        callback: MessageCallback,
+        proxy_config: ProxyConfig | None = None,
+    ) -> None:
         self.config = config
         self.project_root = project_root
         self.callback = callback
+        self.proxy_config = proxy_config
         self.client: Any | None = None
         self._programmatic_messages = ProgrammaticMessageTracker()
         self.connected = False
+        self.auth_state = "disabled"
+        self.account: dict[str, Any] | None = None
         self.last_error = ""
         self.watchdog_interval = _WATCHDOG_INTERVAL_SECONDS
-        self._watchdog_task: asyncio.Task | None = None
+        self._watchdog_task: asyncio.Task[Any] | None = None
         self._reconnect_listeners: list[Callable[[], Any]] = []
+        self._authorized_listeners: list[Callable[[], Any]] = []
+        # 测试可注入自定义客户端构造器，避免单元测试依赖真实 Telethon 网络。
+        self._client_factory: Callable[..., Any] | None = None
+        self._qr_lock: asyncio.Lock | None = None
+        self._qr_state = "idle"
+        self._qr_url = ""
+        self._qr_image = ""
+        self._qr_expires_at = 0.0
+        self._qr_version = 0
+        self._qr_error = ""
+        self._qr_password_hint = ""
+        self._qr_client: Any | None = None
+        self._qr_task: asyncio.Task[Any] | None = None
+        self._qr_generation = 0
 
     def add_reconnect_listener(self, listener: Callable[[], Any]) -> None:
         """看门狗重连成功后回调（断线期间的消息不会自动补发，需要的模块自行补漏）。"""
         self._reconnect_listeners.append(listener)
 
-    async def start(self) -> None:
-        if not self.config.enabled:
-            logger.info("Telegram adapter disabled by config")
-            return
-        if not self.config.api_id or not self.config.api_hash:
-            self.last_error = "Telegram api_id/api_hash are not configured"
-            logger.warning(self.last_error)
-            return
+    def add_authorized_listener(self, listener: Callable[[], Any]) -> None:
+        """扫码或两步验证登录成功并上线后回调。"""
+        self._authorized_listeners.append(listener)
+
+    def _get_qr_lock(self) -> asyncio.Lock:
+        if self._qr_lock is None:
+            self._qr_lock = asyncio.Lock()
+        return self._qr_lock
+
+    def _session_base_path(self) -> Path:
+        session_dir = Path(self.config.session_dir)
+        if not session_dir.is_absolute():
+            session_dir = self.project_root / session_dir
+        session_dir.mkdir(parents=True, exist_ok=True)
+        return session_dir / self.config.session_name
+
+    def _build_client(self) -> tuple[Any, Any]:
+        telethon_proxy = build_telethon_proxy(self.proxy_config)
+        session_path = self._session_base_path()
+
+        if self._client_factory is not None:
+            client = self._client_factory(
+                str(session_path),
+                int(self.config.api_id),  # type: ignore[arg-type]
+                self.config.api_hash,
+                proxy=telethon_proxy,
+            )
+            return client, None
 
         try:
             import telethon
             from telethon import TelegramClient, events
         except ImportError as exc:
-            self.last_error = "Telethon is not installed"
-            logger.error("%s: %s", self.last_error, exc)
-            return
+            raise RuntimeError(f"Telethon 未安装：{exc}") from exc
+
+        if telethon_proxy is not None:
+            _ensure_telethon_proxy_backend()
 
         rich_messages_available = hasattr(getattr(telethon, "types", None), "InputRichMessageMarkdown")
         logger.info(
-            "Telethon runtime loaded: version=%s rich_messages=%s",
+            "Telethon runtime loaded: version=%s rich_messages=%s proxy=%s",
             getattr(telethon, "__version__", "unknown"),
             rich_messages_available,
+            f"{telethon_proxy['proxy_type']}://{telethon_proxy['addr']}:{telethon_proxy['port']}"
+            if telethon_proxy
+            else "direct",
         )
         if not rich_messages_available:
             logger.warning(
@@ -146,34 +241,136 @@ class TelegramAdapter:
                 "Run ./nas-conda-setup.sh and restart the process."
             )
 
-        session_dir = Path(self.config.session_dir)
-        if not session_dir.is_absolute():
-            session_dir = self.project_root / session_dir
-        session_dir.mkdir(parents=True, exist_ok=True)
-        session_path = session_dir / self.config.session_name
+        kwargs: dict[str, Any] = {}
+        if telethon_proxy is not None:
+            kwargs["proxy"] = telethon_proxy
+        client = TelegramClient(str(session_path), int(self.config.api_id), self.config.api_hash, **kwargs)  # type: ignore[arg-type]
+        return client, events
 
-        self.client = TelegramClient(str(session_path), self.config.api_id, self.config.api_hash)
+    def _attach_handlers(self, client: Any, events_mod: Any) -> None:
+        if getattr(client, "_tgbot_handlers_attached", False):
+            return
+        self.client = client
         self._install_programmatic_message_tracking()
-
-        @self.client.on(events.NewMessage)
-        async def _on_message(event: Any) -> None:
-            await self._handle_monitored_event(event, "message")
-
-        @self.client.on(events.MessageEdited)
-        async def _on_message_edited(event: Any) -> None:
+        if events_mod is None:
             try:
-                setattr(event, "_tgbot_edited", True)
-            except Exception:
-                pass
-            await self._handle_monitored_event(event, "edited message")
+                from telethon import events as events_mod
+            except ImportError:
+                events_mod = None
+        if events_mod is not None and hasattr(client, "on"):
+            @client.on(events_mod.NewMessage)
+            async def _on_message(event: Any) -> None:
+                await self._handle_monitored_event(event, "message")
+
+            @client.on(events_mod.MessageEdited)
+            async def _on_message_edited(event: Any) -> None:
+                try:
+                    setattr(event, "_tgbot_edited", True)
+                except Exception:
+                    pass
+                await self._handle_monitored_event(event, "edited message")
+        try:
+            setattr(client, "_tgbot_handlers_attached", True)
+        except Exception:
+            pass
+
+    async def _activate_authorized_client(self, client: Any, events_mod: Any = None) -> None:
+        self._attach_handlers(client, events_mod)
+        me = None
+        if hasattr(client, "get_me"):
+            try:
+                me = await asyncio.wait_for(client.get_me(), timeout=15.0)
+            except Exception as exc:
+                logger.warning("Failed to fetch Telegram account info: %s", exc)
+        self.account = _summarize_account(me)
+        self.connected = True
+        self.auth_state = "authorized"
+        self.last_error = ""
+        if self._watchdog_task is None or self._watchdog_task.done():
+            self._watchdog_task = asyncio.create_task(self._watchdog())
+        logger.info(
+            "Telegram adapter connected (account=%s)",
+            self.account.get("display_name") if self.account else "unknown",
+        )
+
+    async def start(self) -> None:
+        if not self.config.enabled:
+            self.connected = False
+            self.auth_state = "disabled"
+            self.account = None
+            self.last_error = ""
+            logger.info("Telegram adapter disabled by config")
+            return
+        if not self.config.api_id or not self.config.api_hash:
+            self.connected = False
+            self.auth_state = "unconfigured"
+            self.account = None
+            self.last_error = "Telegram api_id/api_hash 尚未配置"
+            logger.warning(self.last_error)
+            return
+
+        self.auth_state = "connecting"
+        self.last_error = ""
+        try:
+            client, events_mod = self._build_client()
+        except Exception as exc:
+            self.connected = False
+            self.auth_state = "error"
+            self.account = None
+            self.last_error = str(exc)
+            logger.error("Failed to create Telegram client: %s", exc)
+            return
 
         if self.config.bot_token:
-            await self.client.start(bot_token=self.config.bot_token)
-        else:
-            await self.client.start()
-        self.connected = True
-        logger.info("Telegram adapter connected")
-        self._watchdog_task = asyncio.create_task(self._watchdog())
+            try:
+                await asyncio.wait_for(client.start(bot_token=self.config.bot_token), timeout=25.0)
+                await self._activate_authorized_client(client, events_mod)
+            except Exception as exc:
+                await _safe_disconnect(client)
+                self.client = None
+                self.connected = False
+                self.auth_state = "error"
+                self.account = None
+                self.last_error = f"Telegram Bot 登录失败：{exc}"
+                logger.warning("Telegram bot start failed: %s", exc)
+            return
+
+        try:
+            await asyncio.wait_for(client.connect(), timeout=_CONNECT_TIMEOUT_SECONDS)
+        except Exception as exc:
+            await _safe_disconnect(client)
+            self.client = None
+            self.connected = False
+            self.auth_state = "error"
+            self.account = None
+            self.last_error = f"连接 Telegram 失败（如无透明代理，请先配置网络代理）：{exc}"
+            logger.warning("Telegram connect failed: %s", exc)
+            return
+
+        try:
+            authorized = bool(await asyncio.wait_for(client.is_user_authorized(), timeout=15.0))
+        except Exception as exc:
+            await _safe_disconnect(client)
+            self.client = None
+            self.connected = False
+            self.auth_state = "error"
+            self.account = None
+            self.last_error = f"检查 Telegram 登录态失败：{exc}"
+            logger.warning("Telegram authorization check failed: %s", exc)
+            return
+
+        if not authorized:
+            # 容器/后台模式下绝不阻塞在命令行 input()，留待用户在 Web 界面扫码登录。
+            await _safe_disconnect(client)
+            self.client = None
+            self.connected = False
+            self.auth_state = "needs_login"
+            self.account = None
+            self.last_error = "Telegram 账号尚未登录，请在「系统配置 → Telegram 账号与登录」中扫码登录"
+            logger.warning("Telegram session is not authorized yet; waiting for Web QR login")
+            return
+
+        await self._activate_authorized_client(client, events_mod)
 
     async def _watchdog(self) -> None:
         while True:
@@ -194,15 +391,19 @@ class TelegramAdapter:
             if not self.client.is_connected():
                 continue
             self.connected = True
+            self.auth_state = "authorized"
             self.last_error = ""
             logger.info("Telegram adapter reconnected by watchdog")
-            for listener in list(self._reconnect_listeners):
-                try:
-                    result = listener()
-                    if asyncio.iscoroutine(result):
-                        await result
-                except Exception:
-                    logger.exception("Telegram reconnect listener failed")
+            await self._notify_listeners(self._reconnect_listeners, "reconnect")
+
+    async def _notify_listeners(self, listeners: list[Callable[[], Any]], label: str) -> None:
+        for listener in list(listeners):
+            try:
+                result = listener()
+                if asyncio.iscoroutine(result):
+                    await result
+            except Exception:
+                logger.exception("Telegram %s listener failed", label)
 
     async def _handle_monitored_event(self, event: Any, event_name: str) -> None:
         if self._should_monitor(event):
@@ -210,14 +411,276 @@ class TelegramAdapter:
             await self.callback(event)
 
     async def stop(self) -> None:
+        await self._cleanup_qr_flow()
+        await self._stop_active_client()
+        logger.info("Telegram adapter stopped")
+
+    async def _stop_active_client(self) -> None:
         if self._watchdog_task is not None:
             self._watchdog_task.cancel()
             await asyncio.gather(self._watchdog_task, return_exceptions=True)
             self._watchdog_task = None
         if self.client is not None:
-            await self.client.disconnect()
+            await _safe_disconnect(self.client)
+            self.client = None
         self.connected = False
-        logger.info("Telegram adapter stopped")
+
+    async def reconnect(self) -> dict[str, Any]:
+        """以最新 Telegram 凭据与代理配置热重连，无需重启整个容器。"""
+        async with self._get_qr_lock():
+            await self._cleanup_qr_flow()
+            await self._stop_active_client()
+            await self.start()
+        if self.connected:
+            await self._notify_listeners(self._reconnect_listeners, "reconnect")
+        return self.status()
+
+    async def _cleanup_qr_flow(self, *, keep_client: Any = None) -> None:
+        self._qr_generation += 1
+        task = self._qr_task
+        self._qr_task = None
+        current_task = asyncio.current_task()
+        if task is not None and task is not current_task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        temp_client = self._qr_client
+        self._qr_client = None
+        if temp_client is not None and temp_client is not self.client and temp_client is not keep_client:
+            await _safe_disconnect(temp_client)
+        self._qr_url = ""
+        self._qr_image = ""
+        self._qr_expires_at = 0.0
+        self._qr_password_hint = ""
+
+    def qr_login_status(self) -> dict[str, Any]:
+        now = time.time()
+        expires_in = max(0, int(round(self._qr_expires_at - now))) if self._qr_state == "pending" else 0
+        return {
+            "state": self._qr_state,
+            "qr_image": self._qr_image if self._qr_state == "pending" else "",
+            "expires_at": self._qr_expires_at if self._qr_state == "pending" else 0,
+            "expires_in": expires_in,
+            "version": self._qr_version,
+            "error": self._qr_error,
+            "password_hint": self._qr_password_hint if self._qr_state == "password_required" else "",
+            "account": dict(self.account) if self.account else None,
+            "auth_state": self.auth_state,
+            "connected": self.connected,
+            "proxy_active": bool(build_telethon_proxy(self.proxy_config)),
+        }
+
+    async def start_qr_login(self, *, force: bool = False) -> dict[str, Any]:
+        """创建二维码登录会话，并在后台事件循环中等待扫码确认。"""
+        if not self.config.api_id or not self.config.api_hash:
+            raise ValueError("请先填写并保存 Telegram API ID 与 API Hash")
+        if str(self.config.bot_token or "").strip():
+            raise ValueError("当前配置了 Bot Token，扫码登录仅适用于个人账号，请先清空 Bot Token")
+
+        async with self._get_qr_lock():
+            await self._cleanup_qr_flow()
+            self._qr_error = ""
+
+            if self.connected and self.client is not None and not force:
+                self._qr_state = "authorized"
+                return self.qr_login_status()
+
+            # 先断开当前客户端，避免 Telethon SQLite session 文件锁冲突。
+            await self._stop_active_client()
+
+            try:
+                client, events_mod = self._build_client()
+                await asyncio.wait_for(client.connect(), timeout=_CONNECT_TIMEOUT_SECONDS)
+            except Exception as exc:
+                self._qr_state = "error"
+                self._qr_error = f"连接 Telegram 失败（如无透明代理，请先配置网络代理）：{exc}"
+                self.auth_state = "error"
+                self.last_error = self._qr_error
+                raise RuntimeError(self._qr_error) from exc
+
+            try:
+                if bool(await asyncio.wait_for(client.is_user_authorized(), timeout=15.0)):
+                    await self._activate_authorized_client(client, events_mod)
+                    self._qr_state = "authorized"
+                    self._qr_error = ""
+                    await self._notify_listeners(self._authorized_listeners, "authorized")
+                    return self.qr_login_status()
+
+                qr_login = await asyncio.wait_for(client.qr_login(), timeout=20.0)
+                qr_image = render_qr_svg_data_url(qr_login.url)
+            except Exception as exc:
+                await _safe_disconnect(client)
+                self._qr_state = "error"
+                self._qr_error = f"生成登录二维码失败：{exc}"
+                self.last_error = self._qr_error
+                raise RuntimeError(self._qr_error) from exc
+
+            self._qr_generation += 1
+            generation = self._qr_generation
+            self._qr_client = client
+            self._qr_url = str(qr_login.url)
+            self._qr_image = qr_image
+            self._qr_expires_at = _expires_timestamp(getattr(qr_login, "expires", None))
+            self._qr_version += 1
+            self._qr_state = "pending"
+            self._qr_error = ""
+            self._qr_password_hint = ""
+            self.auth_state = "needs_login"
+            self._qr_task = asyncio.create_task(self._wait_qr_login(qr_login, client, events_mod, generation))
+            # 让后台任务立即进入 qr_login.wait() 注册 UpdateLoginToken 监听器，避免极速扫码竞态。
+            await asyncio.sleep(0)
+            return self.qr_login_status()
+
+    async def _wait_qr_login(self, qr_login: Any, client: Any, events_mod: Any, generation: int) -> None:
+        try:
+            for round_idx in range(_QR_MAX_REFRESH_ROUNDS):
+                if generation != self._qr_generation:
+                    return
+                remaining = self._qr_expires_at - time.time()
+                wait_timeout = max(5.0, min(remaining if remaining > 0 else 30.0, 60.0))
+                try:
+                    await qr_login.wait(timeout=wait_timeout)
+                except asyncio.TimeoutError:
+                    if generation != self._qr_generation:
+                        return
+                    if round_idx >= _QR_MAX_REFRESH_ROUNDS - 1:
+                        self._qr_state = "expired"
+                        self._qr_image = ""
+                        self._qr_url = ""
+                        self._qr_expires_at = 0.0
+                        self._qr_error = "二维码已过期，请点击「刷新二维码」重新生成"
+                        self._qr_client = None
+                        await _safe_disconnect(client)
+                        return
+                    try:
+                        await asyncio.wait_for(qr_login.recreate(), timeout=15.0)
+                        if generation != self._qr_generation:
+                            return
+                        self._qr_url = str(qr_login.url)
+                        self._qr_image = render_qr_svg_data_url(self._qr_url)
+                        self._qr_expires_at = _expires_timestamp(getattr(qr_login, "expires", None))
+                        self._qr_version += 1
+                        self._qr_error = ""
+                    except Exception as exc:
+                        if generation != self._qr_generation:
+                            return
+                        self._qr_state = "error"
+                        self._qr_image = ""
+                        self._qr_error = f"刷新二维码失败：{exc}"
+                        self._qr_client = None
+                        await _safe_disconnect(client)
+                        return
+                    continue
+                except Exception as exc:
+                    if generation != self._qr_generation:
+                        return
+                    if _is_session_password_needed_error(exc):
+                        self._qr_password_hint = await _fetch_password_hint(client)
+                        self._qr_state = "password_required"
+                        self._qr_image = ""
+                        self._qr_url = ""
+                        self._qr_expires_at = 0.0
+                        self._qr_error = ""
+                        logger.info("Telegram QR login scanned; waiting for 2FA password")
+                        return
+                    self._qr_state = "error"
+                    self._qr_image = ""
+                    self._qr_url = ""
+                    self._qr_error = f"扫码登录失败：{exc}"
+                    self._qr_client = None
+                    await _safe_disconnect(client)
+                    logger.warning("Telegram QR login failed: %s", exc)
+                    return
+
+                # 扫码成功，完成激活上线
+                await self._finish_qr_authorization(client, events_mod, generation)
+                return
+        except asyncio.CancelledError:
+            raise
+
+    async def _finish_qr_authorization(self, client: Any, events_mod: Any, generation: int) -> None:
+        if generation != self._qr_generation:
+            await _safe_disconnect(client)
+            return
+        self._qr_client = None
+        self._qr_task = None
+        self._qr_url = ""
+        self._qr_image = ""
+        self._qr_expires_at = 0.0
+        self._qr_password_hint = ""
+        self._qr_error = ""
+        await self._activate_authorized_client(client, events_mod)
+        self._qr_state = "authorized"
+        await self._notify_listeners(self._authorized_listeners, "authorized")
+
+    async def submit_2fa_password(self, password: str) -> dict[str, Any]:
+        """扫码触发两步验证（2FA）后提交云密码完成登录。"""
+        pwd = str(password or "")
+        if not pwd:
+            raise ValueError("请输入 Telegram 两步验证密码")
+        async with self._get_qr_lock():
+            if self._qr_state != "password_required" or self._qr_client is None:
+                raise ValueError("当前没有等待两步验证的扫码会话，请重新生成二维码")
+            client = self._qr_client
+            generation = self._qr_generation
+            try:
+                await asyncio.wait_for(client.sign_in(password=pwd), timeout=20.0)
+            except Exception as exc:
+                if _is_password_invalid_error(exc):
+                    self._qr_error = "两步验证密码错误，请核对后重新输入"
+                    raise ValueError(self._qr_error) from exc
+                self._qr_error = f"两步验证失败：{exc}"
+                raise RuntimeError(self._qr_error) from exc
+
+            await self._finish_qr_authorization(client, None, generation)
+            return self.qr_login_status()
+
+    async def cancel_qr_login(self) -> dict[str, Any]:
+        """取消进行中的扫码登录并清理临时连接。"""
+        async with self._get_qr_lock():
+            await self._cleanup_qr_flow()
+            self._qr_state = "idle"
+            self._qr_error = ""
+            return self.qr_login_status()
+
+    async def logout(self) -> dict[str, Any]:
+        """退出当前 Telegram 登录态并清理本地 session 文件，便于切换账号。"""
+        async with self._get_qr_lock():
+            await self._cleanup_qr_flow()
+            client = self.client
+            if self._watchdog_task is not None:
+                self._watchdog_task.cancel()
+                await asyncio.gather(self._watchdog_task, return_exceptions=True)
+                self._watchdog_task = None
+            self.client = None
+            if client is not None:
+                try:
+                    if hasattr(client, "is_connected") and not client.is_connected():
+                        await asyncio.wait_for(client.connect(), timeout=10.0)
+                    if hasattr(client, "log_out"):
+                        await asyncio.wait_for(client.log_out(), timeout=15.0)
+                except Exception as exc:
+                    logger.warning("Telegram log_out failed (will remove local session): %s", exc)
+                finally:
+                    await _safe_disconnect(client)
+            self._remove_local_session_files()
+            self.connected = False
+            self.account = None
+            self.auth_state = "needs_login" if self.config.enabled else "disabled"
+            self.last_error = "已退出当前 Telegram 账号，请重新扫码登录"
+            self._qr_state = "idle"
+            self._qr_error = ""
+            logger.info("Telegram account logged out")
+            return self.status()
+
+    def _remove_local_session_files(self) -> None:
+        base = self._session_base_path()
+        for suffix in (".session", ".session-journal", ".session-wal", ".session-shm"):
+            candidate = Path(f"{base}{suffix}")
+            try:
+                if candidate.exists():
+                    candidate.unlink()
+            except OSError as exc:
+                logger.warning("Failed to remove session file %s: %s", candidate, exc)
 
     async def list_groups(self) -> list[dict[str, Any]]:
         if not self.client or not self.connected:
@@ -362,9 +825,12 @@ class TelegramAdapter:
         return {
             "enabled": self.config.enabled,
             "connected": self.connected,
+            "auth_state": self.auth_state,
+            "account": dict(self.account) if self.account else None,
             "session_name": self.config.session_name,
             "monitored_groups": self.config.monitored_groups,
             "last_error": self.last_error,
+            "proxy_active": bool(build_telethon_proxy(self.proxy_config)),
         }
 
     def _should_monitor(self, event: Any) -> bool:
@@ -399,6 +865,80 @@ class TelegramAdapter:
             has_media,
             text,
         )
+
+
+def _ensure_telethon_proxy_backend() -> None:
+    for module_name in ("python_socks", "socks"):
+        try:
+            __import__(module_name)
+            return
+        except ImportError:
+            continue
+    raise RuntimeError("启用 Telegram 代理需要安装 python-socks 依赖，请重新构建镜像或安装 requirements.txt")
+
+
+async def _safe_disconnect(client: Any) -> None:
+    if client is None:
+        return
+    disconnect = getattr(client, "disconnect", None)
+    if not callable(disconnect):
+        return
+    try:
+        result = disconnect()
+        if asyncio.iscoroutine(result):
+            await asyncio.wait_for(result, timeout=8.0)
+    except Exception:
+        pass
+
+
+def _summarize_account(me: Any) -> dict[str, Any] | None:
+    if me is None:
+        return None
+    user_id = getattr(me, "id", None)
+    first_name = str(getattr(me, "first_name", "") or "").strip()
+    last_name = str(getattr(me, "last_name", "") or "").strip()
+    username = str(getattr(me, "username", "") or "").strip()
+    is_bot = bool(getattr(me, "bot", False))
+    full_name = " ".join(part for part in (first_name, last_name) if part).strip()
+    display_name = full_name or (f"@{username}" if username else (str(user_id) if user_id is not None else "Telegram 账号"))
+    return {
+        "id": user_id,
+        "username": username,
+        "first_name": first_name,
+        "last_name": last_name,
+        "display_name": display_name,
+        "is_bot": is_bot,
+    }
+
+
+def _expires_timestamp(expires: Any) -> float:
+    if isinstance(expires, datetime):
+        if expires.tzinfo is None:
+            return expires.replace(tzinfo=timezone.utc).timestamp()
+        return expires.timestamp()
+    if isinstance(expires, (int, float)) and expires > 0:
+        return float(expires)
+    return time.time() + 30.0
+
+
+def _is_session_password_needed_error(exc: BaseException) -> bool:
+    return exc.__class__.__name__ == "SessionPasswordNeededError" or "SESSION_PASSWORD_NEEDED" in str(exc).upper()
+
+
+def _is_password_invalid_error(exc: BaseException) -> bool:
+    name = exc.__class__.__name__
+    text = str(exc).upper()
+    return name == "PasswordHashInvalidError" or "PASSWORD_HASH_INVALID" in text
+
+
+async def _fetch_password_hint(client: Any) -> str:
+    try:
+        from telethon.tl.functions.account import GetPasswordRequest
+
+        info = await asyncio.wait_for(client(GetPasswordRequest()), timeout=8.0)
+        return str(getattr(info, "hint", "") or "").strip()
+    except Exception:
+        return ""
 
 
 def _preview_message_text(message: Any, limit: int = 240) -> str:
