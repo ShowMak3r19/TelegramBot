@@ -4,7 +4,7 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS channel_history (
@@ -18,12 +18,26 @@ CREATE TABLE IF NOT EXISTS channel_history (
     status TEXT NOT NULL DEFAULT '',
     mode TEXT NOT NULL DEFAULT '',
     url TEXT NOT NULL DEFAULT '',
-    detail TEXT NOT NULL DEFAULT ''
+    detail TEXT NOT NULL DEFAULT '',
+    push_status TEXT NOT NULL DEFAULT '',
+    push_actors TEXT NOT NULL DEFAULT '',
+    push_detail TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_channel_history_msg_id
     ON channel_history (message_id DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_channel_history_status_msg_id
     ON channel_history (status, message_id DESC, id DESC);
+"""
+
+_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("push_status", "TEXT NOT NULL DEFAULT ''"),
+    ("push_actors", "TEXT NOT NULL DEFAULT ''"),
+    ("push_detail", "TEXT NOT NULL DEFAULT ''"),
+)
+
+_PUSH_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_channel_history_push_status_msg_id
+    ON channel_history (push_status, message_id DESC, id DESC);
 """
 
 _INSERT_SQL = """
@@ -37,8 +51,11 @@ INSERT INTO channel_history (
     status,
     mode,
     url,
-    detail
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    detail,
+    push_status,
+    push_actors,
+    push_detail
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 _MODE_SEARCH_LABELS: dict[str, tuple[str, ...]] = {
@@ -88,6 +105,9 @@ def _entry_row(entry: dict[str, Any]) -> tuple[Any, ...]:
         str(entry.get("mode") or "").strip(),
         str(entry.get("url") or "").strip(),
         str(entry.get("detail") or "").strip()[:240],
+        str(entry.get("push_status") or "").strip()[:32],
+        str(entry.get("push_actors") or "").strip()[:160],
+        str(entry.get("push_detail") or "").strip()[:240],
     )
 
 
@@ -103,7 +123,19 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "mode": str(row["mode"] or ""),
         "url": str(row["url"] or ""),
         "detail": str(row["detail"] or ""),
+        "push_status": str(row["push_status"] or ""),
+        "push_actors": str(row["push_actors"] or ""),
+        "push_detail": str(row["push_detail"] or ""),
     }
+
+
+def _ensure_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(_SCHEMA_SQL)
+    existing = {str(row[1]) for row in conn.execute("PRAGMA table_info(channel_history)")}
+    for col, col_def in _MIGRATION_COLUMNS:
+        if col not in existing:
+            conn.execute(f"ALTER TABLE channel_history ADD COLUMN {col} {col_def}")
+    conn.executescript(_PUSH_INDEX_SQL)
 
 
 class ChannelHistoryStore:
@@ -122,7 +154,7 @@ class ChannelHistoryStore:
             if self._memory_conn is None:
                 self._memory_conn = sqlite3.connect(":memory:", check_same_thread=False)
                 self._memory_conn.row_factory = sqlite3.Row
-                self._memory_conn.executescript(_SCHEMA_SQL)
+                _ensure_schema(self._memory_conn)
                 self._initialized = True
             yield self._memory_conn
             return
@@ -134,7 +166,7 @@ class ChannelHistoryStore:
             if not self._initialized:
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("PRAGMA synchronous=NORMAL")
-                conn.executescript(_SCHEMA_SQL)
+                _ensure_schema(conn)
                 self._initialized = True
             yield conn
         finally:
@@ -201,14 +233,58 @@ class ChannelHistoryStore:
             with self._connection() as conn:
                 with conn:
                     conn.execute("DELETE FROM channel_history")
-            self._counts_cache = {"all": 0, "imported": 0, "skipped": 0, "failed": 0}
+            self._counts_cache = {"all": 0, "imported": 0, "skipped": 0, "failed": 0, "pushed": 0}
+
+    def pushed_message_ids(self, message_ids: Iterable[int]) -> set[int]:
+        ids = sorted({_to_int(mid, 0) for mid in message_ids if _to_int(mid, 0) > 0})
+        if not ids:
+            return set()
+        placeholders = ", ".join("?" for _ in ids)
+        with self._lock:
+            with self._connection() as conn:
+                rows = conn.execute(
+                    f"SELECT DISTINCT message_id FROM channel_history WHERE push_status = 'pushed' AND message_id IN ({placeholders})",
+                    ids,
+                ).fetchall()
+                return {int(row[0]) for row in rows}
+
+    def update_push_results(self, updates: dict[int, dict[str, str]]) -> int:
+        if not updates:
+            return 0
+        updated = 0
+        with self._lock:
+            with self._connection() as conn:
+                with conn:
+                    for raw_mid, info in updates.items():
+                        mid = _to_int(raw_mid, 0)
+                        if mid <= 0 or not isinstance(info, dict):
+                            continue
+                        push_status = str(info.get("push_status") or "").strip()[:32]
+                        push_actors = str(info.get("push_actors") or "").strip()[:160]
+                        push_detail = str(info.get("push_detail") or "").strip()[:240]
+                        cursor = conn.execute(
+                            """
+                            UPDATE channel_history
+                            SET push_status = ?, push_actors = ?, push_detail = ?
+                            WHERE id = (
+                                SELECT id FROM channel_history
+                                WHERE message_id = ?
+                                ORDER BY id DESC
+                                LIMIT 1
+                            )
+                            """,
+                            (push_status, push_actors, push_detail, mid),
+                        )
+                        updated += int(cursor.rowcount or 0)
+            self._counts_cache = None
+        return updated
 
     def counts(self) -> dict[str, int]:
         with self._lock:
             if self._counts_cache is not None:
                 return dict(self._counts_cache)
             with self._connection() as conn:
-                totals = {"all": 0, "imported": 0, "skipped": 0, "failed": 0}
+                totals = {"all": 0, "imported": 0, "skipped": 0, "failed": 0, "pushed": 0}
                 for row in conn.execute("SELECT status, COUNT(*) AS cnt FROM channel_history GROUP BY status"):
                     st = str(row["status"] or "")
                     cnt = int(row["cnt"] or 0)
@@ -219,6 +295,10 @@ class ChannelHistoryStore:
                         totals["skipped"] += cnt
                     elif st in {"failed", "cancelled"}:
                         totals["failed"] += cnt
+                pushed_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM channel_history WHERE push_status = 'pushed'"
+                ).fetchone()
+                totals["pushed"] = int(pushed_row["cnt"] or 0) if pushed_row is not None else 0
             self._counts_cache = totals
             return dict(totals)
 
@@ -236,7 +316,7 @@ class ChannelHistoryStore:
         safe_page_size = max(1, min(_to_int(page_size, 20), 200))
         req_page = max(1, _to_int(page, 1))
         status_key = str(status or "all").strip().lower()
-        if status_key not in {"all", "imported", "skipped", "failed"}:
+        if status_key not in {"all", "imported", "skipped", "failed", "pushed"}:
             status_key = "all"
         q = str(query or "").strip().lower()
 
@@ -249,6 +329,8 @@ class ChannelHistoryStore:
             where_clauses.append("status = 'skipped'")
         elif status_key == "failed":
             where_clauses.append("status IN ('failed', 'cancelled')")
+        elif status_key == "pushed":
+            where_clauses.append("push_status = 'pushed'")
 
         if q:
             like_pattern = f"%{_escape_like(q)}%"
@@ -261,6 +343,9 @@ class ChannelHistoryStore:
                 "LOWER(url) LIKE ? ESCAPE '\\'",
                 "LOWER(mode) LIKE ? ESCAPE '\\'",
                 "LOWER(status) LIKE ? ESCAPE '\\'",
+                "LOWER(push_status) LIKE ? ESCAPE '\\'",
+                "LOWER(push_actors) LIKE ? ESCAPE '\\'",
+                "LOWER(push_detail) LIKE ? ESCAPE '\\'",
                 "('#' || CAST(message_id AS TEXT)) LIKE ? ESCAPE '\\'",
             ]
             search_params: list[Any] = [like_pattern] * len(search_parts)
@@ -284,6 +369,11 @@ class ChannelHistoryStore:
                 placeholders = ", ".join("?" for _ in matched_statuses)
                 search_parts.append(f"status IN ({placeholders})")
                 search_params.extend(matched_statuses)
+
+            if any(q in label for label in ("已推", "已推送", "自动推送", "cd2", "pushed")):
+                search_parts.append("push_status = 'pushed'")
+            if any(q in label for label in ("推送失败", "推 cd2 失败")):
+                search_parts.append("push_status = 'failed'")
 
             if q in "无码破解":
                 search_parts.append("is_uncensored = 1")
@@ -311,7 +401,8 @@ class ChannelHistoryStore:
 
                 rows = conn.execute(
                     f"""
-                    SELECT at, message_id, code, title, size, is_uncensored, status, mode, url, detail
+                    SELECT at, message_id, code, title, size, is_uncensored, status, mode, url, detail,
+                           push_status, push_actors, push_detail
                     FROM channel_history
                     {where_sql}
                     ORDER BY message_id DESC, id DESC

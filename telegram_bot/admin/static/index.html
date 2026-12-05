@@ -92,7 +92,7 @@
                 <span id="sidebarTgState">连接中</span>
               </button>
               <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.4.4，点击查看更新日志" aria-haspopup="dialog">
-                <span id="topbarVersionText">v1.4.5</span>
+                <span id="topbarVersionText">v1.4.6</span>
                 <span id="topbarVersionBadge" class="version-update-badge hidden" aria-hidden="true">新</span>
               </button>
               <div class="service-cluster">
@@ -1054,6 +1054,7 @@
                   </div>
                   <div class="status-strip-inline">
                     <span id="magnetChannelCount" class="tag">频道累计新增 0 条</span>
+                    <span id="magnetChannelPushCount" class="tag">订阅自动推送 0 部</span>
                     <span id="magnetChannelCursor" class="tag">已处理到消息 #0</span>
                   </div>
                   <p id="magnetChannelLast" class="hint status-line">频道来源暂无记录</p>
@@ -1066,6 +1067,13 @@
                     <label class="field"><span>版块名 forum_type</span><input name="channel_forum_type" type="text" placeholder="ExampleForum" /></label>
                     <label class="field"><span>全量每批条数</span><input name="channel_batch_size" type="number" min="10" max="5000" step="10" /></label>
                     <label class="inline-setting toggle-row span-2"><div><span>按番号补封面（本地同番号优先，再查 JavDB）</span></div><input name="channel_enrich_images" type="checkbox" /></label>
+                    <label class="inline-setting toggle-row span-all">
+                      <div>
+                        <span>命中 momo 已订阅女演员自动推送到 CD2</span>
+                        <small>实时新帖与启动补漏入库后自动检测影片演员；命中已启用自动推送的订阅女演员且未命中订阅黑名单、Emby 尚未收录同来源版本时，直推本条资源到 CD2 并同步标记已推送（全量提取/重建不触发）。</small>
+                      </div>
+                      <input name="channel_auto_push_subscribed_actors" type="checkbox" />
+                    </label>
                   </div>
                 </section>
 
@@ -2370,6 +2378,7 @@
             <div class="segmented-bar compact" id="magnetChannelHistoryFilter" role="tablist" aria-label="监控记录状态筛选">
               <button type="button" class="seg-btn active" data-channel-history-status="all">全部</button>
               <button type="button" class="seg-btn" data-channel-history-status="imported">成功</button>
+              <button type="button" class="seg-btn" data-channel-history-status="pushed">已推 CD2</button>
               <button type="button" class="seg-btn" data-channel-history-status="skipped">跳过</button>
               <button type="button" class="seg-btn" data-channel-history-status="failed">失败</button>
             </div>
@@ -2410,7 +2419,7 @@
             <div>
               <div class="changelog-head-row">
                 <h2 id="changelogDialogTitle">版本更新日志</h2>
-                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.4.5</span>
+                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.4.6</span>
                 <span id="changelogUpdateHeaderBadge" class="changelog-update-pill hidden"></span>
               </div>
               <p id="changelogDialogSubtitle">记录 Telebot 各版本的功能更新、问题修复与架构演进</p>

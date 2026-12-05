@@ -15,6 +15,7 @@ from telegram_bot.persistence.magnet_channel_history import ChannelHistoryStore
 from telegram_bot.shared.magnet_post_parser import format_size, link_hashes, parse_magnet_post, primary_file_hash
 from telegram_bot.shared.magnetboard_api import (
     CSV_COLUMNS,
+    auto_push_subscribed_actors_sync,
     delete_records_sync,
     delete_source_records_sync,
     enrich_images_sync,
@@ -60,6 +61,7 @@ class ChannelMagnetImporter:
         deleter: Callable[..., int] = delete_source_records_sync,
         exporter: Callable[..., str] = export_csv_sync,
         record_deleter: Callable[..., int] = delete_records_sync,
+        auto_pusher: Callable[..., dict[int, dict[str, Any]]] = auto_push_subscribed_actors_sync,
         import_lock: asyncio.Lock | None = None,
         history_db_path: Path | None = None,
     ) -> None:
@@ -71,6 +73,7 @@ class ChannelMagnetImporter:
         self._deleter = deleter
         self._exporter = exporter
         self._record_deleter = record_deleter
+        self._auto_pusher = auto_pusher
         # 文件 hash → 最早的消息 id；None 表示尚未从 MagnetBoard 建立
         self._hash_index: dict[str, int] | None = None
         self._index_lock = asyncio.Lock()
@@ -110,7 +113,16 @@ class ChannelMagnetImporter:
         if self.state.get("chat") is not None or self.state.get("last_message_id"):
             logger.warning("Channel magnet source changed to %s; resetting progress", chat)
         self._history.clear()
-        for key in ("last_message_id", "pending_from", "imported", "history", "history_backfilled", "history_full_backfilled"):
+        for key in (
+            "last_message_id",
+            "pending_from",
+            "imported",
+            "pushed",
+            "last_push",
+            "history",
+            "history_backfilled",
+            "history_full_backfilled",
+        ):
             self.state.pop(key, None)
         self.state["chat"] = chat
         self._hash_index = None
@@ -126,11 +138,14 @@ class ChannelMagnetImporter:
     def snapshot(self) -> dict[str, Any]:
         counts = self._history.counts()
         last = self.state.get("last")
+        last_push = self.state.get("last_push")
         return {
             "imported": int(self.state.get("imported", 0)),
+            "pushed": int(self.state.get("pushed", 0)),
             "last_message_id": int(self.state.get("last_message_id", 0)),
             "scanning": self.scanning,
             "last": dict(last) if isinstance(last, dict) else {},
+            "last_push": dict(last_push) if isinstance(last_push, dict) else {},
             "history_total": counts["all"],
             "history_counts": counts,
             "history_backfilled": bool(self.state.get("history_backfilled", False)),
@@ -147,12 +162,15 @@ class ChannelMagnetImporter:
     ) -> dict[str, Any]:
         result = self._history.query(page=page, page_size=page_size, status=status, query=query)
         last = self.state.get("last")
+        last_push = self.state.get("last_push")
         return {
             **result,
             "imported": int(self.state.get("imported", 0)),
+            "pushed": int(self.state.get("pushed", 0)),
             "last_message_id": int(self.state.get("last_message_id", 0)),
             "scanning": self.scanning,
             "last": dict(last) if isinstance(last, dict) else {},
+            "last_push": dict(last_push) if isinstance(last_push, dict) else {},
             "history_backfilled": bool(self.state.get("history_backfilled", False)),
             "history_full_backfilled": bool(self.state.get("history_full_backfilled", False)),
         }
@@ -251,6 +269,11 @@ class ChannelMagnetImporter:
             summary = _result_text(result)
             self._append_history([_row_history_entry(row, status=entry_status, mode="live", detail=summary)])
             self._set_last("imported", f"#{message_id} {row['code'] or '无番号'} · {summary}")
+            if entry_status == "imported" and self.config.channel_auto_push_subscribed_actors:
+                push_stats = await self._auto_push_rows([row], mode="live")
+                push_note = push_stats.get("summary") or ""
+                if push_note:
+                    self._set_last("imported", f"#{message_id} {row['code'] or '无番号'} · {summary} · {push_note}")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -264,7 +287,15 @@ class ChannelMagnetImporter:
     async def _scan(self, reader: HistoryReader, min_id: int, full: bool, rebuild: bool) -> None:
         label = ("全量重建" if rebuild else "全量提取") if full else "补漏"
         mode = "rebuild" if rebuild else ("full" if full else "catchup")
-        totals = {"imported_records": 0, "skipped_records": 0, "error_records": 0, "duplicate_posts": 0}
+        totals = {
+            "imported_records": 0,
+            "skipped_records": 0,
+            "error_records": 0,
+            "duplicate_posts": 0,
+            "auto_pushed": 0,
+        }
+        # 仅增量补漏（已有历史游标）触发自动推送，排除手动全量提取/重建与首次全新全量补库
+        allow_auto_push = mode == "catchup" and min_id > 0
         scanned = 0
         scanned_max_id = min_id
         pending_before = int(self.state.get("pending_from", 0))
@@ -288,10 +319,10 @@ class ChannelMagnetImporter:
                 if row is not None:
                     batch.append(row)
                 if len(batch) >= self.config.channel_batch_size:
-                    await self._flush(batch, totals, label, mode)
+                    await self._flush(batch, totals, label, mode, allow_auto_push=allow_auto_push)
                     batch = []
             if batch:
-                await self._flush(batch, totals, label, mode)
+                await self._flush(batch, totals, label, mode, allow_auto_push=allow_auto_push)
             current_pending = int(self.state.get("pending_from", 0))
             if current_pending and (current_pending == pending_before or scanned_max_id >= current_pending):
                 self.state.pop("pending_from", None)
@@ -310,12 +341,21 @@ class ChannelMagnetImporter:
             self._scanning = False
             self._set_last("failed", f"{label}失败（已扫描 {scanned} 条）：{str(exc)[:200]}")
 
-    async def _flush(self, batch: list[dict[str, Any]], totals: dict[str, int], label: str, mode: str) -> None:
+    async def _flush(
+        self,
+        batch: list[dict[str, Any]],
+        totals: dict[str, int],
+        label: str,
+        mode: str,
+        *,
+        allow_auto_push: bool = False,
+    ) -> None:
         kept, duplicates, staged = await self._drop_duplicates(batch)
         totals["duplicate_posts"] += len(duplicates)
         dup_owners = {int(row["id"]): owner for row, owner in duplicates}
         kept_status = "imported"
         kept_detail = f"{label}导入成功"
+        batch_imported_count = 0
         if kept:
             try:
                 result = await self._import_rows(kept, f"scan_{kept[0]['id']}_{kept[-1]['id']}")
@@ -329,6 +369,7 @@ class ChannelMagnetImporter:
                 raise
             self._commit_hashes(staged)
             data = _result_data(result)
+            batch_imported_count = int(data.get("imported_records") or 0)
             for key in ("imported_records", "skipped_records", "error_records"):
                 totals[key] += int(data.get(key) or 0)
             kept_status, kept_detail = _batch_import_outcome(data, len(kept), label)
@@ -348,6 +389,14 @@ class ChannelMagnetImporter:
                 )
         self._append_history(entries)
         self._advance(max(int(row["id"]) for row in batch))
+        if (
+            allow_auto_push
+            and kept
+            and batch_imported_count > 0
+            and self.config.channel_auto_push_subscribed_actors
+        ):
+            push_stats = await self._auto_push_rows(kept, mode=mode)
+            totals["auto_pushed"] += int(push_stats.get("pushed") or 0)
         self._set_last("scanning", f"{label}进行中：已到消息 #{batch[-1]['id']} · {_result_text({'data': totals})}")
 
     async def _drop_duplicates(
@@ -538,6 +587,137 @@ class ChannelMagnetImporter:
         except Exception:
             logger.warning("Channel magnet image enrichment failed; importing without images", exc_info=True)
 
+    async def _auto_push_rows(self, rows: list[dict[str, Any]], *, mode: str) -> dict[str, Any]:
+        """对刚新增入库的记录检测 momo 已订阅女演员并自动直推 CD2；任何异常均不阻断入库主流程。"""
+        config = self.config
+        stats: dict[str, Any] = {"pushed": 0, "skipped": 0, "failed": 0, "summary": ""}
+        if not config.channel_auto_push_subscribed_actors or not rows:
+            return stats
+        if not config.api_username or not config.api_password:
+            return stats
+        already_pushed = self._history.pushed_message_ids(int(row["id"]) for row in rows)
+        pending = [
+            row
+            for row in rows
+            if int(row["id"]) not in already_pushed and str(row.get("code") or "").strip()
+        ]
+        if not pending:
+            return stats
+
+        upgrade_hints = [
+            item
+            for item in (config.channel_forum_type, config.channel_forum_id, config.channel_source_site)
+            if str(item or "").strip()
+        ]
+        try:
+            results = await asyncio.to_thread(
+                self._auto_pusher,
+                config.api_base_url,
+                config.api_username,
+                config.api_password,
+                pending,
+                source_site=config.channel_source_site,
+                upgrade_badge_hints=upgrade_hints,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Channel subscribed-actor auto push failed (%s): %s", mode, exc, exc_info=True)
+            err_msg = f"订阅自动推送检查失败：{str(exc)[:160]}"
+            self._history.update_push_results(
+                {int(row["id"]): {"push_status": "failed", "push_actors": "", "push_detail": err_msg} for row in pending}
+            )
+            stats["failed"] = len(pending)
+            stats["summary"] = err_msg
+            self.state["last_push"] = {
+                "status": "failed",
+                "detail": err_msg,
+                "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            self._save_state()
+            return stats
+
+        if not isinstance(results, dict):
+            return stats
+
+        history_updates: dict[int, dict[str, str]] = {}
+        pushed_notes: list[str] = []
+        last_push_entry: dict[str, Any] | None = None
+
+        for row in pending:
+            msg_id = int(row["id"])
+            info = results.get(msg_id)
+            if not isinstance(info, dict):
+                continue
+            push_status = str(info.get("status") or "").strip()
+            actors = [str(a).strip() for a in (info.get("actor_names") or []) if str(a or "").strip()]
+            actors_text = "、".join(actors)
+            reason = str(info.get("reason") or "").strip()
+            code = str(row.get("code") or "").strip()
+
+            if push_status == "pushed":
+                stats["pushed"] += 1
+                history_updates[msg_id] = {
+                    "push_status": "pushed",
+                    "push_actors": actors_text,
+                    "push_detail": reason or "已自动推送到 CD2",
+                }
+                note = f"命中「{actors_text}」，{reason}" if actors_text else (reason or "已推 CD2")
+                pushed_notes.append(note)
+                last_push_entry = {
+                    "status": "pushed",
+                    "code": code,
+                    "actors": actors_text,
+                    "detail": f"#{msg_id} {code} · {note}".strip(),
+                    "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                }
+                logger.info("Channel subscribed-actor auto pushed #%s %s (%s): %s", msg_id, code, actors_text, reason)
+            elif push_status == "skipped" and actors:
+                stats["skipped"] += 1
+                history_updates[msg_id] = {
+                    "push_status": "skipped",
+                    "push_actors": actors_text,
+                    "push_detail": reason or "已跳过自动推送",
+                }
+                if len(pending) == 1:
+                    pushed_notes.append(f"命中「{actors_text}」，{reason or '已跳过'}")
+                logger.info("Channel subscribed-actor auto push skipped #%s %s (%s): %s", msg_id, code, actors_text, reason)
+            elif push_status == "failed":
+                stats["failed"] += 1
+                history_updates[msg_id] = {
+                    "push_status": "failed",
+                    "push_actors": actors_text,
+                    "push_detail": reason or "推送 CD2 失败",
+                }
+                note = f"命中「{actors_text}」，{reason}" if actors_text else (reason or "推送 CD2 失败")
+                if len(pending) == 1:
+                    pushed_notes.append(note)
+                last_push_entry = {
+                    "status": "failed",
+                    "code": code,
+                    "actors": actors_text,
+                    "detail": f"#{msg_id} {code} · {note}".strip(),
+                    "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                }
+                logger.warning("Channel subscribed-actor auto push failed #%s %s (%s): %s", msg_id, code, actors_text, reason)
+
+        if history_updates:
+            self._history.update_push_results(history_updates)
+        if stats["pushed"] > 0:
+            self.state["pushed"] = int(self.state.get("pushed", 0)) + stats["pushed"]
+        if last_push_entry is not None:
+            self.state["last_push"] = last_push_entry
+        if history_updates or stats["pushed"] > 0 or last_push_entry is not None:
+            self._save_state()
+
+        if len(pending) == 1 and pushed_notes:
+            stats["summary"] = pushed_notes[0]
+        elif stats["pushed"] > 0:
+            stats["summary"] = f"订阅自动推送 {stats['pushed']} 部"
+        elif stats["failed"] > 0:
+            stats["summary"] = f"订阅推送失败 {stats['failed']} 部"
+        return stats
+
     def _advance(self, message_id: int) -> None:
         if message_id > int(self.state.get("last_message_id", 0)):
             self.state["last_message_id"] = message_id
@@ -557,7 +737,12 @@ def _result_text(payload: dict[str, Any]) -> str:
     data = _result_data(payload)
     text = f"新增 {int(data.get('imported_records') or 0)} · 跳过 {int(data.get('skipped_records') or 0)} · 错误 {int(data.get('error_records') or 0)}"
     duplicates = int(data.get("duplicate_posts") or 0)
-    return f"{text} · 重复帖 {duplicates}" if duplicates else text
+    if duplicates:
+        text = f"{text} · 重复帖 {duplicates}"
+    auto_pushed = int(data.get("auto_pushed") or 0)
+    if auto_pushed:
+        text = f"{text} · 订阅推送 {auto_pushed}"
+    return text
 
 
 def _single_import_status(data: dict[str, Any]) -> str:

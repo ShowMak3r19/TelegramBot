@@ -6970,6 +6970,28 @@ svg.ui-badge-svg .ico-line {
   border-color: var(--accent-border);
 }
 
+.magnet-history-chip.ok {
+  color: var(--emerald);
+  background: var(--emerald-soft);
+  border-color: var(--emerald-border);
+}
+
+.magnet-history-chip.warn {
+  color: var(--amber);
+  background: var(--amber-soft);
+  border-color: var(--amber-border);
+}
+
+.magnet-history-chip.err {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+}
+
+.magnet-history-push-detail.is-ok {
+  color: var(--emerald);
+}
+
 .magnet-channel-actions {
   display: flex;
   align-items: center;

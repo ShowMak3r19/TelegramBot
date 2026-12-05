@@ -269,6 +269,8 @@ class MagnetImportConfig:
     channel_forum_type: str = ""
     channel_batch_size: int = 500
     channel_enrich_images: bool = True
+    # 频道新帖/补漏入库后，检测是否命中 momo 已订阅女演员并直推本条资源到 CD2
+    channel_auto_push_subscribed_actors: bool = False
     # 每周增量导出频道记录为 CSV 发到群；weekday 0=周一 … 4=周五，时间按北京时间
     channel_export_enabled: bool = False
     channel_export_chat: str = ""
@@ -1029,6 +1031,9 @@ def magnet_import_config_from_dict(data: Any) -> MagnetImportConfig:
         channel_forum_type=str(data.get("channel_forum_type") or defaults.channel_forum_type).strip()[:20],
         channel_batch_size=_int("channel_batch_size", 10, 5000),
         channel_enrich_images=bool(data.get("channel_enrich_images", defaults.channel_enrich_images)),
+        channel_auto_push_subscribed_actors=bool(
+            data.get("channel_auto_push_subscribed_actors", defaults.channel_auto_push_subscribed_actors)
+        ),
         channel_export_enabled=bool(data.get("channel_export_enabled", defaults.channel_export_enabled)),
         channel_export_chat=str(data.get("channel_export_chat") or defaults.channel_export_chat).strip(),
         channel_export_weekday=_int("channel_export_weekday", 0, 6),

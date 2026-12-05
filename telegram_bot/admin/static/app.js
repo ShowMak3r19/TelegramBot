@@ -759,7 +759,7 @@ function renderDashboardKpis(data) {
   renderTelegramAccountRuntime(tg);
   window.uiStudio?.onSettingsUpdated?.(tg.monitored_groups || []);
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.4.5";
+    const versionText = project.version ? `v${project.version}` : "v1.4.6";
     const versionTextEl = document.getElementById("topbarVersionText");
     if (versionTextEl) {
       versionTextEl.textContent = versionText;
@@ -1986,6 +1986,9 @@ function fillMagnetImportSettings(module, notice = "") {
   setFormValue(form, "channel_forum_type", config.channel_forum_type || "");
   setFormValue(form, "channel_batch_size", config.channel_batch_size ?? 500);
   form.elements.channel_enrich_images.checked = config.channel_enrich_images !== false;
+  if (form.elements.channel_auto_push_subscribed_actors) {
+    form.elements.channel_auto_push_subscribed_actors.checked = Boolean(config.channel_auto_push_subscribed_actors);
+  }
   form.elements.channel_export_enabled.checked = Boolean(config.channel_export_enabled);
   setFormValue(form, "channel_export_chat", config.channel_export_chat || "");
   setFormValue(form, "channel_export_weekday", String(config.channel_export_weekday ?? 4));
@@ -2010,6 +2013,14 @@ function fillMagnetImportSettings(module, notice = "") {
     : "暂无导入记录";
   const channel = metrics.channel || {};
   document.getElementById("magnetChannelCount").textContent = `频道累计新增 ${channel.imported || 0} 条`;
+  const pushCountEl = document.getElementById("magnetChannelPushCount");
+  if (pushCountEl) {
+    const pushCount = Number(channel.pushed || 0);
+    pushCountEl.textContent = config.channel_auto_push_subscribed_actors
+      ? `订阅自动推送 ${pushCount} 部`
+      : `订阅自动推送已关闭（累计 ${pushCount}）`;
+    pushCountEl.className = `tag${config.channel_auto_push_subscribed_actors ? " enabled" : ""}`;
+  }
   document.getElementById("magnetChannelCursor").textContent = `已处理到消息 #${channel.last_message_id || 0}`;
   const scanButton = document.getElementById("magnetChannelFullScan");
   scanButton.disabled = Boolean(channel.scanning) || !module.enabled || !config.channel_enabled;
@@ -2049,7 +2060,8 @@ function fillMagnetImportSettings(module, notice = "") {
     const prev = magnetChannelHistoryState.data;
     const totalChanged = prev && Number(channel.history_total ?? -1) !== Number(prev.total ?? -1);
     const cursorChanged = prev && Number(channel.last_message_id ?? -1) !== Number(prev.last_message_id ?? -1);
-    if ((totalChanged || cursorChanged) && !magnetChannelHistoryState.loading && !magnetChannelHistoryState.syncing) {
+    const pushedChanged = prev && Number(channel.pushed ?? -1) !== Number(prev.pushed ?? -1);
+    if ((totalChanged || cursorChanged || pushedChanged) && !magnetChannelHistoryState.loading && !magnetChannelHistoryState.syncing) {
       void fetchMagnetChannelHistoryPage({ silent: true, scrollTop: false });
     } else {
       renderMagnetChannelHistoryList();
@@ -2083,6 +2095,7 @@ function collectMagnetImportSettings() {
     channel_forum_type: form.elements.channel_forum_type.value.trim(),
     channel_batch_size: Number(form.elements.channel_batch_size.value || 500),
     channel_enrich_images: form.elements.channel_enrich_images.checked,
+    channel_auto_push_subscribed_actors: Boolean(form.elements.channel_auto_push_subscribed_actors?.checked),
     channel_export_enabled: form.elements.channel_export_enabled.checked,
     channel_export_chat: form.elements.channel_export_chat.value.trim(),
     channel_export_weekday: Number(form.elements.channel_export_weekday.value || 4),
@@ -2605,6 +2618,7 @@ function renderMagnetChannelHistoryList() {
   const lastMessageId = Number(channel.last_message_id ?? pageData?.last_message_id ?? 0);
 
   const okCount = Number(counts.imported || 0);
+  const pushedCount = Number(counts.pushed || 0);
   const skipCount = Number(counts.skipped || 0);
   const failCount = Number(counts.failed || 0);
   const q = magnetChannelHistoryState.query.trim();
@@ -2614,6 +2628,7 @@ function renderMagnetChannelHistoryList() {
     <span class="tag">已处理到 #${lastMessageId}</span>
     <span class="tag">全量记录 ${totalCount} 条</span>
     ${okCount ? `<span class="tag">成功 ${okCount}</span>` : ""}
+    ${pushedCount ? `<span class="tag enabled">已推 CD2 ${pushedCount}</span>` : ""}
     ${skipCount ? `<span class="tag">跳过 ${skipCount}</span>` : ""}
     ${failCount ? `<span class="tag disabled">失败 ${failCount}</span>` : ""}
     ${q || magnetChannelHistoryState.status !== "all" ? `<span class="tag">匹配 ${filteredTotal} 条</span>` : ""}
@@ -2685,6 +2700,19 @@ function renderMagnetChannelHistoryList() {
       const modeLabel = MAGNET_CHANNEL_MODE_LABELS[item.mode] || "频道监控";
       const sizeText = String(item.size || "").trim();
       const detail = String(item.detail || "").trim();
+      const pushStatus = String(item.push_status || "").trim();
+      const pushActors = String(item.push_actors || "").trim();
+      const pushDetail = String(item.push_detail || "").trim();
+      let pushChipHtml = "";
+      if (pushStatus === "pushed") {
+        const label = pushActors ? `已推 CD2 · ${pushActors}` : "已推 CD2";
+        pushChipHtml = `<span class="magnet-history-chip ok">${escapeHtml(label)}</span>`;
+      } else if (pushStatus === "skipped" && pushActors) {
+        pushChipHtml = `<span class="magnet-history-chip warn">${escapeHtml(`订阅跳过 · ${pushActors}`)}</span>`;
+      } else if (pushStatus === "failed") {
+        const label = pushActors ? `推 CD2 失败 · ${pushActors}` : "推 CD2 失败";
+        pushChipHtml = `<span class="magnet-history-chip err">${escapeHtml(label)}</span>`;
+      }
       const momoUrl = buildMomoMovieSearchUrl(config, item);
       const tgUrl = normalizeSafeHttpUrl(item.url);
       const clickableAttrs = momoUrl
@@ -2725,8 +2753,10 @@ function renderMagnetChannelHistoryList() {
             ${msgId ? `<span class="magnet-history-chip mono">${escapeHtml(msgId)}</span>` : ""}
             ${sizeText ? `<span class="magnet-history-chip mono">${escapeHtml(sizeText)}</span>` : ""}
             ${item.is_uncensored ? `<span class="magnet-history-chip accent">无码破解</span>` : ""}
+            ${pushChipHtml}
           </div>
           ${detail ? `<p class="magnet-history-detail ${tone === "err" ? "is-error" : ""}">${escapeHtml(detail)}</p>` : ""}
+          ${pushDetail ? `<p class="magnet-history-detail magnet-history-push-detail${pushStatus === "failed" ? " is-error" : pushStatus === "pushed" ? " is-ok" : ""}">${escapeHtml(pushDetail)}</p>` : ""}
           ${actionsHtml}
         </article>
       `;
@@ -3046,7 +3076,7 @@ function renderTopbarVersionUpdateIndicator() {
 
   const project = state.status?.project || {};
   const update = state.imageUpdate || changelogState.data?.update || null;
-  const versionText = project.version ? `v${project.version}` : "v1.4.5";
+  const versionText = project.version ? `v${project.version}` : "v1.4.6";
   const hasUpdate = Boolean(update?.update_available && update?.latest_tag);
 
   topbarVersion.classList.toggle("has-update", hasUpdate);
@@ -3247,9 +3277,9 @@ function renderChangelogDialog() {
 
   const data = changelogState.data;
   const update = state.imageUpdate || data?.update || null;
-  const fallbackVersion = String(state.status?.project?.version || "1.4.5").replace(/^v/i, "");
+  const fallbackVersion = String(state.status?.project?.version || "1.4.6").replace(/^v/i, "");
   const currentVersion = String(data?.current_version || fallbackVersion).replace(/^v/i, "");
-  const currentTag = currentVersion ? `v${currentVersion}` : "v1.4.5";
+  const currentTag = currentVersion ? `v${currentVersion}` : "v1.4.6";
   if (badgeEl) badgeEl.textContent = `当前 ${currentTag}`;
   if (subtitleEl && data?.intro) subtitleEl.textContent = data.intro;
   if (refreshBtn) {

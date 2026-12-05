@@ -1,6 +1,6 @@
 {
   "project_name": "Telebot",
-  "version": "1.4.5",
+  "version": "1.4.6",
   "admin": {
     "host": "127.0.0.1",
     "port": 8088,
@@ -393,6 +393,7 @@
     "channel_forum_type": "",
     "channel_batch_size": 500,
     "channel_enrich_images": true,
+    "channel_auto_push_subscribed_actors": false,
     "channel_export_enabled": false,
     "channel_export_chat": "",
     "channel_export_weekday": 4,

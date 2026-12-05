@@ -14,6 +14,7 @@ from typing import Any, Callable
 from telegram_bot.config import MagnetImportConfig, magnet_import_config_from_dict
 from telegram_bot.shared.contracts import HandlerResult
 from telegram_bot.shared.magnetboard_api import (
+    auto_push_subscribed_actors_sync,
     delete_records_sync,
     delete_source_records_sync,
     enrich_images_sync,
@@ -61,6 +62,7 @@ class MagnetImportModule:
         exporter: Callable[..., str] = export_csv_sync,
         deleter: Callable[..., int] = delete_source_records_sync,
         record_deleter: Callable[..., int] = delete_records_sync,
+        auto_pusher: Callable[..., dict[int, dict[str, Any]]] = auto_push_subscribed_actors_sync,
         avdb_overrides: dict[str, Any] | None = None,
         sleep: Callable[[float], Any] = asyncio.sleep,
     ) -> None:
@@ -85,6 +87,7 @@ class MagnetImportModule:
             deleter=deleter,
             exporter=exporter,
             record_deleter=record_deleter,
+            auto_pusher=auto_pusher,
             import_lock=self._lock,
             history_db_path=self._channel_history_db_path(),
         )

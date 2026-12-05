@@ -61,10 +61,20 @@ def fake_enricher(base_url, username, password, rows, *, exclude_source):
 
 
 def make_module(
-    tmp_path: Path, importer, enricher=fake_enricher, exporter=None, deleter=None, record_deleter=None, **overrides
+    tmp_path: Path,
+    importer,
+    enricher=fake_enricher,
+    exporter=None,
+    deleter=None,
+    record_deleter=None,
+    auto_pusher=None,
+    **overrides,
 ) -> MagnetImportModule:
     defaults = {"api_password": "secret", "channel_enabled": True, "channel_chat": CHANNEL, "channel_url_prefix": "https://t.me/example_channel", "channel_source_site": "sample", "channel_forum_id": "ExampleForum", "channel_forum_type": "ExampleForum", "channel_export_chat": "-1000000000002", "channel_export_source_site": "sample"}
     config = MagnetImportConfig(**{**defaults, **overrides})
+    kwargs = {}
+    if auto_pusher is not None:
+        kwargs["auto_pusher"] = auto_pusher
     return MagnetImportModule(
         ModuleCard("magnet_import", "magnet", "", "automation", enabled=True),
         config,
@@ -74,6 +84,7 @@ def make_module(
         exporter=exporter or (lambda *args, **kwargs: ""),
         deleter=deleter or (lambda *args, **kwargs: 0),
         record_deleter=record_deleter or (lambda *args, **kwargs: 0),
+        **kwargs,
     )
 
 
@@ -608,7 +619,7 @@ def test_channel_history_records_live_imported_skipped_and_failed(tmp_path: Path
     channel_metrics = module.card.metrics["channel"]
     assert "history" not in channel_metrics
     assert channel_metrics["history_total"] == 3
-    assert channel_metrics["history_counts"] == {"all": 3, "imported": 1, "skipped": 1, "failed": 1}
+    assert channel_metrics["history_counts"] == {"all": 3, "imported": 1, "skipped": 1, "failed": 1, "pushed": 0}
 
     page = module.query_channel_history(page=1, page_size=20)
     history = page["items"]
@@ -644,7 +655,7 @@ def test_channel_history_records_full_catchup_and_supports_pagination(tmp_path: 
     channel_metrics = module.card.metrics["channel"]
     assert "history" not in channel_metrics
     assert channel_metrics["history_total"] == 251
-    assert channel_metrics["history_counts"] == {"all": 251, "imported": 250, "skipped": 1, "failed": 0}
+    assert channel_metrics["history_counts"] == {"all": 251, "imported": 250, "skipped": 1, "failed": 0, "pushed": 0}
 
     p1 = module.query_channel_history(page=1, page_size=50)
     assert p1["page"] == 1
@@ -872,3 +883,418 @@ def test_admin_channel_history_http_endpoint_pagination_and_validation(tmp_path:
             assert exc.code == 400
     finally:
         server.stop()
+
+
+def test_config_parsing_for_auto_push_subscribed_actors() -> None:
+    assert MagnetImportConfig().channel_auto_push_subscribed_actors is False
+    assert magnet_import_config_from_dict({}).channel_auto_push_subscribed_actors is False
+    assert magnet_import_config_from_dict({"channel_auto_push_subscribed_actors": True}).channel_auto_push_subscribed_actors is True
+
+
+def test_live_and_catchup_auto_push_trigger_rules_and_history_filter(tmp_path: Path) -> None:
+    calls: list[tuple[list[int], str, list[str]]] = []
+
+    def fake_auto_pusher(base_url, username, password, rows, *, source_site, upgrade_badge_hints=()):
+        calls.append(([int(r["id"]) for r in rows], source_site, list(upgrade_badge_hints)))
+        out = {}
+        for r in rows:
+            mid = int(r["id"])
+            if mid == 101:
+                out[mid] = {
+                    "status": "pushed",
+                    "actor_names": ["井上もも"],
+                    "reason": "已推 CD2 → BM订阅（升级替换有码版），已标记订阅已推",
+                }
+            elif mid == 102:
+                out[mid] = {
+                    "status": "skipped",
+                    "actor_names": ["河北彩花"],
+                    "reason": "Emby 已有同来源版本，跳过重复推送",
+                }
+            elif mid == 103:
+                out[mid] = {
+                    "status": "not_matched",
+                    "actor_names": [],
+                    "reason": "未命中已订阅女演员",
+                }
+            else:
+                out[mid] = {
+                    "status": "pushed",
+                    "actor_names": ["桃乃木香奈"],
+                    "reason": "已推 CD2 → BM订阅，已标记订阅已推",
+                }
+        return out
+
+    # 1. 开关关闭时不触发自动推送
+    importer_off = CsvImporter()
+    mod_off = make_module(tmp_path / "off", importer_off, auto_pusher=fake_auto_pusher, channel_auto_push_subscribed_actors=False)
+
+    async def run_off():
+        await mod_off.handle_message(SimpleNamespace(message=make_message(101), chat_id=int(CHANNEL)))
+        await mod_off.wait_idle()
+
+    asyncio.run(run_off())
+    assert calls == []
+    assert mod_off.card.metrics["channel"]["pushed"] == 0
+
+    # 2. 开关开启时：live 新增触发；跳过不触发；catchup (min_id > 0) 触发；full / rebuild / 首次 min_id=0 不触发
+    importer_on = CsvImporter()
+    mod = make_module(tmp_path / "on", importer_on, auto_pusher=fake_auto_pusher, channel_auto_push_subscribed_actors=True)
+
+    async def run_live():
+        for mid in (101, 102, 103):
+            await mod.handle_message(SimpleNamespace(message=make_message(mid), chat_id=int(CHANNEL)))
+        await mod.wait_idle()
+
+    asyncio.run(run_live())
+    assert len(calls) == 3
+    assert mod.card.metrics["channel"]["pushed"] == 1
+    assert mod.card.metrics["channel"]["history_counts"]["pushed"] == 1
+
+    pushed_only = mod.query_channel_history(status="pushed")
+    assert pushed_only["filtered_total"] == 1
+    assert pushed_only["items"][0]["message_id"] == 101
+    assert pushed_only["items"][0]["push_status"] == "pushed"
+    assert pushed_only["items"][0]["push_actors"] == "井上もも"
+
+    by_actor = mod.query_channel_history(query="河北彩花")
+    assert by_actor["filtered_total"] == 1
+    assert by_actor["items"][0]["message_id"] == 102
+    assert by_actor["items"][0]["push_status"] == "skipped"
+
+    unmatched = mod.query_channel_history(query="#103")
+    assert unmatched["items"][0]["push_status"] == ""
+
+    # catchup (已有 last_message_id=103 > 0) 触发自动推送
+    calls.clear()
+    mod.set_history_reader(history_of([make_message(104)]))
+
+    async def run_catchup():
+        await mod.start()
+        await mod.wait_idle()
+        await mod.stop()
+
+    asyncio.run(run_catchup())
+    assert [c[0] for c in calls] == [[104]]
+    assert mod.card.metrics["channel"]["pushed"] == 2
+
+    # 手动全量提取 full 与全量重建 rebuild 均不触发自动推送
+    calls.clear()
+    mod.set_history_reader(history_of([make_message(105)]))
+
+    async def run_full_and_rebuild():
+        await mod.start()
+        await mod.wait_idle()
+        calls.clear()
+        assert mod.request_channel_scan(full=True, rebuild=False) is True
+        await mod.wait_idle()
+        assert mod.request_channel_scan(full=True, rebuild=True) is True
+        await mod.wait_idle()
+        await mod.stop()
+
+    asyncio.run(run_full_and_rebuild())
+    assert calls == []
+
+    # 首次启动 min_id == 0（尚无历史游标）不触发自动推送，防止首次建库轰炸 CD2
+    calls.clear()
+    fresh = make_module(tmp_path / "fresh", CsvImporter(), auto_pusher=fake_auto_pusher, channel_auto_push_subscribed_actors=True)
+    fresh.set_history_reader(history_of([make_message(1), make_message(2)]))
+
+    async def run_fresh():
+        await fresh.start()
+        await fresh.wait_idle()
+        await fresh.stop()
+
+    asyncio.run(run_fresh())
+    assert calls == []
+
+
+def test_auto_push_failure_does_not_break_channel_import(tmp_path: Path) -> None:
+    def broken_auto_pusher(*args, **kwargs):
+        raise RuntimeError("momo temporary timeout")
+
+    mod = make_module(
+        tmp_path,
+        CsvImporter(),
+        auto_pusher=broken_auto_pusher,
+        channel_auto_push_subscribed_actors=True,
+    )
+
+    async def run():
+        await mod.handle_message(SimpleNamespace(message=make_message(201), chat_id=int(CHANNEL)))
+        await mod.wait_idle()
+
+    asyncio.run(run())
+    assert mod.card.metrics["channel"]["imported"] == 1
+    assert mod.card.metrics["channel"]["last_message_id"] == 201
+    assert mod.card.metrics["channel"]["last"]["status"] == "imported"
+    items = mod.query_channel_history()["items"]
+    assert items[0]["status"] == "imported"
+    assert items[0]["push_status"] == "failed"
+    assert "momo temporary timeout" in items[0]["push_detail"]
+
+
+def test_channel_history_sqlite_auto_migrates_legacy_schema(tmp_path: Path) -> None:
+    import sqlite3
+    from telegram_bot.persistence.magnet_channel_history import ChannelHistoryStore
+
+    db_path = tmp_path / "legacy_channel_history.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE channel_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            at TEXT NOT NULL DEFAULT '',
+            message_id INTEGER NOT NULL DEFAULT 0,
+            code TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL DEFAULT '',
+            size TEXT NOT NULL DEFAULT '',
+            is_uncensored INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT '',
+            mode TEXT NOT NULL DEFAULT '',
+            url TEXT NOT NULL DEFAULT '',
+            detail TEXT NOT NULL DEFAULT ''
+        );
+        INSERT INTO channel_history (at, message_id, code, title, size, is_uncensored, status, mode, url, detail)
+        VALUES ('2026-12-01 00:00:00', 88, 'MIDE-307', '旧记录', '5.00 GB', 1, 'imported', 'live', 'https://t.me/example/88', '新增 1');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = ChannelHistoryStore(db_path)
+    assert store.counts() == {"all": 1, "imported": 1, "skipped": 0, "failed": 0, "pushed": 0}
+    updated = store.update_push_results(
+        {88: {"push_status": "pushed", "push_actors": "井上もも", "push_detail": "已推 CD2 → BM订阅"}}
+    )
+    assert updated == 1
+    assert store.counts()["pushed"] == 1
+    assert store.pushed_message_ids([88, 89]) == {88}
+    res = store.query(status="pushed")
+    assert res["filtered_total"] == 1
+    assert res["items"][0]["push_actors"] == "井上もも"
+
+
+def test_auto_push_subscribed_actors_sync_protocol_and_filters(monkeypatch) -> None:
+    import httpx
+    from telegram_bot.shared.magnetboard_api import auto_push_subscribed_actors_sync
+
+    pushed_requests: list[dict] = []
+    marked_requests: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        params = dict(request.url.params)
+        if path == "/api/auth/login":
+            return httpx.Response(200, json={"success": True, "access_token": "tok"})
+        if path == "/api/javdb/subscriptions":
+            page = int(params.get("page", "1"))
+            if page == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "success": True,
+                        "page": 1,
+                        "total_pages": 2,
+                        "subscriptions": [
+                            {"id": 422, "actor_id": "0R1n3", "actor_name": "井上もも", "enabled": True, "auto_push": True},
+                            {"id": 423, "actor_id": "OFF1", "actor_name": "暂停女优", "enabled": True, "auto_push": False},
+                        ],
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "page": 2,
+                    "total_pages": 2,
+                    "subscriptions": [
+                        {"id": 2, "actor_id": "EvkJ", "actor_name": "河北彩花", "enabled": True, "auto_push": True},
+                    ],
+                },
+            )
+        if path == "/api/javdb/subscription-config":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "config": {
+                        "blacklist_code_keywords": ["RD", "IDBD"],
+                        "blacklist_title_keywords": ["VR"],
+                        "blacklist_tag_names": ["拳交"],
+                        "blacklist_actor_names": ["黑名单演员"],
+                    },
+                },
+            )
+        if path == "/api/javdb/search/movies":
+            kw = params.get("keyword", "").upper()
+            catalog = {
+                "MIRD-100": [{"id": "m100", "number": "MIRD-100", "title": "OVER THE TOP", "in_emby": True, "emby_badges": []}],
+                "SONE-200": [{"id": "m200", "number": "SONE-200", "title": "已有破解版", "in_emby": True, "emby_badges": [{"label": "SampleCrack"}]}],
+                "SONE-300": [{"id": "m300", "number": "SONE-300", "title": "已下载记录", "in_emby": False, "emby_badges": []}],
+                "SONE-400": [{"id": "m400", "number": "SONE-400", "title": "含黑名单标签", "in_emby": False, "emby_badges": []}],
+                "SONE-500": [{"id": "m500", "number": "SONE-500", "title": "未启用自动推送", "in_emby": False, "emby_badges": []}],
+            }
+            return httpx.Response(200, json={"success": True, "data": {"movies": catalog.get(kw, [])}})
+        if path.startswith("/api/javdb/movies/"):
+            mid = path.rsplit("/", 1)[-1]
+            details = {
+                "m100": {
+                    "id": "m100",
+                    "number": "MIRD-100",
+                    "title": "OVER THE TOP",
+                    "cover_url": "https://img/m100.jpg",
+                    "actors": [{"id": "0R1n3", "name": "井上もも"}],
+                    "tags": [{"id": "1", "name": "美少女"}],
+                    "in_emby": True,
+                    "emby_badges": [],
+                },
+                "m200": {
+                    "id": "m200",
+                    "number": "SONE-200",
+                    "title": "已有破解版",
+                    "actors": [{"id": "EvkJ", "name": "河北彩伽"}],
+                    "tags": [],
+                    "in_emby": True,
+                    "emby_badges": [{"label": "SampleCrack"}],
+                },
+                "m300": {
+                    "id": "m300",
+                    "number": "SONE-300",
+                    "title": "已下载记录",
+                    "actors": [{"id": "0R1n3", "name": "井上もも"}],
+                    "tags": [],
+                    "in_emby": False,
+                    "emby_badges": [],
+                },
+                "m400": {
+                    "id": "m400",
+                    "number": "SONE-400",
+                    "title": "含黑名单标签",
+                    "actors": [{"id": "0R1n3", "name": "井上もも"}],
+                    "tags": [{"id": "9", "name": "拳交"}],
+                    "in_emby": False,
+                    "emby_badges": [],
+                },
+                "m500": {
+                    "id": "m500",
+                    "number": "SONE-500",
+                    "title": "未启用自动推送",
+                    "actors": [{"id": "OFF1", "name": "暂停女优"}],
+                    "tags": [],
+                    "in_emby": False,
+                    "emby_badges": [],
+                },
+            }
+            return httpx.Response(200, json={"success": True, "data": {"movie": details[mid]}})
+        if path == "/api/magnets":
+            q = params.get("q", "").upper()
+            records = {
+                "MIRD-100": [
+                    {
+                        "id": 9001,
+                        "code": "MIRD-100",
+                        "source_site": "sample",
+                        "url": "https://t.me/example/1",
+                        "magnet_hash": "aaa1",
+                        "magnets": ["ed2k://|file|MIRD-100.mp4|1000|AAA1|/"],
+                        "is_downloaded": False,
+                        "in_emby": True,
+                        "emby_badges": [],
+                    }
+                ],
+                "SONE-200": [
+                    {
+                        "id": 9002,
+                        "code": "SONE-200",
+                        "source_site": "sample",
+                        "url": "https://t.me/example/2",
+                        "magnet_hash": "aaa2",
+                        "magnets": ["ed2k://|file|SONE-200.mp4|1000|AAA2|/"],
+                        "is_downloaded": False,
+                        "in_emby": True,
+                        "emby_badges": [{"label": "SampleCrack"}],
+                    }
+                ],
+                "SONE-300": [
+                    {
+                        "id": 9003,
+                        "code": "SONE-300",
+                        "source_site": "sample",
+                        "url": "https://t.me/example/3",
+                        "magnet_hash": "aaa3",
+                        "magnets": ["ed2k://|file|SONE-300.mp4|1000|AAA3|/"],
+                        "is_downloaded": True,
+                        "in_emby": False,
+                        "emby_badges": [],
+                    }
+                ],
+            }
+            return httpx.Response(200, json={"success": True, "data": {"data": records.get(q, [])}})
+        if path == "/api/downloader/push-magnet-to-clouddrive":
+            body = json.loads(request.content.decode("utf-8"))
+            pushed_requests.append(body)
+            return httpx.Response(200, json={"success": True, "data": {"save_path": "/115open/更新媒体库/BM订阅/2026-12-05"}})
+        if path == "/api/javdb/subscriptions/mark-pushed":
+            body = json.loads(request.content.decode("utf-8"))
+            marked_requests.append(body)
+            return httpx.Response(200, json={"success": True})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    real_client = httpx.Client
+
+    def fake_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", fake_client)
+
+    rows = [
+        # MIRD-100：不被 RD 黑名单误伤，OVER 不被 VR 黑名单误伤；Emby 仅有有码版 -> 升级直推 CD2 + mark-pushed
+        {"id": 1, "code": "MIRD-100", "title": "OVER THE TOP", "url": "https://t.me/example/1", "magnet_hash": "aaa1", "magnets": ["ed2k://|file|MIRD-100.mp4|1000|AAA1|/"], "forum_name": "SampleCrack"},
+        # SONE-200：命中河北彩花（改名河北彩伽靠 actor_id 精准命中），但 Emby 已有 SampleCrack -> 跳过
+        {"id": 2, "code": "SONE-200", "title": "已有破解版", "url": "https://t.me/example/2", "magnet_hash": "aaa2", "magnets": ["ed2k://|file|SONE-200.mp4|1000|AAA2|/"], "forum_name": "SampleCrack"},
+        # SONE-300：本条资源在 momo 中已下载 -> 跳过
+        {"id": 3, "code": "SONE-300", "title": "已下载记录", "url": "https://t.me/example/3", "magnet_hash": "aaa3", "magnets": ["ed2k://|file|SONE-300.mp4|1000|AAA3|/"], "forum_name": "SampleCrack"},
+        # SONE-400：命中黑名单标签「拳交」-> 跳过
+        {"id": 4, "code": "SONE-400", "title": "含黑名单标签", "url": "https://t.me/example/4", "magnet_hash": "aaa4", "magnets": ["ed2k://|file|SONE-400.mp4|1000|AAA4|/"], "forum_name": "SampleCrack"},
+        # SONE-500：演员订阅关闭了 auto_push -> 未命中
+        {"id": 5, "code": "SONE-500", "title": "未启用自动推送", "url": "https://t.me/example/5", "magnet_hash": "aaa5", "magnets": ["ed2k://|file|SONE-500.mp4|1000|AAA5|/"], "forum_name": "SampleCrack"},
+        # RD-001：精确命中番号前缀黑名单 RD -> 跳过
+        {"id": 6, "code": "RD-001", "title": "黑名单番号", "url": "https://t.me/example/6", "magnet_hash": "aaa6", "magnets": ["ed2k://|file|RD-001.mp4|1000|AAA6|/"], "forum_name": "SampleCrack"},
+        # ABC-999：【VR】标题命中黑名单 VR -> 跳过
+        {"id": 7, "code": "ABC-999", "title": "【VR】立体体验", "url": "https://t.me/example/7", "magnet_hash": "aaa7", "magnets": ["ed2k://|file|ABC-999.mp4|1000|AAA7|/"], "forum_name": "SampleCrack"},
+    ]
+
+    res = auto_push_subscribed_actors_sync(
+        "http://127.0.0.1:8022",
+        "admin",
+        "secret",
+        rows,
+        source_site="sample",
+        upgrade_badge_hints=("SampleCrack", "sample"),
+        request_delay=0.0,
+    )
+
+    assert res[1]["status"] == "pushed"
+    assert res[1]["actor_names"] == ["井上もも"]
+    assert res[1]["mark_pushed_ok"] is True
+    assert "升级替换有码版" in res[1]["reason"]
+
+    assert len(pushed_requests) == 1
+    assert pushed_requests[0]["magnet_id"] == 9001
+    assert pushed_requests[0]["magnet_url"] == "ed2k://|file|MIRD-100.mp4|1000|AAA1|/"
+    assert "custom_path" not in pushed_requests[0]
+    assert "skip_notify" not in pushed_requests[0]
+
+    assert len(marked_requests) == 1
+    assert marked_requests[0]["movie_id"] == "m100"
+    assert marked_requests[0]["movie_code"] == "MIRD-100"
+    assert marked_requests[0]["subscription_id"] == 422
+
+    assert res[2]["status"] == "skipped" and res[2]["actor_names"] == ["河北彩花"] and "SampleCrack" in res[2]["reason"]
+    assert res[3]["status"] == "skipped" and "已下载" in res[3]["reason"]
+    assert res[4]["status"] == "skipped" and "拳交" in res[4]["reason"]
+    assert res[5]["status"] == "not_matched"
+    assert res[6]["status"] == "skipped" and "RD" in res[6]["reason"]
+    assert res[7]["status"] == "skipped" and "VR" in res[7]["reason"]
