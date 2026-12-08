@@ -76,6 +76,7 @@
     { id: "moduleCheckin", label: "自动签到", icon: "checkin", category: "媒体与效率", moduleId: "checkin" },
     { id: "moduleAutoForward", label: "自动转发", icon: "auto_forward", category: "媒体与效率", moduleId: "auto_forward" },
     { id: "moduleGroupModeration", label: "群组管理", icon: "group_moderation", category: "媒体与效率", moduleId: "group_moderation" },
+    { id: "moduleChatHistoryQuery", label: "聊天历史", icon: "chat_history_query", category: "媒体与效率", moduleId: "chat_history_query" },
     { id: "moduleMagnetImport", label: "磁力数据导入", icon: "magnet_import", category: "同步与导入", moduleId: "magnet_import" },
     { id: "moduleRexWidgetSync", label: "Rex 模块同步", icon: "rex_widget_sync", category: "同步与导入", moduleId: "rex_widget_sync" },
     { id: "moduleNonoAvatarSync", label: "NONO 头像同步", icon: "nono_avatar_sync", category: "同步与导入", moduleId: "nono_avatar_sync" },
@@ -92,7 +93,7 @@
       { id: "g_overview", title: "仪表盘", items: ["dashboard", "modules"] },
       { id: "g_interactive", title: "互动与红包", items: ["moduleRedPacket", "moduleSendRedPacket", "moduleChatGames"] },
       { id: "g_ai", title: "AI 能力", items: ["moduleAiReply", "moduleUserProfile", "moduleAiImage", "moduleAiDecrypt"] },
-      { id: "g_media", title: "媒体与效率", items: ["moduleGif", "moduleWordCloud", "moduleQuote", "moduleCheckin", "moduleAutoForward", "moduleGroupModeration"] },
+      { id: "g_media", title: "媒体与效率", items: ["moduleGif", "moduleWordCloud", "moduleQuote", "moduleCheckin", "moduleAutoForward", "moduleGroupModeration", "moduleChatHistoryQuery"] },
       { id: "g_sync", title: "同步与导入", items: ["moduleMagnetImport", "moduleRexWidgetSync", "moduleNonoAvatarSync"] },
       { id: "g_system", title: "设置中心", items: ["sidebarArrange", "settings", "aiServices", "aiUsage"] },
     ];
@@ -2649,6 +2650,54 @@
                 reportSpam ? "同时举报垃圾广告" : "默认不举报",
                 delDelay === 0 ? "成功静默删指令" : `提示 ${delDelay}s 自毁`,
                 `抓取上限 ${captureLimit} 条`,
+              ],
+              sectionIdx: 1,
+            })}
+          </div>
+        </div>
+      `;
+      bindSummaryHubClicks(host, sections, viewId);
+      return;
+    }
+
+    if (viewId === "moduleChatHistoryQuery") {
+      const form = document.getElementById("chatHistoryQuerySettingsForm");
+      if (!form) return;
+      const sections = Array.from(form.querySelectorAll(":scope > .section-card"));
+      sections.forEach((s) => s.classList.add("modal-card-source"));
+      const host = ensureSummaryHost(form, sections[0], "moduleChatHistoryQuery");
+      const statCmds = firstLines(formVal("chatHistoryQuerySettingsForm", "stat_command_prefixes"), 2);
+      const recallCmds = firstLines(formVal("chatHistoryQuerySettingsForm", "recall_command_prefixes"), 2);
+      const delCmd = Boolean(formVal("chatHistoryQuerySettingsForm", "delete_command"));
+      const delivery = formVal("chatHistoryQuerySettingsForm", "recall_delivery") === "saved" ? "私发收藏夹" : "当前群单独发";
+      const defLimit = Number(formVal("chatHistoryQuerySettingsForm", "recall_default_limit") || 1);
+      const maxLimit = Number(formVal("chatHistoryQuerySettingsForm", "recall_max_limit") || 10);
+      const days = Number(formVal("chatHistoryQuerySettingsForm", "recall_retention_days") ?? 30);
+      const mediaStub = Boolean(formVal("chatHistoryQuerySettingsForm", "capture_media_placeholders"));
+
+      host.innerHTML = `
+        <div class="summary-hub-group">
+          <div class="summary-hub-label"><span>聊天历史配置</span><small class="hint">点击卡片编辑发言统计、防撤回指令前缀及留存发送策略</small></div>
+          <div class="summary-card-grid">
+            ${makeSummaryCardHtml({
+              icon: "chat_history_query",
+              title: "查询指令与清理",
+              desc: "自定义发言统计与防撤回触发前缀，支持回复消息、@用户名与自动清理触发命令。",
+              pillText: delCmd ? "执行后删指令" : "保留触发指令",
+              pillKind: "ok",
+              chips: [...statCmds, ...recallCmds].length ? [...statCmds, ...recallCmds] : ["/stat", "/recall"],
+              sectionIdx: 0,
+            })}
+            ${makeSummaryCardHtml({
+              icon: "archive",
+              title: "防撤回捕获与发送策略",
+              desc: "控制撤回消息发送到当前群或收藏夹、默认条数、留存周期与纯媒体类型占位。",
+              pillText: delivery,
+              pillKind: "ok",
+              chips: [
+                `默认 ${defLimit} 条 / 上限 ${maxLimit} 条`,
+                days === 0 ? "撤回永久保留" : `保留 ${days} 天`,
+                mediaStub ? "记录纯媒体占位" : "仅记录文字",
               ],
               sectionIdx: 1,
             })}

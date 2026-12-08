@@ -547,6 +547,39 @@ def test_topbar_version_update_badge_and_changelog_banner_controls() -> None:
     assert ".changelog-badge.update" in styles_css
 
 
+def test_chat_history_query_admin_view_and_bindings() -> None:
+    admin_static = ROOT / "telegram_bot" / "admin" / "static"
+    index_html = (admin_static / "index.html").read_text(encoding="utf-8")
+    app_js = (admin_static / "app.js").read_text(encoding="utf-8")
+    ui_studio_js = (admin_static / "ui_studio.js").read_text(encoding="utf-8")
+
+    assert 'chat_history_query: "moduleChatHistoryQuery"' in app_js
+    assert 'moduleChatHistoryQuery: "chat_history_query"' in app_js
+    assert 'data-view="moduleChatHistoryQuery"' in index_html
+    assert 'id="moduleChatHistoryQuery"' in index_html
+    assert 'id="chatHistoryQuerySettingsForm"' in index_html
+    assert 'id="saveChatHistoryQueryConfig"' in index_html
+    assert "fillChatHistoryQuerySettings" in app_js
+    assert "collectChatHistoryQuerySettings" in app_js
+    assert "saveChatHistoryQueryConfig" in app_js
+    assert 'id: "moduleChatHistoryQuery"' in ui_studio_js
+    assert 'if (viewId === "moduleChatHistoryQuery")' in ui_studio_js
+    for field in (
+        "stat_command_prefixes",
+        "recall_command_prefixes",
+        "delete_command",
+        "recall_delivery",
+        "recall_default_limit",
+        "recall_max_limit",
+        "recall_retention_days",
+        "recall_max_records",
+        "recall_ignore_self",
+        "capture_media_placeholders",
+    ):
+        assert f'name="{field}"' in index_html
+
+
+
 
 
 def test_admin_sections_are_balanced_and_panels_belong_to_views() -> None:

@@ -95,6 +95,8 @@ const BADGE_ICONS = {
     '<path class="ico-soft" d="M4.2 12.2l15-6.8a.85.85 0 0 1 1.18 1.02l-3.6 12.4a.85.85 0 0 1-1.44.34l-3.1-3.3-3.6 1.7a.65.65 0 0 1-.92-.68l.45-3-3.97-1.18a.75.75 0 0 1 0-1.4z"/><path class="ico-line" d="M10.4 14.2L19 6.6"/>',
   group_moderation:
     '<path class="ico-soft" d="M12 3.2l7.4 3v5.4c0 4.6-3.1 7.9-7.4 9.2-4.3-1.3-7.4-4.6-7.4-9.2V6.2L12 3.2z"/><circle class="ico-line" cx="12" cy="11.6" r="3.4"/><path class="ico-line" d="M9.6 9.2l4.8 4.8"/>',
+  chat_history_query:
+    '<circle class="ico-soft" cx="12" cy="12" r="8.2"/><path class="ico-line" d="M12 7.8v4.5l3.1 1.9"/><path class="ico-line" d="M5.4 7.6V4.4h3.2"/>',
   magnet_import:
     '<path class="ico-soft" d="M6 5.2v6a6 6 0 0 0 12 0v-6h-3.6v6a2.4 2.4 0 0 1-4.8 0v-6z"/><rect class="ico-solid" x="6" y="4.5" width="3.6" height="3.2" rx="1"/><rect class="ico-solid" x="14.4" y="4.5" width="3.6" height="3.2" rx="1"/>',
   rex_widget_sync:
@@ -159,6 +161,7 @@ const MODULE_CATEGORY_KEYS = {
   checkin: "media",
   auto_forward: "media",
   group_moderation: "media",
+  chat_history_query: "media",
   magnet_import: "sync",
   rex_widget_sync: "sync",
   nono_avatar_sync: "sync",
@@ -185,6 +188,7 @@ const viewIconMap = {
   moduleCheckin: "checkin",
   moduleAutoForward: "auto_forward",
   moduleGroupModeration: "group_moderation",
+  moduleChatHistoryQuery: "chat_history_query",
   moduleMagnetImport: "magnet_import",
   moduleRexWidgetSync: "rex_widget_sync",
   moduleNonoAvatarSync: "nono_avatar_sync",
@@ -214,6 +218,7 @@ const titles = {
   moduleCheckin: ["自动签到", "定时发送 · 群组和 Bot 签到"],
   moduleAutoForward: ["自动转发", "回复转发 · ,re 快速回传"],
   moduleGroupModeration: ["群组管理", "指令删除封禁 · 解封恢复 · 广告发言归档"],
+  moduleChatHistoryQuery: ["聊天历史", "发言统计 · 防撤回捕获与查询"],
   moduleMagnetImport: ["磁力数据导入", "监听 CSV 分享 · 自动导入 MagnetBoard"],
   moduleRexWidgetSync: ["Rex 模块同步", "监听模块分享频道 · 自动更新 Hub 合集"],
   moduleNonoAvatarSync: ["NONO 头像同步", "定期扫描神秘分享库 · 新图自动更新与补齐"],
@@ -238,6 +243,7 @@ const moduleViewMap = {
   checkin: "moduleCheckin",
   auto_forward: "moduleAutoForward",
   group_moderation: "moduleGroupModeration",
+  chat_history_query: "moduleChatHistoryQuery",
   magnet_import: "moduleMagnetImport",
   rex_widget_sync: "moduleRexWidgetSync",
   nono_avatar_sync: "moduleNonoAvatarSync",
@@ -382,6 +388,7 @@ bindSaveButton("saveSendRedPacketConfig", saveSendRedPacketConfig, "发红包配
 bindSaveButton("saveGifConfig", saveGifConfig, "GIF 配置已保存");
 bindSaveButton("saveAutoForwardConfig", saveAutoForwardConfig, "自动转发配置已保存");
 bindSaveButton("saveGroupModerationConfig", saveGroupModerationConfig, "群组管理配置已保存");
+bindSaveButton("saveChatHistoryQueryConfig", saveChatHistoryQueryConfig, "聊天历史配置已保存");
 bindSaveButton("saveMagnetImportConfig", saveMagnetImportConfig, "磁力数据导入配置已保存");
 bindSaveButton("saveRexWidgetSyncConfig", saveRexWidgetSyncConfig, "Rex 模块同步配置已保存");
 bindSaveButton("saveNonoAvatarSyncConfig", saveNonoAvatarSyncConfig, "NONO 头像同步配置已保存");
@@ -546,6 +553,7 @@ function moduleIconKey(moduleId) {
     checkin: "checkin",
     auto_forward: "auto_forward",
     group_moderation: "group_moderation",
+    chat_history_query: "chat_history_query",
     magnet_import: "magnet_import",
     rex_widget_sync: "rex_widget_sync",
     nono_avatar_sync: "nono_avatar_sync",
@@ -600,6 +608,10 @@ function prepareView(viewId) {
   if (viewId === "moduleGroupModeration") {
     const module = findModule("group_moderation");
     if (module) fillGroupModerationSettings(module);
+  }
+  if (viewId === "moduleChatHistoryQuery") {
+    const module = findModule("chat_history_query");
+    if (module) fillChatHistoryQuerySettings(module);
   }
   if (viewId === "moduleMagnetImport") {
     const module = findModule("magnet_import");
@@ -790,7 +802,7 @@ function renderDashboardKpis(data) {
     window.uiStudio?.onSettingsUpdated?.(tg.monitored_groups || []);
   }
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.5.1";
+    const versionText = project.version ? `v${project.version}` : "v1.6.0";
     const versionTextEl = document.getElementById("topbarVersionText");
     if (versionTextEl) {
       versionTextEl.textContent = versionText;
@@ -1013,6 +1025,9 @@ async function toggleModuleEnabled(moduleId, enabled) {
   }
   if (moduleId === "group_moderation" && document.getElementById("moduleGroupModeration").classList.contains("active")) {
     fillGroupModerationSettings(result.module, enabled ? "模块已启用并实时生效" : "模块已禁用并实时生效");
+  }
+  if (moduleId === "chat_history_query" && document.getElementById("moduleChatHistoryQuery").classList.contains("active")) {
+    fillChatHistoryQuerySettings(result.module, enabled ? "模块已启用并实时生效" : "模块已禁用并实时生效");
   }
   if (moduleId === "magnet_import" && document.getElementById("moduleMagnetImport").classList.contains("active")) {
     fillMagnetImportSettings(result.module, enabled ? "模块已启用并实时生效" : "模块已禁用并实时生效");
@@ -2087,6 +2102,68 @@ async function saveGroupModerationConfig() {
   const index = state.modules.findIndex((module) => module.id === "group_moderation");
   if (index >= 0) state.modules[index] = result.module;
   fillGroupModerationSettings(result.module, result.ok ? "已保存，后续群组管理指令会实时生效。" : "保存失败");
+  await refreshModules();
+  return result;
+}
+
+function fillChatHistoryQuerySettings(module, notice = "") {
+  const config = module.config || {};
+  const form = document.getElementById("chatHistoryQuerySettingsForm");
+  if (!form) return;
+  setFormValue(form, "stat_command_prefixes", (config.stat_command_prefixes || ["/stat", "/tj", "发言统计"]).join("\n"));
+  setFormValue(form, "recall_command_prefixes", (config.recall_command_prefixes || ["/recall", "/ch", "查撤回"]).join("\n"));
+  form.elements.delete_command.checked = config.delete_command !== false;
+  setFormValue(form, "recall_delivery", config.recall_delivery === "saved" ? "saved" : "group");
+  setFormValue(form, "recall_default_limit", config.recall_default_limit ?? 1);
+  setFormValue(form, "recall_max_limit", config.recall_max_limit ?? 10);
+  setFormValue(form, "recall_retention_days", config.recall_retention_days ?? 30);
+  setFormValue(form, "recall_max_records", config.recall_max_records ?? 5000);
+  form.elements.recall_ignore_self.checked = config.recall_ignore_self !== false;
+  form.elements.capture_media_placeholders.checked = config.capture_media_placeholders !== false;
+
+  const stateEl = document.getElementById("chatHistoryQueryModuleState");
+  if (stateEl) {
+    stateEl.textContent = module.enabled ? "模块已启用" : "模块未启用";
+    stateEl.className = `tag ${module.enabled ? "enabled" : "disabled"}`;
+  }
+  const metrics = module.metrics || {};
+  const metricsEl = document.getElementById("chatHistoryQueryMetrics");
+  if (metricsEl) {
+    const stored = Number(metrics.stored_recalled_count || 0);
+    const statCount = Number(metrics.stat_queries || 0);
+    const recallCount = Number(metrics.recall_queries || 0);
+    metricsEl.textContent = `撤回留存 ${stored} 条 · 统计 ${statCount} 次 · 查撤回 ${recallCount} 次`;
+  }
+  const saveState = document.getElementById("chatHistoryQuerySaveState");
+  if (saveState) {
+    saveState.textContent = notice || "保存后新的发言统计与防撤回指令会实时生效。";
+  }
+  window.uiStudio?.refreshSummaryHub?.("moduleChatHistoryQuery");
+}
+
+function collectChatHistoryQuerySettings() {
+  const form = document.getElementById("chatHistoryQuerySettingsForm");
+  const maxLimit = Math.max(1, Math.min(50, Number(form.elements.recall_max_limit.value || 10)));
+  const defaultLimit = Math.max(1, Math.min(maxLimit, Number(form.elements.recall_default_limit.value || 1)));
+  return {
+    stat_command_prefixes: splitRows(form.elements.stat_command_prefixes.value),
+    recall_command_prefixes: splitRows(form.elements.recall_command_prefixes.value),
+    delete_command: form.elements.delete_command.checked,
+    recall_delivery: form.elements.recall_delivery.value === "saved" ? "saved" : "group",
+    recall_default_limit: defaultLimit,
+    recall_max_limit: maxLimit,
+    recall_retention_days: Math.max(0, Math.min(3650, Number(form.elements.recall_retention_days.value ?? 30))),
+    recall_max_records: Math.max(100, Math.min(50000, Number(form.elements.recall_max_records.value || 5000))),
+    recall_ignore_self: form.elements.recall_ignore_self.checked,
+    capture_media_placeholders: form.elements.capture_media_placeholders.checked,
+  };
+}
+
+async function saveChatHistoryQueryConfig() {
+  const result = await putJson("/api/modules/chat_history_query", { config: collectChatHistoryQuerySettings() });
+  const index = state.modules.findIndex((module) => module.id === "chat_history_query");
+  if (index >= 0) state.modules[index] = result.module;
+  fillChatHistoryQuerySettings(result.module, result.ok ? "已保存，后续发言统计与防撤回指令会实时生效。" : "保存失败");
   await refreshModules();
   return result;
 }
@@ -3663,7 +3740,7 @@ function renderTopbarVersionUpdateIndicator() {
 
   const project = state.status?.project || {};
   const update = state.imageUpdate || changelogState.data?.update || null;
-  const versionText = project.version ? `v${project.version}` : "v1.5.1";
+  const versionText = project.version ? `v${project.version}` : "v1.6.0";
   const hasUpdate = Boolean(update?.update_available && update?.latest_tag);
 
   topbarVersion.classList.toggle("has-update", hasUpdate);
@@ -3864,9 +3941,9 @@ function renderChangelogDialog() {
 
   const data = changelogState.data;
   const update = state.imageUpdate || data?.update || null;
-  const fallbackVersion = String(state.status?.project?.version || "1.5.1").replace(/^v/i, "");
+  const fallbackVersion = String(state.status?.project?.version || "1.6.0").replace(/^v/i, "");
   const currentVersion = String(data?.current_version || fallbackVersion).replace(/^v/i, "");
-  const currentTag = currentVersion ? `v${currentVersion}` : "v1.5.1";
+  const currentTag = currentVersion ? `v${currentVersion}` : "v1.6.0";
   if (badgeEl) badgeEl.textContent = `当前 ${currentTag}`;
   if (subtitleEl && data?.intro) subtitleEl.textContent = data.intro;
   if (refreshBtn) {

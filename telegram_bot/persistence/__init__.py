@@ -1,4 +1,10 @@
-from .chat_history import ChatHistoryBackfillState, ChatHistoryStore, StoredChatMessage
+from .chat_history import (
+    ChatHistoryBackfillState,
+    ChatHistoryStore,
+    StoredChatMessage,
+    StoredRecalledMessage,
+    extract_media_placeholder,
+)
 from .group_moderation import GroupModerationStore
 
 __all__ = [
@@ -6,4 +12,6 @@ __all__ = [
     "ChatHistoryStore",
     "GroupModerationStore",
     "StoredChatMessage",
+    "StoredRecalledMessage",
+    "extract_media_placeholder",
 ]

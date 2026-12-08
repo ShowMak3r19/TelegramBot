@@ -1,6 +1,6 @@
 {
   "project_name": "Telebot",
-  "version": "1.5.1",
+  "version": "1.6.0",
   "admin": {
     "host": "127.0.0.1",
     "port": 8088,
@@ -57,6 +57,7 @@
     "checkin": false,
     "auto_forward": false,
     "group_moderation": false,
+    "chat_history_query": false,
     "word_cloud": false,
     "user_profile": false,
     "quote": false,
@@ -198,6 +199,26 @@
     "feedback_delete_after_seconds": 3,
     "capture_history_limit": 100,
     "database_path": "runtime/data/group_moderation.sqlite3"
+  },
+  "chat_history_query": {
+    "stat_command_prefixes": [
+      "/stat",
+      "/tj",
+      "发言统计"
+    ],
+    "recall_command_prefixes": [
+      "/recall",
+      "/ch",
+      "查撤回"
+    ],
+    "delete_command": true,
+    "recall_delivery": "group",
+    "recall_default_limit": 1,
+    "recall_max_limit": 10,
+    "recall_retention_days": 30,
+    "recall_max_records": 5000,
+    "recall_ignore_self": true,
+    "capture_media_placeholders": true
   },
   "word_cloud": {
     "command_prefixes": [

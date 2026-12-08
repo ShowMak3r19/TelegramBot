@@ -50,6 +50,22 @@ class StoredChatMessage:
 
 
 @dataclass(frozen=True)
+class StoredRecalledMessage:
+    id: int
+    chat_id: int
+    message_id: int
+    sender_id: int | None
+    sender_username: str
+    sender_name: str
+    sent_at: datetime | None
+    recalled_at: datetime | None
+    content: str
+    media_kind: str
+    reply_to_message_id: int | None
+    is_outgoing: bool
+
+
+@dataclass(frozen=True)
 class ChatHistoryBackfillState:
     chat_id: int
     last_message_id: int
@@ -74,6 +90,8 @@ class ChatHistoryStore:
         self._read_lock = threading.RLock()
         self._schema_ready = False
         self._closed = False
+        self._sender_profile_cache: dict[int, tuple[str, str, float]] = {}
+        self._last_prune_at: float = 0.0
 
     def record_event(self, event: Any) -> bool:
         if not self.config.enabled:
@@ -87,11 +105,451 @@ class ChatHistoryStore:
             self.delete_message(chat_id, message_id)
             return False
 
+        sender_profile = _extract_sender_profile(event)
         with self._lock:
             if self._closed:
                 return False
-            self._connect().execute(_UPSERT_MESSAGE_SQL, values)
+            connection = self._connect()
+            connection.execute(_UPSERT_MESSAGE_SQL, values)
+            if sender_profile is not None:
+                self._upsert_sender_profile_locked(connection, *sender_profile)
         return True
+
+    def should_record_media_stub(self, event: Any) -> bool:
+        """Fast check for media-only messages that need recall placeholder tracking."""
+        if not self.config.enabled or self._closed:
+            return False
+        nested_message = getattr(event, "message", None)
+        message = nested_message if getattr(nested_message, "id", None) is not None else event
+        raw = getattr(message, "raw_text", getattr(message, "message", ""))
+        if isinstance(raw, str) and raw.strip():
+            return False
+        if raw and str(raw).strip():
+            return False
+        return bool(extract_media_placeholder(message))
+
+    def record_media_stub(
+        self,
+        event: Any,
+        *,
+        retention_days: int = 7,
+    ) -> bool:
+        """Record lightweight metadata for a media-only message so recalls can still be traced."""
+        if not self.config.enabled:
+            return False
+        nested_message = getattr(event, "message", None)
+        message = nested_message if getattr(nested_message, "id", None) is not None else event
+        chat_id = _as_int(getattr(event, "chat_id", getattr(message, "chat_id", None)))
+        message_id = _as_int(getattr(message, "id", None))
+        if chat_id is None or message_id is None:
+            return False
+        raw = str(getattr(message, "raw_text", getattr(message, "message", "")) or "").strip()
+        if raw:
+            return False
+        media_kind = extract_media_placeholder(message)
+        if not media_kind:
+            return False
+
+        sender_id = _as_int(getattr(message, "sender_id", getattr(event, "sender_id", None)))
+        sender_profile = _extract_sender_profile(event)
+        sender_username = sender_profile[1] if sender_profile is not None else ""
+        sender_name = sender_profile[2] if sender_profile is not None else ""
+        sent_at = _as_timestamp(getattr(message, "date", None))
+        reply_to_message_id = _as_int(getattr(message, "reply_to_msg_id", None))
+        is_outgoing = int(bool(getattr(message, "out", getattr(event, "out", False))))
+        now = time.time()
+
+        with self._lock:
+            if self._closed:
+                return False
+            connection = self._connect()
+            connection.execute(
+                """
+                INSERT INTO chat_media_stubs (
+                    chat_id, message_id, sender_id, sender_username, sender_name,
+                    sent_at, media_kind, is_outgoing, reply_to_message_id, seen_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(chat_id, message_id) DO UPDATE SET
+                    sender_id = COALESCE(excluded.sender_id, chat_media_stubs.sender_id),
+                    sender_username = CASE WHEN excluded.sender_username != '' THEN excluded.sender_username ELSE chat_media_stubs.sender_username END,
+                    sender_name = CASE WHEN excluded.sender_name != '' THEN excluded.sender_name ELSE chat_media_stubs.sender_name END,
+                    sent_at = COALESCE(excluded.sent_at, chat_media_stubs.sent_at),
+                    media_kind = excluded.media_kind,
+                    is_outgoing = excluded.is_outgoing,
+                    reply_to_message_id = COALESCE(excluded.reply_to_message_id, chat_media_stubs.reply_to_message_id),
+                    seen_at = excluded.seen_at
+                """,
+                (
+                    chat_id,
+                    message_id,
+                    sender_id,
+                    sender_username,
+                    sender_name,
+                    sent_at,
+                    media_kind,
+                    is_outgoing,
+                    reply_to_message_id,
+                    now,
+                ),
+            )
+            if sender_profile is not None:
+                self._upsert_sender_profile_locked(connection, *sender_profile)
+            self._maybe_prune_locked(connection, media_stub_retention_days=max(1, int(retention_days)))
+        return True
+
+    def record_deleted_messages(
+        self,
+        chat_id: Any,
+        deleted_ids: list[Any],
+        *,
+        ignore_outgoing: bool = True,
+        allowed_chat_ids: set[int] | None = None,
+        retention_days: int = 30,
+        max_records: int = 5000,
+    ) -> list[StoredRecalledMessage]:
+        """Match deleted message IDs against local archives and persist recall records without deleting originals."""
+        if not self.config.enabled or not self.path.exists():
+            return []
+        unique_ids = list(
+            dict.fromkeys(
+                parsed
+                for value in deleted_ids
+                if (parsed := _as_int(value)) is not None and parsed > 0
+            )
+        )
+        if not unique_ids:
+            return []
+        numeric_chat_id = _as_int(chat_id)
+        if numeric_chat_id is not None and allowed_chat_ids is not None and numeric_chat_id not in allowed_chat_ids:
+            return []
+
+        now = time.time()
+        captured: list[StoredRecalledMessage] = []
+        with self._lock:
+            if self._closed:
+                return []
+            connection = self._connect()
+            candidates = self._lookup_deleted_candidates_locked(
+                connection,
+                numeric_chat_id,
+                unique_ids,
+                allowed_chat_ids=allowed_chat_ids,
+            )
+            if not candidates:
+                return []
+
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                for item in candidates:
+                    if ignore_outgoing and item["is_outgoing"]:
+                        continue
+                    cursor = connection.execute(
+                        """
+                        INSERT INTO recalled_messages (
+                            chat_id, message_id, sender_id, sender_username, sender_name,
+                            sent_at, recalled_at, content, media_kind, reply_to_message_id, is_outgoing
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(chat_id, message_id) DO NOTHING
+                        """,
+                        (
+                            item["chat_id"],
+                            item["message_id"],
+                            item["sender_id"],
+                            item["sender_username"],
+                            item["sender_name"],
+                            item["sent_at"],
+                            now,
+                            item["content"],
+                            item["media_kind"],
+                            item["reply_to_message_id"],
+                            int(bool(item["is_outgoing"])),
+                        ),
+                    )
+                    if cursor.rowcount and cursor.rowcount > 0:
+                        captured.append(
+                            StoredRecalledMessage(
+                                id=int(cursor.lastrowid or 0),
+                                chat_id=item["chat_id"],
+                                message_id=item["message_id"],
+                                sender_id=item["sender_id"],
+                                sender_username=item["sender_username"],
+                                sender_name=item["sender_name"],
+                                sent_at=_from_timestamp(item["sent_at"]),
+                                recalled_at=_from_timestamp(now),
+                                content=item["content"],
+                                media_kind=item["media_kind"],
+                                reply_to_message_id=item["reply_to_message_id"],
+                                is_outgoing=bool(item["is_outgoing"]),
+                            )
+                        )
+                connection.execute("COMMIT")
+            except BaseException:
+                connection.execute("ROLLBACK")
+                raise
+
+            if captured:
+                self._maybe_prune_locked(
+                    connection,
+                    retention_days=max(0, int(retention_days)),
+                    max_records=max(100, int(max_records)),
+                )
+        return captured
+
+    def _lookup_deleted_candidates_locked(
+        self,
+        connection: sqlite3.Connection,
+        numeric_chat_id: int | None,
+        unique_ids: list[int],
+        *,
+        allowed_chat_ids: set[int] | None = None,
+    ) -> list[dict[str, Any]]:
+        matched: dict[tuple[int, int], dict[str, Any]] = {}
+        batch_size = 400
+        if numeric_chat_id is not None:
+            for start in range(0, len(unique_ids), batch_size):
+                batch = unique_ids[start : start + batch_size]
+                placeholders = ",".join("?" for _ in batch)
+                text_rows = connection.execute(
+                    f"""
+                    SELECT
+                        m.chat_id, m.message_id, m.sender_id, m.sent_at, m.text,
+                        m.is_outgoing, m.reply_to_message_id,
+                        COALESCE(p.username, ''), COALESCE(p.display_name, '')
+                    FROM chat_messages m
+                    LEFT JOIN chat_sender_profiles p ON p.sender_id = m.sender_id
+                    WHERE m.chat_id = ? AND m.message_id IN ({placeholders})
+                    """,
+                    (numeric_chat_id, *batch),
+                ).fetchall()
+                for row in text_rows:
+                    key = (int(row[0]), int(row[1]))
+                    matched[key] = {
+                        "chat_id": int(row[0]),
+                        "message_id": int(row[1]),
+                        "sender_id": int(row[2]) if row[2] is not None else None,
+                        "sent_at": row[3],
+                        "content": str(row[4]),
+                        "media_kind": "",
+                        "is_outgoing": bool(row[5]),
+                        "reply_to_message_id": int(row[6]) if row[6] is not None else None,
+                        "sender_username": str(row[7] or ""),
+                        "sender_name": str(row[8] or ""),
+                    }
+                stub_rows = connection.execute(
+                    f"""
+                    SELECT
+                        s.chat_id, s.message_id, s.sender_id, s.sent_at, s.media_kind,
+                        s.is_outgoing, s.reply_to_message_id,
+                        CASE WHEN s.sender_username != '' THEN s.sender_username ELSE COALESCE(p.username, '') END,
+                        CASE WHEN s.sender_name != '' THEN s.sender_name ELSE COALESCE(p.display_name, '') END
+                    FROM chat_media_stubs s
+                    LEFT JOIN chat_sender_profiles p ON p.sender_id = s.sender_id
+                    WHERE s.chat_id = ? AND s.message_id IN ({placeholders})
+                    """,
+                    (numeric_chat_id, *batch),
+                ).fetchall()
+                for row in stub_rows:
+                    key = (int(row[0]), int(row[1]))
+                    if key in matched:
+                        continue
+                    media_kind = str(row[4] or "[媒体]")
+                    matched[key] = {
+                        "chat_id": int(row[0]),
+                        "message_id": int(row[1]),
+                        "sender_id": int(row[2]) if row[2] is not None else None,
+                        "sent_at": row[3],
+                        "content": media_kind,
+                        "media_kind": media_kind,
+                        "is_outgoing": bool(row[5]),
+                        "reply_to_message_id": int(row[6]) if row[6] is not None else None,
+                        "sender_username": str(row[7] or ""),
+                        "sender_name": str(row[8] or ""),
+                    }
+            return [matched[(numeric_chat_id, mid)] for mid in unique_ids if (numeric_chat_id, mid) in matched]
+
+        # 普通群/私聊的 UpdateDeleteMessages 不带 chat_id：只匹配非超级群且全局唯一命中的 message_id，避免跨群撞号
+        by_msg_id: dict[int, list[dict[str, Any]]] = {}
+        for start in range(0, len(unique_ids), batch_size):
+            batch = unique_ids[start : start + batch_size]
+            placeholders = ",".join("?" for _ in batch)
+            text_rows = connection.execute(
+                f"""
+                SELECT
+                    m.chat_id, m.message_id, m.sender_id, m.sent_at, m.text,
+                    m.is_outgoing, m.reply_to_message_id,
+                    COALESCE(p.username, ''), COALESCE(p.display_name, '')
+                FROM chat_messages m
+                LEFT JOIN chat_sender_profiles p ON p.sender_id = m.sender_id
+                WHERE m.message_id IN ({placeholders}) AND m.chat_id > -1000000000000
+                """,
+                tuple(batch),
+            ).fetchall()
+            for row in text_rows:
+                cid = int(row[0])
+                if allowed_chat_ids is not None and cid not in allowed_chat_ids:
+                    continue
+                mid = int(row[1])
+                by_msg_id.setdefault(mid, []).append(
+                    {
+                        "chat_id": cid,
+                        "message_id": mid,
+                        "sender_id": int(row[2]) if row[2] is not None else None,
+                        "sent_at": row[3],
+                        "content": str(row[4]),
+                        "media_kind": "",
+                        "is_outgoing": bool(row[5]),
+                        "reply_to_message_id": int(row[6]) if row[6] is not None else None,
+                        "sender_username": str(row[7] or ""),
+                        "sender_name": str(row[8] or ""),
+                    }
+                )
+            stub_rows = connection.execute(
+                f"""
+                SELECT
+                    s.chat_id, s.message_id, s.sender_id, s.sent_at, s.media_kind,
+                    s.is_outgoing, s.reply_to_message_id,
+                    CASE WHEN s.sender_username != '' THEN s.sender_username ELSE COALESCE(p.username, '') END,
+                    CASE WHEN s.sender_name != '' THEN s.sender_name ELSE COALESCE(p.display_name, '') END
+                FROM chat_media_stubs s
+                LEFT JOIN chat_sender_profiles p ON p.sender_id = s.sender_id
+                WHERE s.message_id IN ({placeholders}) AND s.chat_id > -1000000000000
+                """,
+                tuple(batch),
+            ).fetchall()
+            for row in stub_rows:
+                cid = int(row[0])
+                if allowed_chat_ids is not None and cid not in allowed_chat_ids:
+                    continue
+                mid = int(row[1])
+                if any(existing["chat_id"] == cid for existing in by_msg_id.get(mid, ())):
+                    continue
+                media_kind = str(row[4] or "[媒体]")
+                by_msg_id.setdefault(mid, []).append(
+                    {
+                        "chat_id": cid,
+                        "message_id": mid,
+                        "sender_id": int(row[2]) if row[2] is not None else None,
+                        "sent_at": row[3],
+                        "content": media_kind,
+                        "media_kind": media_kind,
+                        "is_outgoing": bool(row[5]),
+                        "reply_to_message_id": int(row[6]) if row[6] is not None else None,
+                        "sender_username": str(row[7] or ""),
+                        "sender_name": str(row[8] or ""),
+                    }
+                )
+        results: list[dict[str, Any]] = []
+        for mid in unique_ids:
+            items = by_msg_id.get(mid, [])
+            if len(items) == 1:
+                results.append(items[0])
+        return results
+
+    def upsert_sender_profile(self, sender_id: Any, *, username: str = "", display_name: str = "") -> None:
+        if not self.config.enabled:
+            return
+        numeric_sender_id = _as_int(sender_id)
+        if numeric_sender_id is None:
+            return
+        clean_username = str(username or "").strip().lstrip("@")
+        clean_name = str(display_name or "").strip()
+        if not clean_username and not clean_name:
+            return
+        with self._lock:
+            if self._closed:
+                return
+            connection = self._connect()
+            self._upsert_sender_profile_locked(connection, numeric_sender_id, clean_username, clean_name)
+
+    def _upsert_sender_profile_locked(
+        self,
+        connection: sqlite3.Connection,
+        sender_id: int,
+        username: str,
+        display_name: str,
+    ) -> None:
+        now = time.time()
+        cached = self._sender_profile_cache.get(sender_id)
+        if cached is not None and cached[0] == username and cached[1] == display_name and now - cached[2] < 600:
+            return
+        connection.execute(
+            """
+            INSERT INTO chat_sender_profiles (sender_id, username, display_name, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(sender_id) DO UPDATE SET
+                username = CASE WHEN excluded.username != '' THEN excluded.username ELSE chat_sender_profiles.username END,
+                display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE chat_sender_profiles.display_name END,
+                updated_at = excluded.updated_at
+            """,
+            (sender_id, username, display_name, now),
+        )
+        if len(self._sender_profile_cache) > 4096:
+            self._sender_profile_cache.clear()
+        self._sender_profile_cache[sender_id] = (username, display_name, now)
+
+    def _maybe_prune_locked(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        retention_days: int = 30,
+        max_records: int = 5000,
+        media_stub_retention_days: int = 7,
+    ) -> None:
+        now = time.time()
+        if now - self._last_prune_at < 3600:
+            return
+        self._last_prune_at = now
+        self._prune_locked(
+            connection,
+            retention_days=retention_days,
+            max_records=max_records,
+            media_stub_retention_days=media_stub_retention_days,
+        )
+
+    def prune_recalled_records(
+        self,
+        *,
+        retention_days: int = 30,
+        max_records: int = 5000,
+        media_stub_retention_days: int = 7,
+    ) -> None:
+        if not self.config.enabled or not self.path.exists():
+            return
+        with self._lock:
+            if self._closed:
+                return
+            self._prune_locked(
+                self._connect(),
+                retention_days=retention_days,
+                max_records=max_records,
+                media_stub_retention_days=media_stub_retention_days,
+            )
+
+    def _prune_locked(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        retention_days: int = 30,
+        max_records: int = 5000,
+        media_stub_retention_days: int = 7,
+    ) -> None:
+        now = time.time()
+        if retention_days > 0:
+            cutoff = now - retention_days * 86400
+            connection.execute("DELETE FROM recalled_messages WHERE recalled_at < ?", (cutoff,))
+        if max_records > 0:
+            connection.execute(
+                """
+                DELETE FROM recalled_messages
+                WHERE id NOT IN (
+                    SELECT id FROM recalled_messages ORDER BY recalled_at DESC, id DESC LIMIT ?
+                )
+                """,
+                (max_records,),
+            )
+        if media_stub_retention_days > 0:
+            stub_cutoff = now - media_stub_retention_days * 86400
+            connection.execute("DELETE FROM chat_media_stubs WHERE seen_at < ?", (stub_cutoff,))
 
     def should_archive_event(self, event: Any) -> bool:
         """Fast pre-check before hopping to a worker thread."""
@@ -198,6 +656,144 @@ class ChatHistoryStore:
                 "DELETE FROM chat_messages WHERE chat_id = ? AND message_id = ?",
                 (chat_id, message_id),
             )
+
+    def count_user_messages(self, chat_id: Any, sender_id: Any) -> int:
+        """Fast index-backed count of stored text messages for one user in one chat."""
+        if not self.config.enabled or not self.path.exists():
+            return 0
+        numeric_chat_id = _as_int(chat_id)
+        numeric_sender_id = _as_int(sender_id)
+        if numeric_chat_id is None or numeric_sender_id is None:
+            return 0
+        with self._read_lock:
+            if self._closed:
+                return 0
+            row = self._connect_read().execute(
+                "SELECT COUNT(*) FROM chat_messages WHERE chat_id = ? AND sender_id = ?",
+                (numeric_chat_id, numeric_sender_id),
+            ).fetchone()
+        return int(row[0]) if row is not None and row[0] is not None else 0
+
+    def count_user_messages_across_chats(
+        self,
+        chat_ids: list[Any],
+        sender_id: Any,
+    ) -> dict[int, int]:
+        """Return stored text message counts grouped by chat_id for one user."""
+        if not self.config.enabled or not self.path.exists():
+            return {}
+        numeric_chat_ids = list(
+            dict.fromkeys(
+                parsed
+                for value in chat_ids
+                if (parsed := _as_int(value)) is not None
+            )
+        )
+        numeric_sender_id = _as_int(sender_id)
+        if not numeric_chat_ids or numeric_sender_id is None:
+            return {}
+        placeholders = ",".join("?" for _ in numeric_chat_ids)
+        with self._read_lock:
+            if self._closed:
+                return {}
+            rows = self._connect_read().execute(
+                f"""
+                SELECT chat_id, COUNT(*)
+                FROM chat_messages
+                WHERE chat_id IN ({placeholders}) AND sender_id = ?
+                GROUP BY chat_id
+                """,
+                (*numeric_chat_ids, numeric_sender_id),
+            ).fetchall()
+        return {int(row[0]): int(row[1]) for row in rows}
+
+    def get_recalled_messages(
+        self,
+        chat_id: Any,
+        *,
+        sender_id: Any = None,
+        limit: int = 1,
+    ) -> list[StoredRecalledMessage]:
+        """Return most recent recalled messages for one chat (optionally filtered by sender)."""
+        if not self.config.enabled or not self.path.exists():
+            return []
+        numeric_chat_id = _as_int(chat_id)
+        if numeric_chat_id is None:
+            return []
+        numeric_sender_id = _as_int(sender_id) if sender_id is not None else None
+        bounded_limit = max(1, min(int(limit or 1), 100))
+        with self._read_lock:
+            if self._closed:
+                return []
+            if numeric_sender_id is not None:
+                rows = self._connect_read().execute(
+                    """
+                    SELECT
+                        r.id, r.chat_id, r.message_id, r.sender_id,
+                        CASE WHEN r.sender_username != '' THEN r.sender_username ELSE COALESCE(p.username, '') END,
+                        CASE WHEN r.sender_name != '' THEN r.sender_name ELSE COALESCE(p.display_name, '') END,
+                        r.sent_at, r.recalled_at, r.content, r.media_kind,
+                        r.reply_to_message_id, r.is_outgoing
+                    FROM recalled_messages r
+                    LEFT JOIN chat_sender_profiles p ON p.sender_id = r.sender_id
+                    WHERE r.chat_id = ? AND r.sender_id = ?
+                    ORDER BY r.recalled_at DESC, r.id DESC
+                    LIMIT ?
+                    """,
+                    (numeric_chat_id, numeric_sender_id, bounded_limit),
+                ).fetchall()
+            else:
+                rows = self._connect_read().execute(
+                    """
+                    SELECT
+                        r.id, r.chat_id, r.message_id, r.sender_id,
+                        CASE WHEN r.sender_username != '' THEN r.sender_username ELSE COALESCE(p.username, '') END,
+                        CASE WHEN r.sender_name != '' THEN r.sender_name ELSE COALESCE(p.display_name, '') END,
+                        r.sent_at, r.recalled_at, r.content, r.media_kind,
+                        r.reply_to_message_id, r.is_outgoing
+                    FROM recalled_messages r
+                    LEFT JOIN chat_sender_profiles p ON p.sender_id = r.sender_id
+                    WHERE r.chat_id = ?
+                    ORDER BY r.recalled_at DESC, r.id DESC
+                    LIMIT ?
+                    """,
+                    (numeric_chat_id, bounded_limit),
+                ).fetchall()
+        return [
+            StoredRecalledMessage(
+                id=int(row[0]),
+                chat_id=int(row[1]),
+                message_id=int(row[2]),
+                sender_id=int(row[3]) if row[3] is not None else None,
+                sender_username=str(row[4] or ""),
+                sender_name=str(row[5] or ""),
+                sent_at=_from_timestamp(row[6]),
+                recalled_at=_from_timestamp(row[7]),
+                content=str(row[8] or ""),
+                media_kind=str(row[9] or ""),
+                reply_to_message_id=int(row[10]) if row[10] is not None else None,
+                is_outgoing=bool(row[11]),
+            )
+            for row in rows
+        ]
+
+    def count_recalled_messages(self, chat_id: Any = None) -> int:
+        if not self.config.enabled or not self.path.exists():
+            return 0
+        numeric_chat_id = _as_int(chat_id) if chat_id is not None else None
+        with self._read_lock:
+            if self._closed:
+                return 0
+            if numeric_chat_id is not None:
+                row = self._connect_read().execute(
+                    "SELECT COUNT(*) FROM recalled_messages WHERE chat_id = ?",
+                    (numeric_chat_id,),
+                ).fetchone()
+            else:
+                row = self._connect_read().execute(
+                    "SELECT COUNT(*) FROM recalled_messages"
+                ).fetchone()
+        return int(row[0]) if row is not None and row[0] is not None else 0
 
     def get_user_messages(
         self,
@@ -637,6 +1233,70 @@ class ChatHistoryStore:
                 )
                 """
             )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS chat_sender_profiles (
+                    sender_id INTEGER PRIMARY KEY,
+                    username TEXT NOT NULL DEFAULT '',
+                    display_name TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS chat_media_stubs (
+                    chat_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    sender_id INTEGER,
+                    sender_username TEXT NOT NULL DEFAULT '',
+                    sender_name TEXT NOT NULL DEFAULT '',
+                    sent_at REAL,
+                    media_kind TEXT NOT NULL,
+                    is_outgoing INTEGER NOT NULL DEFAULT 0,
+                    reply_to_message_id INTEGER,
+                    seen_at REAL NOT NULL,
+                    PRIMARY KEY (chat_id, message_id)
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_chat_media_stubs_seen
+                ON chat_media_stubs (seen_at)
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS recalled_messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    sender_id INTEGER,
+                    sender_username TEXT NOT NULL DEFAULT '',
+                    sender_name TEXT NOT NULL DEFAULT '',
+                    sent_at REAL,
+                    recalled_at REAL NOT NULL,
+                    content TEXT NOT NULL,
+                    media_kind TEXT NOT NULL DEFAULT '',
+                    reply_to_message_id INTEGER,
+                    is_outgoing INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE (chat_id, message_id)
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_recalled_messages_chat_time
+                ON recalled_messages (chat_id, recalled_at DESC, id DESC)
+                """
+            )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_recalled_messages_chat_sender_time
+                ON recalled_messages (chat_id, sender_id, recalled_at DESC, id DESC)
+                """
+            )
         except Exception:
             connection.close()
             raise
@@ -644,6 +1304,81 @@ class ChatHistoryStore:
         self._schema_ready = True
         logger.info("Chat history database ready: path=%s", self.path)
         return connection
+
+
+def extract_media_placeholder(message: Any) -> str:
+    """Return a lightweight placeholder label for non-text Telegram media without downloading."""
+    media = getattr(message, "media", None)
+    if media is None:
+        return ""
+    media_type = type(media).__name__
+    if media_type in {"MessageMediaWebPage", "MessageMediaEmpty"}:
+        return ""
+    if getattr(message, "sticker", None) is not None or "Sticker" in media_type:
+        return "[贴纸]"
+    if getattr(message, "gif", None) is not None:
+        return "[GIF动图]"
+    if getattr(message, "voice", None) is not None:
+        return "[语音]"
+    if getattr(message, "video_note", None) is not None:
+        return "[视频消息]"
+    if getattr(message, "video", None) is not None:
+        return "[视频]"
+    if getattr(message, "audio", None) is not None:
+        return "[音频]"
+    if getattr(message, "photo", None) is not None or "Photo" in media_type:
+        return "[图片]"
+    if getattr(message, "poll", None) is not None or "Poll" in media_type:
+        return "[投票]"
+    if getattr(message, "geo", None) is not None or "Geo" in media_type or "Venue" in media_type:
+        return "[位置]"
+    if getattr(message, "contact", None) is not None or "Contact" in media_type:
+        return "[联系人]"
+    if getattr(message, "dice", None) is not None or "Dice" in media_type:
+        return "[骰子]"
+    if getattr(message, "game", None) is not None or "Game" in media_type:
+        return "[游戏]"
+    document = getattr(message, "document", None) or getattr(media, "document", None)
+    if document is not None or "Document" in media_type:
+        attributes = getattr(document, "attributes", None) or ()
+        for attr in attributes:
+            attr_name = type(attr).__name__
+            if "Sticker" in attr_name:
+                return "[贴纸]"
+            if "Animated" in attr_name:
+                return "[GIF动图]"
+            if "Audio" in attr_name:
+                return "[语音]" if bool(getattr(attr, "voice", False)) else "[音频]"
+            if "Video" in attr_name:
+                return "[视频消息]" if bool(getattr(attr, "round_message", False)) else "[视频]"
+        mime = str(getattr(document, "mime_type", "") or "").lower()
+        if mime.startswith("image/"):
+            return "[图片]"
+        if mime.startswith("video/"):
+            return "[视频]"
+        if mime.startswith("audio/"):
+            return "[音频]"
+        return "[文件]"
+    return "[媒体]"
+
+
+def _extract_sender_profile(event: Any) -> tuple[int, str, str] | None:
+    nested_message = getattr(event, "message", None)
+    message = nested_message if getattr(nested_message, "id", None) is not None else event
+    sender_id = _as_int(getattr(message, "sender_id", getattr(event, "sender_id", None)))
+    if sender_id is None:
+        return None
+    sender = getattr(message, "sender", None) or getattr(event, "sender", None)
+    if sender is None:
+        return None
+    username = str(getattr(sender, "username", "") or "").strip().lstrip("@")
+    first_name = str(getattr(sender, "first_name", "") or "").strip()
+    last_name = str(getattr(sender, "last_name", "") or "").strip()
+    title = str(getattr(sender, "title", "") or "").strip()
+    display_name = " ".join(part for part in (first_name, last_name) if part).strip() or title
+    if not username and not display_name:
+        return None
+    return sender_id, username, display_name
 
 
 def _is_edited_event(event: Any, message: Any) -> bool:

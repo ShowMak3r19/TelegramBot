@@ -99,6 +99,7 @@ class ModuleSwitchConfig:
     checkin: bool = False
     auto_forward: bool = False
     group_moderation: bool = False
+    chat_history_query: bool = False
     word_cloud: bool = False
     user_profile: bool = False
     quote: bool = False
@@ -252,6 +253,21 @@ class GroupModerationConfig:
     # 封禁前抓取该被封账号在当前群的近期发言条数上限（与本地归档合并去重）。
     capture_history_limit: int = 100
     database_path: str = "runtime/data/group_moderation.sqlite3"
+
+
+@dataclass
+class ChatHistoryQueryConfig:
+    stat_command_prefixes: list[str] = field(default_factory=lambda: ["/stat", "/tj", "发言统计"])
+    recall_command_prefixes: list[str] = field(default_factory=lambda: ["/recall", "/ch", "查撤回"])
+    delete_command: bool = True
+    # "group": 单独发到当前群；"saved": 私密发到收藏夹 (Saved Messages)
+    recall_delivery: str = "group"
+    recall_default_limit: int = 1
+    recall_max_limit: int = 10
+    recall_retention_days: int = 30
+    recall_max_records: int = 5000
+    recall_ignore_self: bool = True
+    capture_media_placeholders: bool = True
 
 
 @dataclass
@@ -557,6 +573,7 @@ class AppConfig:
     checkin: CheckinConfig = field(default_factory=CheckinConfig)
     auto_forward: AutoForwardConfig = field(default_factory=AutoForwardConfig)
     group_moderation: GroupModerationConfig = field(default_factory=GroupModerationConfig)
+    chat_history_query: ChatHistoryQueryConfig = field(default_factory=ChatHistoryQueryConfig)
     word_cloud: WordCloudConfig = field(default_factory=WordCloudConfig)
     user_profile: UserProfileConfig = field(default_factory=UserProfileConfig)
     quote: QuoteConfig = field(default_factory=QuoteConfig)
@@ -630,6 +647,7 @@ class AppConfig:
             ),
             auto_forward=_auto_forward_config_from_dict(data.get("auto_forward", {})),
             group_moderation=group_moderation_config_from_dict(data.get("group_moderation", {})),
+            chat_history_query=chat_history_query_config_from_dict(data.get("chat_history_query", {})),
             word_cloud=_word_cloud_config_from_dict(data.get("word_cloud", {})),
             user_profile=user_profile_config_from_dict(data.get("user_profile", {})),
             quote=_quote_config_from_dict(data.get("quote", {})),
@@ -954,6 +972,31 @@ def group_moderation_config_from_dict(data: Any) -> GroupModerationConfig:
             500,
         ),
         database_path=str(data.get("database_path") or defaults.database_path).strip() or defaults.database_path,
+    )
+
+
+def chat_history_query_config_from_dict(data: Any) -> ChatHistoryQueryConfig:
+    defaults = ChatHistoryQueryConfig()
+    if not isinstance(data, dict):
+        return defaults
+    delivery = str(data.get("recall_delivery") or defaults.recall_delivery).strip().lower()
+    if delivery not in {"group", "saved"}:
+        delivery = defaults.recall_delivery
+    max_limit = _clamped_int(data.get("recall_max_limit"), defaults.recall_max_limit, 1, 50)
+    default_limit = _clamped_int(data.get("recall_default_limit"), defaults.recall_default_limit, 1, max_limit)
+    return ChatHistoryQueryConfig(
+        stat_command_prefixes=_list_or_default(data.get("stat_command_prefixes"), defaults.stat_command_prefixes),
+        recall_command_prefixes=_list_or_default(data.get("recall_command_prefixes"), defaults.recall_command_prefixes),
+        delete_command=bool(data.get("delete_command", defaults.delete_command)),
+        recall_delivery=delivery,
+        recall_default_limit=default_limit,
+        recall_max_limit=max_limit,
+        recall_retention_days=_clamped_int(data.get("recall_retention_days"), defaults.recall_retention_days, 0, 3650),
+        recall_max_records=_clamped_int(data.get("recall_max_records"), defaults.recall_max_records, 100, 50000),
+        recall_ignore_self=bool(data.get("recall_ignore_self", defaults.recall_ignore_self)),
+        capture_media_placeholders=bool(
+            data.get("capture_media_placeholders", defaults.capture_media_placeholders)
+        ),
     )
 
 

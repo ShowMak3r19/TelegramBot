@@ -15,6 +15,7 @@ from .ai_reply import AIReplyModule
 from .auto_forward import AutoForwardModule
 from .base import FeatureModule, ModuleCard
 from .chat_games import ChatGamesModule
+from .chat_history_query import ChatHistoryQueryModule
 from .checkin import CheckinModule
 from .gif import GifModule
 from .group_moderation import GroupModerationModule
@@ -282,6 +283,22 @@ def create_default_registry(
             config.group_moderation,
             project_root,
             chat_history,
+        )
+    )
+    registry.register(
+        ChatHistoryQueryModule(
+            ModuleCard(
+                id="chat_history_query",
+                name="聊天历史",
+                description="查询群友发言统计（优先本地库、未回填自动现查），并实时捕获撤回消息，支持指令调出被删内容。",
+                category="media",
+                enabled=config.modules.chat_history_query,
+                config=asdict(config.chat_history_query),
+            ),
+            config.chat_history_query,
+            project_root,
+            chat_history,
+            config.telegram,
         )
     )
     registry.register(

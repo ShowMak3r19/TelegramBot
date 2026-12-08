@@ -49,6 +49,7 @@ _MODULE_CONFIG_ATTRS: dict[str, str] = {
     "checkin": "checkin",
     "auto_forward": "auto_forward",
     "group_moderation": "group_moderation",
+    "chat_history_query": "chat_history_query",
     "word_cloud": "word_cloud",
     "user_profile": "user_profile",
     "quote": "quote",
@@ -81,6 +82,7 @@ class TelegramBotApplication:
             self.project_root,
             self._on_telegram_message,
             proxy_config=config.proxy,
+            deleted_callback=self._on_telegram_deleted,
         )
         self.telegram.add_authorized_listener(self._on_telegram_authorized)
         self.chat_history_backfill = ChatHistoryBackfillJob(
@@ -209,11 +211,24 @@ class TelegramBotApplication:
         func = mapping[action]
         asyncio.run_coroutine_threadsafe(func(), self.loop)
 
+    def _should_capture_media_stub(self, event: Any) -> bool:
+        module = self.modules.get("chat_history_query")
+        if module is None or not hasattr(module, "should_capture_media_stubs"):
+            return False
+        if not module.should_capture_media_stubs():
+            return False
+        return self.chat_history.should_record_media_stub(event)
+
     async def _archive_telegram_event(self, event: Any) -> None:
-        if not self.chat_history.should_archive_event(event):
+        archive_text = self.chat_history.should_archive_event(event)
+        capture_stub = False if archive_text else self._should_capture_media_stub(event)
+        if not archive_text and not capture_stub:
             return
         try:
-            await asyncio.to_thread(self.chat_history.record_event, event)
+            if archive_text:
+                await asyncio.to_thread(self.chat_history.record_event, event)
+            else:
+                await asyncio.to_thread(self.chat_history.record_media_stub, event)
         except Exception:
             self.notifications.record_system_error(
                 source_id="chat_history",
@@ -224,11 +239,20 @@ class TelegramBotApplication:
             )
             logger.exception("Failed to archive monitored Telegram message text")
 
+    async def _on_telegram_deleted(self, event: Any) -> None:
+        module = self.modules.get("chat_history_query")
+        if module is None or not module.card.enabled or not hasattr(module, "handle_deleted_event"):
+            return
+        try:
+            await module.handle_deleted_event(event)
+        except Exception:
+            logger.exception("Failed to record deleted Telegram message")
+
     async def _on_telegram_message(self, event: Any) -> None:
         self.metrics.messages_seen += 1
         # 归档与模块分发并行启动，不让磁盘 I/O 拖慢自动抢红包等低延迟响应
         archive_task: asyncio.Task[None] | None = None
-        if self.chat_history.should_archive_event(event):
+        if self.chat_history.should_archive_event(event) or self._should_capture_media_stub(event):
             archive_task = asyncio.create_task(self._archive_telegram_event(event))
         try:
             results = await self.modules.dispatch_message(event)
@@ -888,6 +912,8 @@ class TelegramBotApplication:
                 self.config.auto_forward = module.config
             if module_id == "group_moderation" and hasattr(module, "config"):
                 self.config.group_moderation = module.config
+            if module_id == "chat_history_query" and hasattr(module, "config"):
+                self.config.chat_history_query = module.config
             if module_id == "word_cloud" and hasattr(module, "config"):
                 self.config.word_cloud = module.config
             if module_id == "user_profile" and hasattr(module, "config"):

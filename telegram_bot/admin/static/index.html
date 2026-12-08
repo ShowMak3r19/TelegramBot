@@ -91,8 +91,8 @@
                 <span id="sidebarTgDot" class="pulse-dot" aria-hidden="true"></span>
                 <span id="sidebarTgState">连接中</span>
               </button>
-              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.5.1，点击查看更新日志" aria-haspopup="dialog">
-                <span id="topbarVersionText">v1.5.1</span>
+              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.6.0，点击查看更新日志" aria-haspopup="dialog">
+                <span id="topbarVersionText">v1.6.0</span>
                 <span id="topbarVersionBadge" class="version-update-badge hidden" aria-hidden="true">新</span>
               </button>
               <div class="service-cluster">
@@ -198,6 +198,9 @@
               </button>
               <button class="nav-item" data-view="moduleGroupModeration" data-module-nav="group_moderation" data-tooltip="群组管理">
                 <span class="nav-ico" data-icon="group_moderation"></span><span class="nav-label">群组管理</span><span class="nav-dot" aria-hidden="true"></span>
+              </button>
+              <button class="nav-item" data-view="moduleChatHistoryQuery" data-module-nav="chat_history_query" data-tooltip="聊天历史">
+                <span class="nav-ico" data-icon="chat_history_query"></span><span class="nav-label">聊天历史</span><span class="nav-dot" aria-hidden="true"></span>
               </button>
             </div>
 
@@ -1085,6 +1088,130 @@
                   <span class="tag">支持封禁频道马甲广告号</span>
                   <span class="tag">删前先归档全部近期发言</span>
                   <span class="tag">审计记录支持一键解封</span>
+                </div>
+              </section>
+            </aside>
+          </div>
+        </section>
+
+        <!-- ==================== MODULE: CHAT HISTORY QUERY ==================== -->
+        <section id="moduleChatHistoryQuery" class="view" data-module-view="chat_history_query" data-save-btn="saveChatHistoryQueryConfig">
+          <div class="module-banner">
+            <div class="module-banner-meta">
+              <label class="switch module-inline-switch" title="启用或禁用聊天历史">
+                <input type="checkbox" data-module-toggle="chat_history_query" aria-label="聊天历史总开关" />
+                <span></span>
+              </label>
+              <div class="banner-tags red-packet-summary">
+                <span id="chatHistoryQueryModuleState" class="tag">模块状态</span>
+                <span id="chatHistoryQueryMetrics" class="tag">撤回留存 0 条 · 统计 0 次</span>
+                <span class="tag">仅响应自己发出的命令</span>
+              </div>
+            </div>
+            <div class="module-actions">
+              <button id="saveChatHistoryQueryConfig" class="primary" type="button">保存聊天历史配置</button>
+            </div>
+          </div>
+
+          <div class="workspace-layout">
+            <div class="workspace-main">
+              <form id="chatHistoryQuerySettingsForm" class="setting-form">
+                <section class="section-card">
+                  <div class="section-head">
+                    <div>
+                      <h3>查询指令与清理</h3>
+                      <p class="hint">回复群友消息或指定 @用户名 查询群内发言统计（优先本地库，未完成回填时自动现查），以及查询本群或指定用户的已撤回消息。</p>
+                    </div>
+                  </div>
+                  <div class="form-grid">
+                    <label class="field">
+                      <span>发言统计指令（每行一个）</span>
+                      <textarea name="stat_command_prefixes" rows="3" class="mono-input" placeholder="/stat&#10;/tj&#10;发言统计"></textarea>
+                    </label>
+                    <label class="field">
+                      <span>防撤回查询指令（每行一个）</span>
+                      <textarea name="recall_command_prefixes" rows="3" class="mono-input" placeholder="/recall&#10;/ch&#10;查撤回"></textarea>
+                    </label>
+                    <label class="inline-setting toggle-row wide-field">
+                      <div><span>执行后自动删除触发指令</span><small>发送结果前移除自己发出的触发指令，且统计与防撤回结果均单独发送不回复目标用户</small></div>
+                      <input name="delete_command" type="checkbox" />
+                    </label>
+                  </div>
+                </section>
+
+                <section class="section-card">
+                  <div class="section-head">
+                    <div>
+                      <h3>防撤回捕获与发送策略</h3>
+                      <p class="hint">实时监听群内删除事件并将本地已留存的消息记入撤回记录，不删除原归档文字。</p>
+                    </div>
+                  </div>
+                  <div class="form-grid cols-2">
+                    <label class="field wide-field">
+                      <span>撤回内容默认发送位置</span>
+                      <select name="recall_delivery">
+                        <option value="group">当前群单独发送（不回复任何人）</option>
+                        <option value="saved">私密发到自己的「收藏夹 (Saved Messages)」</option>
+                      </select>
+                    </label>
+                    <label class="field">
+                      <span>默认查询条数（1–50）</span>
+                      <input name="recall_default_limit" type="number" min="1" max="50" step="1" />
+                    </label>
+                    <label class="field">
+                      <span>单次查询上限（1–50）</span>
+                      <input name="recall_max_limit" type="number" min="1" max="50" step="1" />
+                    </label>
+                    <label class="field">
+                      <span>撤回记录保留天数（0 为永久）</span>
+                      <input name="recall_retention_days" type="number" min="0" max="3650" step="1" />
+                    </label>
+                    <label class="field">
+                      <span>撤回记录最大条数</span>
+                      <input name="recall_max_records" type="number" min="100" max="50000" step="100" />
+                    </label>
+                    <label class="inline-setting toggle-row wide-field">
+                      <div><span>忽略本账号自己删除的消息</span><small>推荐开启，避免清理指令或自己撤回的消息污染群内撤回记录</small></div>
+                      <input name="recall_ignore_self" type="checkbox" />
+                    </label>
+                    <label class="inline-setting toggle-row wide-field">
+                      <div><span>纯媒体撤回记录类型占位</span><small>图片、贴纸、语音等无文字媒体不下载文件，被撤回时仅标记类型如 [图片]/[贴纸]</small></div>
+                      <input name="capture_media_placeholders" type="checkbox" />
+                    </label>
+                  </div>
+                </section>
+              </form>
+              <div class="ai-save-panel inline-save">
+                <span id="chatHistoryQuerySaveState" class="hint">保存后新的发言统计与防撤回指令会实时生效。</span>
+              </div>
+            </div>
+
+            <aside class="workspace-aside">
+              <section class="aside-card">
+                <h4>发言统计用法</h4>
+                <div class="gif-help command-chips">
+                  <span class="tag copy-cmd" data-copy="/stat">回复某人发 /stat</span>
+                  <span class="tag copy-cmd" data-copy="/stat @username">/stat @用户名</span>
+                  <span class="tag copy-cmd" data-copy="/stat live">回复某人发 /stat live（强制现查）</span>
+                  <span class="tag copy-cmd" data-copy="/stat all">回复某人发 /stat all（查全部监控群）</span>
+                </div>
+              </section>
+              <section class="aside-card">
+                <h4>防撤回用法</h4>
+                <div class="gif-help command-chips">
+                  <span class="tag copy-cmd" data-copy="/recall">/recall（查本群最近撤回）</span>
+                  <span class="tag copy-cmd" data-copy="/recall 5">/recall 5（查本群最近 5 条）</span>
+                  <span class="tag copy-cmd" data-copy="/recall @username">/recall @用户名（查指定人撤回）</span>
+                  <span class="tag copy-cmd" data-copy="/recall me">/recall me（单次私发收藏夹）</span>
+                </div>
+              </section>
+              <section class="aside-card">
+                <h4>口径说明</h4>
+                <div class="gif-help">
+                  <span class="tag">回填完成群优先走本地库，毫秒出数</span>
+                  <span class="tag">未回填完成或带 live 自动现查 Telegram</span>
+                  <span class="tag">防撤回仅捕获模块启用后删除的消息</span>
+                  <span class="tag">统计与防撤回结果均单独发送不回复对方</span>
                 </div>
               </section>
             </aside>
@@ -2579,7 +2706,7 @@
             <div>
               <div class="changelog-head-row">
                 <h2 id="changelogDialogTitle">版本更新日志</h2>
-                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.5.1</span>
+                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.6.0</span>
                 <span id="changelogUpdateHeaderBadge" class="changelog-update-pill hidden"></span>
               </div>
               <p id="changelogDialogSubtitle">记录 Telebot 各版本的功能更新、问题修复与架构演进</p>
@@ -2652,7 +2779,7 @@
     </section>
 
     <div id="toastHost" class="toast-host" aria-live="polite" aria-atomic="true"></div>
-    <script src="/app.js?v=20261208b"></script>
-    <script src="/ui_studio.js?v=20261208b"></script>
+    <script src="/app.js?v=20261208c"></script>
+    <script src="/ui_studio.js?v=20261208c"></script>
   </body>
 </html>

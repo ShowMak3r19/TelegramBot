@@ -155,10 +155,12 @@ class TelegramAdapter:
         project_root: Path,
         callback: MessageCallback,
         proxy_config: ProxyConfig | None = None,
+        deleted_callback: MessageCallback | None = None,
     ) -> None:
         self.config = config
         self.project_root = project_root
         self.callback = callback
+        self.deleted_callback = deleted_callback
         self.proxy_config = proxy_config
         self.client: Any | None = None
         self._programmatic_messages = ProgrammaticMessageTracker()
@@ -194,6 +196,10 @@ class TelegramAdapter:
     def add_authorized_listener(self, listener: Callable[[], Any]) -> None:
         """扫码或两步验证登录成功并上线后回调。"""
         self._authorized_listeners.append(listener)
+
+    def set_deleted_callback(self, callback: MessageCallback | None) -> None:
+        """设置消息删除事件（MessageDeleted）回调，用于防撤回记录。"""
+        self.deleted_callback = callback
 
     def _get_qr_lock(self) -> asyncio.Lock:
         if self._qr_lock is None:
@@ -272,6 +278,11 @@ class TelegramAdapter:
                 except Exception:
                     pass
                 await self._handle_monitored_event(event, "edited message")
+
+            if hasattr(events_mod, "MessageDeleted"):
+                @client.on(events_mod.MessageDeleted)
+                async def _on_message_deleted(event: Any) -> None:
+                    await self._handle_deleted_event(event)
         try:
             setattr(client, "_tgbot_handlers_attached", True)
         except Exception:
@@ -412,6 +423,28 @@ class TelegramAdapter:
         if self._should_monitor(event):
             self._log_monitored_message(event, event_name)
             await self.callback(event)
+
+    async def _handle_deleted_event(self, event: Any) -> None:
+        if self.deleted_callback is None:
+            return
+        chat_id = getattr(event, "chat_id", None)
+        if chat_id is not None:
+            if not self._should_monitor(event):
+                return
+        else:
+            id_set, username_set = self._monitored_group_sets()
+            if id_set and not username_set and all(item.startswith("-100") for item in id_set):
+                # 仅监控超级群时，无 chat_id 的 UpdateDeleteMessages 必然来自普通群/私聊，直接跳过
+                return
+        deleted_ids = getattr(event, "deleted_ids", None) or []
+        if not deleted_ids:
+            return
+        logger.debug(
+            "Monitored Telegram message deleted: chat_id=%s count=%s",
+            chat_id,
+            len(deleted_ids),
+        )
+        await self.deleted_callback(event)
 
     async def stop(self) -> None:
         await self._cleanup_qr_flow()
