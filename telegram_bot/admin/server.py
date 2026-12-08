@@ -314,6 +314,61 @@ class AdminServer:
                             query=search_q,
                         )
                     )
+                elif parsed.path == "/api/modules/group_moderation/actions":
+                    try:
+                        page = max(1, int(query.get("page", ["1"])[0]))
+                        page_size = max(1, min(int(query.get("page_size", ["20"])[0]), 200))
+                    except ValueError:
+                        self._json({"ok": False, "error": "invalid pagination parameter"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    filter_key = query.get("filter", ["all"])[0]
+                    search_q = query.get("q", [""])[0]
+                    self._json(
+                        app.query_group_moderation_actions(
+                            page=page,
+                            page_size=page_size,
+                            filter_key=filter_key,
+                            query=search_q,
+                        )
+                    )
+                elif parsed.path.startswith("/api/modules/group_moderation/actions/") and parsed.path.endswith("/messages"):
+                    parts = [seg for seg in parsed.path.split("/") if seg]
+                    if len(parts) != 6:
+                        self.send_error(HTTPStatus.NOT_FOUND)
+                        return
+                    try:
+                        action_id = int(parts[4])
+                    except ValueError:
+                        self._json({"ok": False, "error": "invalid action_id"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    detail = app.get_group_moderation_action_detail(action_id)
+                    if detail is None:
+                        self._json({"ok": False, "error": "record not found"}, HTTPStatus.NOT_FOUND)
+                        return
+                    self._json({"ok": True, **detail})
+                elif parsed.path == "/api/modules/group_moderation/samples/export":
+                    chat_filter = query.get("chat_id", [""])[0]
+                    fmt = query.get("format", ["jsonl"])[0].strip().lower()
+                    samples = app.export_group_moderation_samples(chat_id=chat_filter)
+                    if fmt == "json":
+                        payload = json.dumps({"count": len(samples), "samples": samples}, ensure_ascii=False, indent=2).encode("utf-8")
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Content-Disposition", 'attachment; filename="group-moderation-spam-samples.json"')
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                    else:
+                        lines = [json.dumps(item, ensure_ascii=False) for item in samples]
+                        payload = ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+                        self.send_header("Content-Disposition", 'attachment; filename="group-moderation-spam-samples.jsonl"')
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
                 elif parsed.path.startswith("/api/modules/"):
                     module_id = parsed.path.rsplit("/", 1)[-1]
                     module = app.modules.get(module_id)
@@ -533,6 +588,25 @@ class AdminServer:
                         self._json(
                             {"ok": status == HTTPStatus.OK, "result": result, "error": result.get("detail", ""),
                              "module": module.card.__dict__ if module else None},
+                            status,
+                        )
+                    elif parsed.path == "/api/modules/group_moderation/unkick":
+                        body = self._body_json()
+                        result = app.unkick_group_moderation_target(
+                            chat_id=str(body.get("chat_id") or "").strip(),
+                            target_id=str(body.get("target_id") or "").strip(),
+                            target_username=str(body.get("target_username") or "").strip(),
+                            target_name=str(body.get("target_name") or "").strip(),
+                            target_kind=str(body.get("target_kind") or "user").strip(),
+                            reason=str(body.get("reason") or "").strip(),
+                        )
+                        module = app.modules.get("group_moderation")
+                        status = HTTPStatus.OK if result.get("ok") else HTTPStatus.CONFLICT
+                        self._json(
+                            {
+                                **result,
+                                "module": module.card.__dict__ if module else None,
+                            },
                             status,
                         )
                     elif parsed.path == "/api/ui/wallpaper":

@@ -17,6 +17,7 @@ from .base import FeatureModule, ModuleCard
 from .chat_games import ChatGamesModule
 from .checkin import CheckinModule
 from .gif import GifModule
+from .group_moderation import GroupModerationModule
 from .magnet_import import MagnetImportModule
 from .nono_avatar_sync import NonoAvatarSyncModule
 from .red_packet import RedPacketModule
@@ -253,6 +254,21 @@ def create_default_registry(
                 config=asdict(config.auto_forward),
             ),
             config.auto_forward,
+        )
+    )
+    registry.register(
+        GroupModerationModule(
+            ModuleCard(
+                id="group_moderation",
+                name="群组管理",
+                description="回复广告消息发送 /kick 一键删除历史消息并封禁，支持 /unkick 解封与广告发言样本归档。",
+                category="automation",
+                enabled=config.modules.group_moderation,
+                config=asdict(config.group_moderation),
+            ),
+            config.group_moderation,
+            project_root,
+            chat_history,
         )
     )
     registry.register(

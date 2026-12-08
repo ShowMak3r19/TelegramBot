@@ -194,6 +194,24 @@ def test_admin_badge_icons_cover_modules_and_menus() -> None:
     required_keys = registered_module_ids | menu_icons
     missing_keys = sorted(required_keys - badge_keys)
     assert missing_keys == [], f"Missing badge icon definitions: {missing_keys}"
+
+
+def test_group_moderation_admin_view_and_audit_dialog_present() -> None:
+    admin_static = ROOT / "telegram_bot" / "admin" / "static"
+    app_js = (admin_static / "app.js").read_text(encoding="utf-8")
+    index_html = (admin_static / "index.html").read_text(encoding="utf-8")
+    ui_studio_js = (admin_static / "ui_studio.js").read_text(encoding="utf-8")
+
+    assert 'group_moderation: "moduleGroupModeration"' in app_js
+    assert 'moduleGroupModeration: "group_moderation"' in app_js
+    assert 'data-view="moduleGroupModeration"' in index_html
+    assert 'id="moduleGroupModeration"' in index_html
+    assert 'id="groupModerationSettingsForm"' in index_html
+    assert 'id="groupModerationAuditDialog"' in index_html
+    assert "`/api/modules/group_moderation/actions?" in app_js
+    assert '"/api/modules/group_moderation/samples/export?format=jsonl"' in app_js
+    assert '"/api/modules/group_moderation/unkick"' in app_js
+    assert 'id: "moduleGroupModeration"' in ui_studio_js
     assert "ui-badge-svg" in app_js
 
 

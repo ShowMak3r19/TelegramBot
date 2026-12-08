@@ -98,6 +98,7 @@ class ModuleSwitchConfig:
     gif: bool = False
     checkin: bool = False
     auto_forward: bool = False
+    group_moderation: bool = False
     word_cloud: bool = False
     user_profile: bool = False
     quote: bool = False
@@ -235,6 +236,22 @@ class AutoForwardConfig:
     quote_command_prefixes: list[str] = field(default_factory=lambda: [",quote"])
     link_command_prefixes: list[str] = field(default_factory=lambda: [",link"])
     delete_command: bool = True
+
+
+@dataclass
+class GroupModerationConfig:
+    kick_command_prefixes: list[str] = field(default_factory=lambda: ["/kick"])
+    unkick_command_prefixes: list[str] = field(default_factory=lambda: ["/unkick"])
+    # 留空时沿用全局监听群组；填写群 ID 或 @用户名 后仅在白名单内生效。
+    allowed_groups: list[str] = field(default_factory=list)
+    delete_all_messages: bool = True
+    report_spam: bool = False
+    delete_command: bool = True
+    # 群内执行提示保留秒数（0 表示成功时直接静默删除指令消息，不留回执）。
+    feedback_delete_after_seconds: int = 3
+    # 封禁前抓取该被封账号在当前群的近期发言条数上限（与本地归档合并去重）。
+    capture_history_limit: int = 100
+    database_path: str = "runtime/data/group_moderation.sqlite3"
 
 
 @dataclass
@@ -539,6 +556,7 @@ class AppConfig:
     gif: GifConfig = field(default_factory=GifConfig)
     checkin: CheckinConfig = field(default_factory=CheckinConfig)
     auto_forward: AutoForwardConfig = field(default_factory=AutoForwardConfig)
+    group_moderation: GroupModerationConfig = field(default_factory=GroupModerationConfig)
     word_cloud: WordCloudConfig = field(default_factory=WordCloudConfig)
     user_profile: UserProfileConfig = field(default_factory=UserProfileConfig)
     quote: QuoteConfig = field(default_factory=QuoteConfig)
@@ -611,6 +629,7 @@ class AppConfig:
                 state_store=str(data.get("checkin", {}).get("state_store") or "runtime/data/checkin_state.json"),
             ),
             auto_forward=_auto_forward_config_from_dict(data.get("auto_forward", {})),
+            group_moderation=group_moderation_config_from_dict(data.get("group_moderation", {})),
             word_cloud=_word_cloud_config_from_dict(data.get("word_cloud", {})),
             user_profile=user_profile_config_from_dict(data.get("user_profile", {})),
             quote=_quote_config_from_dict(data.get("quote", {})),
@@ -906,6 +925,35 @@ def _auto_forward_config_from_dict(data: Any) -> AutoForwardConfig:
         quote_command_prefixes=quote_prefixes,
         link_command_prefixes=link_prefixes,
         delete_command=bool(data.get("delete_command", defaults.delete_command)),
+    )
+
+
+def group_moderation_config_from_dict(data: Any) -> GroupModerationConfig:
+    defaults = GroupModerationConfig()
+    if not isinstance(data, dict):
+        return defaults
+    raw_allowed = data.get("allowed_groups")
+    allowed_groups = _clean_string_list(raw_allowed) if isinstance(raw_allowed, list) else list(defaults.allowed_groups)
+    return GroupModerationConfig(
+        kick_command_prefixes=_list_or_default(data.get("kick_command_prefixes"), defaults.kick_command_prefixes),
+        unkick_command_prefixes=_list_or_default(data.get("unkick_command_prefixes"), defaults.unkick_command_prefixes),
+        allowed_groups=allowed_groups,
+        delete_all_messages=bool(data.get("delete_all_messages", defaults.delete_all_messages)),
+        report_spam=bool(data.get("report_spam", defaults.report_spam)),
+        delete_command=bool(data.get("delete_command", defaults.delete_command)),
+        feedback_delete_after_seconds=_clamped_int(
+            data.get("feedback_delete_after_seconds"),
+            defaults.feedback_delete_after_seconds,
+            0,
+            60,
+        ),
+        capture_history_limit=_clamped_int(
+            data.get("capture_history_limit"),
+            defaults.capture_history_limit,
+            1,
+            500,
+        ),
+        database_path=str(data.get("database_path") or defaults.database_path).strip() or defaults.database_path,
     )
 
 

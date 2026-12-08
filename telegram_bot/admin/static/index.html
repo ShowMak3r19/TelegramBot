@@ -50,7 +50,7 @@
         } catch (_e) {}
       })();
     </script>
-    <link rel="stylesheet" href="/styles.css?v=20261204e" />
+    <link rel="stylesheet" href="/styles.css?v=20261208a" />
   </head>
   <body>
     <!-- Full-Viewport Ambient Wallpaper & Dynamic Motion Stage -->
@@ -91,8 +91,8 @@
                 <span id="sidebarTgDot" class="pulse-dot" aria-hidden="true"></span>
                 <span id="sidebarTgState">连接中</span>
               </button>
-              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.4.4，点击查看更新日志" aria-haspopup="dialog">
-                <span id="topbarVersionText">v1.4.6</span>
+              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.5.0，点击查看更新日志" aria-haspopup="dialog">
+                <span id="topbarVersionText">v1.5.0</span>
                 <span id="topbarVersionBadge" class="version-update-badge hidden" aria-hidden="true">新</span>
               </button>
               <div class="service-cluster">
@@ -195,6 +195,9 @@
               </button>
               <button class="nav-item" data-view="moduleAutoForward" data-module-nav="auto_forward" data-tooltip="自动转发">
                 <span class="nav-ico" data-icon="auto_forward"></span><span class="nav-label">自动转发</span><span class="nav-dot" aria-hidden="true"></span>
+              </button>
+              <button class="nav-item" data-view="moduleGroupModeration" data-module-nav="group_moderation" data-tooltip="群组管理">
+                <span class="nav-ico" data-icon="group_moderation"></span><span class="nav-label">群组管理</span><span class="nav-dot" aria-hidden="true"></span>
               </button>
             </div>
 
@@ -975,6 +978,113 @@
                   <span class="tag copy-cmd" data-copy=",copy">,copy：只复制文本，不显示原作者</span>
                   <span class="tag copy-cmd" data-copy=",quote">,quote：带“来自 X”前缀引用包装</span>
                   <span class="tag copy-cmd" data-copy=",link">,link：公开群消息链接</span>
+                </div>
+              </section>
+            </aside>
+          </div>
+        </section>
+
+        <!-- ==================== MODULE: GROUP MODERATION ==================== -->
+        <section id="moduleGroupModeration" class="view" data-module-view="group_moderation" data-save-btn="saveGroupModerationConfig">
+          <div class="module-banner">
+            <div class="module-banner-meta">
+              <label class="switch module-inline-switch" title="启用或禁用群组管理">
+                <input type="checkbox" data-module-toggle="group_moderation" aria-label="群组管理总开关" />
+                <span></span>
+              </label>
+              <div class="banner-tags red-packet-summary">
+                <span id="groupModerationModuleState" class="tag">模块状态</span>
+                <span id="groupModerationCounts" class="tag">封禁 0 · 解封 0 · 样本 0 条</span>
+                <span class="tag">仅响应自己发出的命令</span>
+              </div>
+            </div>
+            <div class="module-actions">
+              <button id="groupModerationAuditBtn" type="button">审计与样本记录</button>
+              <button id="groupModerationExportBtn" type="button">导出样本 (JSONL)</button>
+              <button id="saveGroupModerationConfig" class="primary" type="button">保存群组管理配置</button>
+            </div>
+          </div>
+
+          <div class="workspace-layout">
+            <div class="workspace-main">
+              <form id="groupModerationSettingsForm" class="setting-form">
+                <section class="section-card">
+                  <div class="section-head">
+                    <div>
+                      <h3>指令与生效群组</h3>
+                      <p class="hint">在监听群组中回复广告消息发送封禁指令，一键清空历史发言并永久封禁；白名单留空时自动沿用系统「监听群组」。</p>
+                    </div>
+                  </div>
+                  <div class="form-grid">
+                    <label class="field"><span>删除并封禁指令（每行一个）</span><textarea name="kick_command_prefixes" rows="2" class="mono-input" placeholder="/kick"></textarea></label>
+                    <label class="field"><span>解封指令（每行一个）</span><textarea name="unkick_command_prefixes" rows="2" class="mono-input" placeholder="/unkick"></textarea></label>
+                    <label class="field wide-field">
+                      <span>模块群组白名单（可选，每行一个群 ID 或 @用户名）</span>
+                      <textarea name="allowed_groups" rows="3" class="mono-input" placeholder="留空则沿用系统配置中的监听群组"></textarea>
+                    </label>
+                  </div>
+                </section>
+
+                <section class="section-card">
+                  <div class="section-head">
+                    <div>
+                      <h3>封禁策略与广告发言归档</h3>
+                      <p class="hint">执行封禁前会自动采集目标账号在群内的近期发言（正文、媒体类型、转发来源与外链），存入本地样本库以便复查与后续自动禁言。</p>
+                    </div>
+                  </div>
+                  <div class="form-grid cols-2">
+                    <label class="inline-setting toggle-row wide-field">
+                      <div><span>删除该用户在本群的全部历史消息</span><small>超级群原生一键清空历史；普通群自动降级删除当前消息</small></div>
+                      <input name="delete_all_messages" type="checkbox" />
+                    </label>
+                    <label class="inline-setting toggle-row wide-field">
+                      <div><span>封禁时同时向 Telegram 举报垃圾广告</span><small>默认关闭，开启后在删消息前附带提交官方垃圾信息举报</small></div>
+                      <input name="report_spam" type="checkbox" />
+                    </label>
+                    <label class="inline-setting toggle-row wide-field">
+                      <div><span>执行后自动删除触发指令</span><small>保持群聊整洁，不留下尴尬的封禁命令尾巴</small></div>
+                      <input name="delete_command" type="checkbox" />
+                    </label>
+                    <label class="field">
+                      <span>回执自毁延时（秒，0 为静默直删）</span>
+                      <input name="feedback_delete_after_seconds" type="number" min="0" max="60" step="1" />
+                    </label>
+                    <label class="field">
+                      <span>封禁前抓取发言上限（条）</span>
+                      <input name="capture_history_limit" type="number" min="1" max="500" step="10" />
+                    </label>
+                  </div>
+                </section>
+              </form>
+              <div class="ai-save-panel inline-save">
+                <span id="groupModerationSaveState" class="hint">保存后新的群组管理指令会实时使用新配置。</span>
+              </div>
+            </div>
+
+            <aside class="workspace-aside">
+              <section class="aside-card">
+                <h4>最近执行动态</h4>
+                <p id="groupModerationLast" class="hint status-block">暂无封禁或解封记录</p>
+                <div class="gif-help">
+                  <button id="groupModerationAsideAuditBtn" type="button" class="ghost-btn compact-btn">查看全部审计与样本</button>
+                </div>
+              </section>
+              <section class="aside-card">
+                <h4>指令示例</h4>
+                <div class="gif-help command-chips">
+                  <span class="tag copy-cmd" data-copy="/kick">回复广告发 /kick</span>
+                  <span class="tag copy-cmd" data-copy="/kick 广告引流">带备注 /kick 广告引流</span>
+                  <span class="tag copy-cmd" data-copy="/unkick @username">/unkick @用户名</span>
+                  <span class="tag copy-cmd" data-copy="/unkick ">/unkick 用户ID</span>
+                </div>
+              </section>
+              <section class="aside-card">
+                <h4>安全边界</h4>
+                <div class="gif-help">
+                  <span class="tag">自动避开自己、群主与管理员</span>
+                  <span class="tag">支持封禁频道马甲广告号</span>
+                  <span class="tag">删前先归档全部近期发言</span>
+                  <span class="tag">审计记录支持一键解封</span>
                 </div>
               </section>
             </aside>
@@ -2409,6 +2519,56 @@
       </div>
     </div>
 
+    <!-- Group Moderation Audit & Spam Samples Modal -->
+    <div id="groupModerationAuditDialog" class="glass-dialog-wrap hidden" role="dialog" aria-modal="true" aria-labelledby="groupModerationAuditTitle">
+      <div class="glass-dialog-backdrop" data-close-group-moderation-audit></div>
+      <div class="glass-dialog magnet-history-dialog">
+        <header class="glass-dialog-head">
+          <div class="glass-dialog-title">
+            <span class="nav-ico dialog-ico" data-icon="group_moderation"></span>
+            <div>
+              <h2 id="groupModerationAuditTitle">群组管理审计与广告样本</h2>
+              <p id="groupModerationAuditSubtitle">完整留存封禁 / 解封记录及被封账号发言样本 · 支持展开原话、一键解封与导出训练语料</p>
+            </div>
+          </div>
+          <button type="button" class="icon-btn dialog-close-btn" data-close-group-moderation-audit aria-label="关闭审计记录">✕</button>
+        </header>
+        <div class="glass-dialog-body">
+          <div class="magnet-history-toolbar">
+            <div class="segmented-bar compact" id="groupModerationAuditFilter" role="tablist" aria-label="记录类型筛选">
+              <button type="button" class="seg-btn active" data-mod-filter="all">全部</button>
+              <button type="button" class="seg-btn" data-mod-filter="kick">已封禁</button>
+              <button type="button" class="seg-btn" data-mod-filter="unkick">已解封</button>
+              <button type="button" class="seg-btn" data-mod-filter="failed">失败</button>
+            </div>
+            <div class="magnet-history-toolbar-right">
+              <div class="search-input-wrap compact">
+                <span class="nav-ico" data-icon="search"></span>
+                <input id="groupModerationAuditSearch" type="search" placeholder="搜索群名、用户、ID 或被删广告内容…" autocomplete="off" />
+              </div>
+              <button id="groupModerationDialogExport" type="button" class="ghost-btn compact-btn" title="下载全部去重广告发言样本 (JSONL)">
+                <span class="nav-ico mini-ico" data-icon="download"></span>
+                <span>导出样本</span>
+              </button>
+              <button id="groupModerationAuditRefresh" type="button" class="ghost-btn compact-btn" title="刷新最新审计记录">
+                <span class="nav-ico mini-ico" data-icon="refresh"></span>
+                <span>刷新</span>
+              </button>
+            </div>
+          </div>
+          <div id="groupModerationAuditMeta" class="magnet-history-meta"></div>
+          <div id="groupModerationAuditList" class="magnet-history-list"></div>
+        </div>
+        <nav id="groupModerationAuditPagination" class="magnet-history-pager hidden" aria-label="审计记录分页"></nav>
+        <footer class="glass-dialog-foot">
+          <span id="groupModerationAuditFootHint" class="hint">全量保留封禁/解封记录与被删广告发言样本，可供后续自动禁言分析使用。</span>
+          <div class="transfer-foot-actions">
+            <button type="button" class="primary" data-close-group-moderation-audit>关闭</button>
+          </div>
+        </footer>
+      </div>
+    </div>
+
     <!-- Version Changelog Modal -->
     <div id="changelogDialog" class="glass-dialog-wrap hidden" role="dialog" aria-modal="true" aria-labelledby="changelogDialogTitle">
       <div class="glass-dialog-backdrop" data-close-changelog></div>
@@ -2419,7 +2579,7 @@
             <div>
               <div class="changelog-head-row">
                 <h2 id="changelogDialogTitle">版本更新日志</h2>
-                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.4.6</span>
+                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.5.0</span>
                 <span id="changelogUpdateHeaderBadge" class="changelog-update-pill hidden"></span>
               </div>
               <p id="changelogDialogSubtitle">记录 Telebot 各版本的功能更新、问题修复与架构演进</p>
@@ -2492,7 +2652,7 @@
     </section>
 
     <div id="toastHost" class="toast-host" aria-live="polite" aria-atomic="true"></div>
-    <script src="/app.js?v=20261204e"></script>
-    <script src="/ui_studio.js?v=20261204d"></script>
+    <script src="/app.js?v=20261208a"></script>
+    <script src="/ui_studio.js?v=20261208a"></script>
   </body>
 </html>

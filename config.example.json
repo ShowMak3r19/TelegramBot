@@ -1,6 +1,6 @@
 {
   "project_name": "Telebot",
-  "version": "1.4.6",
+  "version": "1.5.0",
   "admin": {
     "host": "127.0.0.1",
     "port": 8088,
@@ -56,6 +56,7 @@
     "gif": false,
     "checkin": false,
     "auto_forward": false,
+    "group_moderation": false,
     "word_cloud": false,
     "user_profile": false,
     "quote": false,
@@ -182,6 +183,21 @@
       ",link"
     ],
     "delete_command": true
+  },
+  "group_moderation": {
+    "kick_command_prefixes": [
+      "/kick"
+    ],
+    "unkick_command_prefixes": [
+      "/unkick"
+    ],
+    "allowed_groups": [],
+    "delete_all_messages": true,
+    "report_spam": false,
+    "delete_command": true,
+    "feedback_delete_after_seconds": 3,
+    "capture_history_limit": 100,
+    "database_path": "runtime/data/group_moderation.sqlite3"
   },
   "word_cloud": {
     "command_prefixes": [

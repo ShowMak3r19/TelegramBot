@@ -46,6 +46,7 @@ _MODULE_CONFIG_ATTRS: dict[str, str] = {
     "gif": "gif",
     "checkin": "checkin",
     "auto_forward": "auto_forward",
+    "group_moderation": "group_moderation",
     "word_cloud": "word_cloud",
     "user_profile": "user_profile",
     "quote": "quote",
@@ -571,6 +572,91 @@ class TelegramBotApplication:
             return {"status": "failed", "detail": "模块不可用"}
         return asyncio.run_coroutine_threadsafe(module.sync_channel_history(force=force), self.loop).result(timeout=120)
 
+    def query_group_moderation_actions(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+        filter_key: str = "all",
+        query: str = "",
+    ) -> dict[str, Any]:
+        module = self.modules.get("group_moderation")
+        if module is None or not hasattr(module, "query_actions"):
+            return {
+                "items": [],
+                "page": 1,
+                "page_size": max(1, min(int(page_size or 20), 200)),
+                "total": 0,
+                "filtered_total": 0,
+                "total_pages": 1,
+                "filter": "all",
+                "query": "",
+                "counts": {
+                    "all": 0,
+                    "kick": 0,
+                    "unkick": 0,
+                    "failed": 0,
+                    "spam_messages": 0,
+                    "unique_banned_targets": 0,
+                },
+            }
+        return module.query_actions(
+            page=page,
+            page_size=page_size,
+            filter_key=filter_key,
+            query=query,
+        )
+
+    def get_group_moderation_action_detail(self, action_id: int) -> dict[str, Any] | None:
+        module = self.modules.get("group_moderation")
+        if module is None or not hasattr(module, "get_action_detail"):
+            return None
+        return module.get_action_detail(action_id)
+
+    def export_group_moderation_samples(self, *, chat_id: str = "", limit: int = 50_000) -> list[dict[str, Any]]:
+        module = self.modules.get("group_moderation")
+        if module is None or not hasattr(module, "export_spam_samples"):
+            return []
+        return module.export_spam_samples(chat_id=chat_id, limit=limit)
+
+    def unkick_group_moderation_target(
+        self,
+        *,
+        chat_id: str,
+        target_id: str,
+        target_username: str = "",
+        target_name: str = "",
+        target_kind: str = "user",
+        reason: str = "",
+    ) -> dict[str, Any]:
+        module = self.modules.get("group_moderation")
+        if module is None or not hasattr(module, "unkick_target"):
+            return {"ok": False, "error": "群组管理模块不可用"}
+        if not self.loop or not self.telegram.connected or self.telegram.client is None:
+            return {"ok": False, "error": "Telegram 客户端未连接，请上线后重试"}
+        cleaned_chat = str(chat_id or "").strip()
+        cleaned_target = str(target_id or "").strip()
+        if not cleaned_chat or not cleaned_target:
+            return {"ok": False, "error": "缺少群组 ID 或目标账号 ID"}
+        target_info = {
+            "target_id": cleaned_target,
+            "target_username": str(target_username or "").strip().lstrip("@"),
+            "target_name": str(target_name or "").strip() or cleaned_target,
+            "target_kind": str(target_kind or "user").strip().lower() or "user",
+        }
+        future = asyncio.run_coroutine_threadsafe(
+            module.unkick_target(
+                self.telegram.client,
+                cleaned_chat,
+                target_info,
+                chat_id=cleaned_chat,
+                source="admin_ui",
+                reason=str(reason or "").strip(),
+            ),
+            self.loop,
+        )
+        return future.result(timeout=30)
+
     def query_magnet_channel_history(
         self,
         *,
@@ -785,6 +871,8 @@ class TelegramBotApplication:
                 self.config.checkin = module.config
             if module_id == "auto_forward" and hasattr(module, "config"):
                 self.config.auto_forward = module.config
+            if module_id == "group_moderation" and hasattr(module, "config"):
+                self.config.group_moderation = module.config
             if module_id == "word_cloud" and hasattr(module, "config"):
                 self.config.word_cloud = module.config
             if module_id == "user_profile" and hasattr(module, "config"):

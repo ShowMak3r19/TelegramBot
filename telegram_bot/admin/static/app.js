@@ -93,6 +93,8 @@ const BADGE_ICONS = {
     '<rect class="ico-soft" x="4" y="5.8" width="16" height="14.4" rx="3.2"/><path class="ico-line" d="M8.5 3.8v3M15.5 3.8v3"/><path class="ico-line" d="M8.6 13.4l2.4 2.4 4.8-5.2"/>',
   auto_forward:
     '<path class="ico-soft" d="M4.2 12.2l15-6.8a.85.85 0 0 1 1.18 1.02l-3.6 12.4a.85.85 0 0 1-1.44.34l-3.1-3.3-3.6 1.7a.65.65 0 0 1-.92-.68l.45-3-3.97-1.18a.75.75 0 0 1 0-1.4z"/><path class="ico-line" d="M10.4 14.2L19 6.6"/>',
+  group_moderation:
+    '<path class="ico-soft" d="M12 3.2l7.4 3v5.4c0 4.6-3.1 7.9-7.4 9.2-4.3-1.3-7.4-4.6-7.4-9.2V6.2L12 3.2z"/><circle class="ico-line" cx="12" cy="11.6" r="3.4"/><path class="ico-line" d="M9.6 9.2l4.8 4.8"/>',
   magnet_import:
     '<path class="ico-soft" d="M6 5.2v6a6 6 0 0 0 12 0v-6h-3.6v6a2.4 2.4 0 0 1-4.8 0v-6z"/><rect class="ico-solid" x="6" y="4.5" width="3.6" height="3.2" rx="1"/><rect class="ico-solid" x="14.4" y="4.5" width="3.6" height="3.2" rx="1"/>',
   rex_widget_sync:
@@ -156,6 +158,7 @@ const MODULE_CATEGORY_KEYS = {
   quote: "media",
   checkin: "media",
   auto_forward: "media",
+  group_moderation: "media",
   magnet_import: "sync",
   rex_widget_sync: "sync",
   nono_avatar_sync: "sync",
@@ -181,6 +184,7 @@ const viewIconMap = {
   moduleWordCloud: "word_cloud",
   moduleCheckin: "checkin",
   moduleAutoForward: "auto_forward",
+  moduleGroupModeration: "group_moderation",
   moduleMagnetImport: "magnet_import",
   moduleRexWidgetSync: "rex_widget_sync",
   moduleNonoAvatarSync: "nono_avatar_sync",
@@ -209,6 +213,7 @@ const titles = {
   moduleWordCloud: ["词云", "当前群热词 · 图片统计"],
   moduleCheckin: ["自动签到", "定时发送 · 群组和 Bot 签到"],
   moduleAutoForward: ["自动转发", "回复转发 · ,re 快速回传"],
+  moduleGroupModeration: ["群组管理", "指令删除封禁 · 解封恢复 · 广告发言归档"],
   moduleMagnetImport: ["磁力数据导入", "监听 CSV 分享 · 自动导入 MagnetBoard"],
   moduleRexWidgetSync: ["Rex 模块同步", "监听模块分享频道 · 自动更新 Hub 合集"],
   moduleNonoAvatarSync: ["NONO 头像同步", "定期扫描神秘分享库 · 新图自动更新与补齐"],
@@ -232,6 +237,7 @@ const moduleViewMap = {
   word_cloud: "moduleWordCloud",
   checkin: "moduleCheckin",
   auto_forward: "moduleAutoForward",
+  group_moderation: "moduleGroupModeration",
   magnet_import: "moduleMagnetImport",
   rex_widget_sync: "moduleRexWidgetSync",
   nono_avatar_sync: "moduleNonoAvatarSync",
@@ -320,6 +326,7 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
     if (typeof closeNotifyPanel === "function" && closeNotifyPanel()) return;
     if (typeof closeChangelogDialog === "function" && closeChangelogDialog()) return;
+    if (typeof closeGroupModerationAuditDialog === "function" && closeGroupModerationAuditDialog()) return;
     if (typeof closeMagnetChannelHistoryDialog === "function" && closeMagnetChannelHistoryDialog()) return;
     if (typeof closeMagnetImportHistoryDialog === "function" && closeMagnetImportHistoryDialog()) return;
     if (window.uiStudio?.handleEscape?.()) return;
@@ -374,6 +381,7 @@ bindSaveButton("saveAiDecryptConfig", saveAiDecryptConfig, "AI 解密配置已�
 bindSaveButton("saveSendRedPacketConfig", saveSendRedPacketConfig, "发红包配置已保存");
 bindSaveButton("saveGifConfig", saveGifConfig, "GIF 配置已保存");
 bindSaveButton("saveAutoForwardConfig", saveAutoForwardConfig, "自动转发配置已保存");
+bindSaveButton("saveGroupModerationConfig", saveGroupModerationConfig, "群组管理配置已保存");
 bindSaveButton("saveMagnetImportConfig", saveMagnetImportConfig, "磁力数据导入配置已保存");
 bindSaveButton("saveRexWidgetSyncConfig", saveRexWidgetSyncConfig, "Rex 模块同步配置已保存");
 bindSaveButton("saveNonoAvatarSyncConfig", saveNonoAvatarSyncConfig, "NONO 头像同步配置已保存");
@@ -537,6 +545,7 @@ function moduleIconKey(moduleId) {
     word_cloud: "word_cloud",
     checkin: "checkin",
     auto_forward: "auto_forward",
+    group_moderation: "group_moderation",
     magnet_import: "magnet_import",
     rex_widget_sync: "rex_widget_sync",
     nono_avatar_sync: "nono_avatar_sync",
@@ -587,6 +596,10 @@ function prepareView(viewId) {
   if (viewId === "moduleAutoForward") {
     const module = findModule("auto_forward");
     if (module) fillAutoForwardSettings(module);
+  }
+  if (viewId === "moduleGroupModeration") {
+    const module = findModule("group_moderation");
+    if (module) fillGroupModerationSettings(module);
   }
   if (viewId === "moduleMagnetImport") {
     const module = findModule("magnet_import");
@@ -759,7 +772,7 @@ function renderDashboardKpis(data) {
   renderTelegramAccountRuntime(tg);
   window.uiStudio?.onSettingsUpdated?.(tg.monitored_groups || []);
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.4.6";
+    const versionText = project.version ? `v${project.version}` : "v1.5.0";
     const versionTextEl = document.getElementById("topbarVersionText");
     if (versionTextEl) {
       versionTextEl.textContent = versionText;
@@ -971,6 +984,9 @@ async function toggleModuleEnabled(moduleId, enabled) {
   }
   if (moduleId === "auto_forward" && document.getElementById("moduleAutoForward").classList.contains("active")) {
     fillAutoForwardSettings(result.module, enabled ? "模块已启用并实时生效" : "模块已禁用并实时生效");
+  }
+  if (moduleId === "group_moderation" && document.getElementById("moduleGroupModeration").classList.contains("active")) {
+    fillGroupModerationSettings(result.module, enabled ? "模块已启用并实时生效" : "模块已禁用并实时生效");
   }
   if (moduleId === "magnet_import" && document.getElementById("moduleMagnetImport").classList.contains("active")) {
     fillMagnetImportSettings(result.module, enabled ? "模块已启用并实时生效" : "模块已禁用并实时生效");
@@ -1945,6 +1961,550 @@ async function saveAutoForwardConfig() {
   return result;
 }
 
+const groupModerationAuditState = {
+  filter: "all",
+  query: "",
+  page: 1,
+  pageSize: 20,
+  loading: false,
+  error: "",
+  requestSeq: 0,
+  searchTimer: null,
+  data: null,
+  expanded: new Map(),
+  loadingDetail: new Set(),
+  unkickingIds: new Set(),
+};
+
+function formatGroupModerationTarget(item) {
+  const name = String(item?.target_name || "").trim();
+  const username = String(item?.target_username || "").trim().replace(/^@+/, "");
+  const tid = String(item?.target_id || "").trim();
+  const prefix = item?.target_kind === "channel" ? "[频道马甲] " : "";
+  if (name && username && name.toLowerCase() !== `@${username.toLowerCase()}`) {
+    return `${prefix}${name} (@${username})`;
+  }
+  return `${prefix}${name || (username ? `@${username}` : tid || "未知账号")}`;
+}
+
+function applyGroupModerationSnapshot(module) {
+  if (!module) return;
+  const index = state.modules.findIndex((item) => item.id === "group_moderation");
+  if (index >= 0) state.modules[index] = module;
+  if (document.getElementById("moduleGroupModeration")?.classList.contains("active")) {
+    fillGroupModerationSettings(module);
+  }
+}
+
+function fillGroupModerationSettings(module, notice = "") {
+  const config = module.config || {};
+  const form = document.getElementById("groupModerationSettingsForm");
+  if (!form) return;
+  setFormValue(form, "kick_command_prefixes", (config.kick_command_prefixes || ["/kick"]).join("\n"));
+  setFormValue(form, "unkick_command_prefixes", (config.unkick_command_prefixes || ["/unkick"]).join("\n"));
+  setFormLines(form, "allowed_groups", config.allowed_groups || []);
+  form.elements.delete_all_messages.checked = config.delete_all_messages !== false;
+  form.elements.report_spam.checked = Boolean(config.report_spam);
+  form.elements.delete_command.checked = config.delete_command !== false;
+  setFormValue(form, "feedback_delete_after_seconds", config.feedback_delete_after_seconds ?? 3);
+  setFormValue(form, "capture_history_limit", config.capture_history_limit ?? 100);
+
+  const stateEl = document.getElementById("groupModerationModuleState");
+  if (stateEl) {
+    stateEl.textContent = module.enabled ? "模块已启用" : "模块未启用";
+    stateEl.className = `tag ${module.enabled ? "enabled" : "disabled"}`;
+  }
+
+  const counts = module.metrics?.counts || {};
+  const countsEl = document.getElementById("groupModerationCounts");
+  if (countsEl) {
+    countsEl.textContent = `封禁 ${Number(counts.kick || 0)} · 解封 ${Number(counts.unkick || 0)} · 样本 ${Number(counts.spam_messages || 0)} 条`;
+  }
+
+  const last = module.metrics?.last || {};
+  const lastEl = document.getElementById("groupModerationLast");
+  if (lastEl) {
+    if (last && last.id) {
+      const actionLabel = last.status === "failed" ? "失败" : last.action === "unkick" ? "已解封" : "已封禁";
+      const chatLabel = last.chat_title || last.chat_id || "未知群组";
+      const targetLabel = formatGroupModerationTarget(last);
+      const sampleLabel = Number(last.captured_message_count || 0) > 0 ? ` · 归档 ${last.captured_message_count} 条发言` : "";
+      lastEl.textContent = `${last.created_at || ""} · [${actionLabel}] ${chatLabel} → ${targetLabel}${sampleLabel}${last.detail ? `（${last.detail}）` : ""}`;
+    } else {
+      lastEl.textContent = "暂无封禁或解封记录";
+    }
+  }
+
+  const saveState = document.getElementById("groupModerationSaveState");
+  if (saveState) {
+    saveState.textContent = notice || "保存后新的群组管理指令会实时使用新配置。";
+  }
+  window.uiStudio?.refreshSummaryHub?.("moduleGroupModeration");
+}
+
+function collectGroupModerationSettings() {
+  const form = document.getElementById("groupModerationSettingsForm");
+  return {
+    kick_command_prefixes: splitRows(form.elements.kick_command_prefixes.value),
+    unkick_command_prefixes: splitRows(form.elements.unkick_command_prefixes.value),
+    allowed_groups: splitLines(form.elements.allowed_groups.value),
+    delete_all_messages: form.elements.delete_all_messages.checked,
+    report_spam: form.elements.report_spam.checked,
+    delete_command: form.elements.delete_command.checked,
+    feedback_delete_after_seconds: Math.max(0, Math.min(60, Number(form.elements.feedback_delete_after_seconds.value || 0))),
+    capture_history_limit: Math.max(1, Math.min(500, Number(form.elements.capture_history_limit.value || 100))),
+  };
+}
+
+async function saveGroupModerationConfig() {
+  const result = await putJson("/api/modules/group_moderation", { config: collectGroupModerationSettings() });
+  const index = state.modules.findIndex((module) => module.id === "group_moderation");
+  if (index >= 0) state.modules[index] = result.module;
+  fillGroupModerationSettings(result.module, result.ok ? "已保存，后续群组管理指令会实时生效。" : "保存失败");
+  await refreshModules();
+  return result;
+}
+
+function downloadGroupModerationSamples() {
+  const link = document.createElement("a");
+  link.href = "/api/modules/group_moderation/samples/export?format=jsonl";
+  link.download = "group-moderation-spam-samples.jsonl";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
+
+function renderGroupModerationAuditPagination(pageData) {
+  const pagerEl = document.getElementById("groupModerationAuditPagination");
+  if (!pagerEl) return;
+  const filteredTotal = Number(pageData?.filtered_total || 0);
+  if (!pageData || filteredTotal <= 0) {
+    pagerEl.classList.add("hidden");
+    pagerEl.innerHTML = "";
+    return;
+  }
+  const page = Math.max(1, Number(pageData.page || groupModerationAuditState.page || 1));
+  const pageSize = Math.max(1, Number(pageData.page_size || groupModerationAuditState.pageSize || 20));
+  const totalPages = Math.max(1, Number(pageData.total_pages || 1));
+  const startIdx = (page - 1) * pageSize + 1;
+  const endIdx = Math.min(filteredTotal, page * pageSize);
+  const busy = Boolean(groupModerationAuditState.loading);
+  const tokens = buildChannelHistoryPageTokens(page, totalPages);
+  const sizeOptions = [20, 50, 100]
+    .map((size) => `<option value="${size}"${size === pageSize ? " selected" : ""}>${size} 条/页</option>`)
+    .join("");
+  const pageButtonsHtml = tokens
+    .map((token) => {
+      if (token === "...") return `<span class="magnet-pager-ellipsis" aria-hidden="true">…</span>`;
+      const isCurrent = token === page;
+      return `<button type="button" class="magnet-pager-btn magnet-pager-num${isCurrent ? " active" : ""}" data-mod-page="${token}"${
+        isCurrent ? ' aria-current="page"' : ""
+      }${busy ? " disabled" : ""}>${token}</button>`;
+    })
+    .join("");
+
+  pagerEl.classList.remove("hidden");
+  pagerEl.innerHTML = `
+    <div class="magnet-pager-info">
+      <span class="magnet-pager-range">第 ${startIdx}–${endIdx} 条 / 共 ${filteredTotal} 条</span>
+      <label class="magnet-pager-size-wrap">
+        <select id="groupModerationAuditPageSize" class="magnet-pager-size" aria-label="每页显示条数"${busy ? " disabled" : ""}>
+          ${sizeOptions}
+        </select>
+      </label>
+    </div>
+    <div class="magnet-pager-controls">
+      <button type="button" class="magnet-pager-btn" data-mod-page="1" title="首页" aria-label="首页"${page <= 1 || busy ? " disabled" : ""}>«</button>
+      <button type="button" class="magnet-pager-btn" data-mod-page="${Math.max(1, page - 1)}"${page <= 1 || busy ? " disabled" : ""}>上一页</button>
+      <div class="magnet-pager-pages">${pageButtonsHtml}</div>
+      <span class="magnet-pager-mobile-status">${page} / ${totalPages}</span>
+      <button type="button" class="magnet-pager-btn" data-mod-page="${Math.min(totalPages, page + 1)}"${page >= totalPages || busy ? " disabled" : ""}>下一页</button>
+      <button type="button" class="magnet-pager-btn" data-mod-page="${totalPages}" title="末页" aria-label="末页"${page >= totalPages || busy ? " disabled" : ""}>»</button>
+      ${
+        totalPages > 1
+          ? `
+            <form id="groupModerationAuditJumpForm" class="magnet-pager-jump">
+              <input type="number" min="1" max="${totalPages}" inputmode="numeric" placeholder="页码" aria-label="跳转页码"${busy ? " disabled" : ""} />
+              <button type="submit" class="magnet-pager-btn"${busy ? " disabled" : ""}>跳转</button>
+            </form>
+          `
+          : ""
+      }
+    </div>
+  `;
+}
+
+function renderGroupModerationMessagesDrawer(actionId) {
+  if (groupModerationAuditState.loadingDetail.has(actionId)) {
+    return `<div class="mod-msg-drawer"><p class="hint">正在加载该账号被归档的发言样本…</p></div>`;
+  }
+  const messages = groupModerationAuditState.expanded.get(actionId);
+  if (!Array.isArray(messages)) return "";
+  if (!messages.length) {
+    return `<div class="mod-msg-drawer"><p class="hint">本次操作未采集到可展示的发言内容。</p></div>`;
+  }
+  const rowsHtml = messages
+    .map((msg) => {
+      const links = Array.isArray(msg.extracted_links) ? msg.extracted_links : [];
+      const linkHtml = links.length
+        ? `<div class="mod-link-chips">${links.map((lk) => `<span class="mod-link-chip">${escapeHtml(lk)}</span>`).join("")}</div>`
+        : "";
+      const mediaTag = msg.has_media && msg.media_type && msg.media_type !== "none"
+        ? `<span class="tag">${escapeHtml(msg.media_type)}</span>`
+        : "";
+      const fwdTag = msg.is_forward
+        ? `<span class="tag">转发${msg.forward_from ? ` · ${escapeHtml(msg.forward_from)}` : ""}</span>`
+        : "";
+      const triggerTag = msg.is_trigger ? `<span class="tag warn">触发消息</span>` : "";
+      const sourceLabel = msg.raw_meta?.source === "local_chat_history" ? "本地归档补全" : msg.raw_meta?.source === "trigger" ? "被回复消息" : "群聊抓取";
+      const content = String(msg.text || "").trim() || (msg.has_media ? `[仅媒体：${msg.media_type || "media"}]` : "[空文本]");
+      return `
+        <div class="mod-msg-row">
+          <div class="mod-msg-meta">
+            ${triggerTag}
+            <span>${escapeHtml(msg.message_date || msg.captured_at || "")}</span>
+            ${msg.message_id ? `<span>#${escapeHtml(String(msg.message_id))}</span>` : ""}
+            ${mediaTag}
+            ${fwdTag}
+            <span>${escapeHtml(sourceLabel)}</span>
+          </div>
+          <p class="mod-msg-text">${escapeHtml(content)}</p>
+          ${linkHtml}
+        </div>
+      `;
+    })
+    .join("");
+  return `<div class="mod-msg-drawer">${rowsHtml}</div>`;
+}
+
+function renderGroupModerationAuditList() {
+  const listEl = document.getElementById("groupModerationAuditList");
+  const metaEl = document.getElementById("groupModerationAuditMeta");
+  if (!listEl || !metaEl) return;
+
+  const pageData = groupModerationAuditState.data;
+  const items = Array.isArray(pageData?.items) ? pageData.items : [];
+  const counts = pageData?.counts || {};
+  const totalCount = Number(pageData?.total ?? counts.all ?? 0);
+  const filteredTotal = Number(pageData?.filtered_total ?? totalCount);
+  const q = groupModerationAuditState.query.trim();
+
+  metaEl.innerHTML = `
+    <span class="tag">总记录 ${totalCount} 条</span>
+    <span class="tag enabled">已封禁 ${Number(counts.kick || 0)}</span>
+    <span class="tag">已解封 ${Number(counts.unkick || 0)}</span>
+    ${Number(counts.failed || 0) ? `<span class="tag disabled">失败 ${Number(counts.failed || 0)}</span>` : ""}
+    <span class="tag">独立封禁账号 ${Number(counts.unique_banned_targets || 0)} 个</span>
+    <span class="tag enabled">已归档广告发言 ${Number(counts.spam_messages || 0)} 条</span>
+  `;
+
+  if (groupModerationAuditState.loading && !pageData) {
+    listEl.innerHTML = `<div class="empty-state">正在加载审计与样本记录…</div>`;
+    renderGroupModerationAuditPagination(null);
+    return;
+  }
+  if (groupModerationAuditState.error && !items.length) {
+    listEl.innerHTML = `<div class="empty-state">加载失败：${escapeHtml(groupModerationAuditState.error)}</div>`;
+    renderGroupModerationAuditPagination(null);
+    return;
+  }
+  if (!items.length) {
+    listEl.innerHTML = `<div class="empty-state">${q ? `未找到包含「${escapeHtml(q)}」的记录` : "暂无封禁或解封审计记录"}</div>`;
+    renderGroupModerationAuditPagination(null);
+    return;
+  }
+
+  listEl.innerHTML = items
+    .map((item) => {
+      const actionId = Number(item.id || 0);
+      const isFailed = item.status === "failed";
+      const isKick = item.action === "kick";
+      const badgeClass = isFailed ? "disabled" : isKick ? "warn" : "enabled";
+      const badgeText = isFailed ? "执行失败" : isKick ? "删除并封禁" : "已解封";
+      const sourceText = item.source === "admin_ui" ? "管理后台" : "群内指令";
+      const targetLabel = formatGroupModerationTarget(item);
+      const chatLabel = item.chat_title || item.chat_id || "未知群组";
+      const msgCount = Number(item.captured_message_count || 0);
+      const isExpanded = groupModerationAuditState.expanded.has(actionId) || groupModerationAuditState.loadingDetail.has(actionId);
+      const unkicking = groupModerationAuditState.unkickingIds.has(actionId);
+      const triggerPreview = String(item.trigger_text || "").trim();
+      const flags = [];
+      if (item.target_is_bot) flags.push("Bot");
+      if (item.target_is_scam) flags.push("Scam");
+      if (item.target_is_fake) flags.push("Fake");
+      if (item.deleted_all_history) flags.push("已全清历史");
+      if (item.reported_spam) flags.push("已举报垃圾");
+      if (item.reason) flags.push(`备注：${item.reason}`);
+
+      return `
+        <article class="magnet-history-item mod-audit-item" data-mod-action-id="${actionId}">
+          <div class="mod-audit-head">
+            <div class="mod-audit-title-wrap">
+              <span class="tag ${badgeClass}">${badgeText}</span>
+              <span class="mod-audit-target">${escapeHtml(targetLabel)}</span>
+              ${item.target_id ? `<span class="tag">ID: ${escapeHtml(item.target_id)}</span>` : ""}
+              ${flags.map((f) => `<span class="tag">${escapeHtml(f)}</span>`).join("")}
+            </div>
+            <span class="mod-audit-sub">${escapeHtml(item.created_at || "")} · ${escapeHtml(sourceText)}</span>
+          </div>
+          <div class="mod-audit-sub">群组：${escapeHtml(chatLabel)}${item.chat_id ? ` (${escapeHtml(item.chat_id)})` : ""}${item.detail ? ` · ${escapeHtml(item.detail)}` : ""}</div>
+          ${triggerPreview ? `<p class="mod-audit-quote">${escapeHtml(triggerPreview.length > 260 ? `${triggerPreview.slice(0, 260)}…` : triggerPreview)}</p>` : ""}
+          <div class="mod-inline-actions">
+            ${
+              msgCount > 0
+                ? `<button type="button" class="ghost-btn compact-btn" data-mod-toggle-msgs="${actionId}">${isExpanded ? `收起发言样本 (${msgCount})` : `查看全部发言样本 (${msgCount})`}</button>`
+                : ""
+            }
+            ${
+              isKick && !isFailed && item.chat_id && item.target_id
+                ? `<button type="button" class="ghost-btn compact-btn" data-mod-unkick="${actionId}"${unkicking ? " disabled" : ""}>${unkicking ? "解封中…" : "一键解封"}</button>`
+                : ""
+            }
+            ${
+              item.target_id
+                ? `<button type="button" class="ghost-btn compact-btn" data-mod-copy-unkick="${escapeHtml(item.target_id)}">复制 /unkick</button>`
+                : ""
+            }
+          </div>
+          ${isExpanded ? renderGroupModerationMessagesDrawer(actionId) : ""}
+        </article>
+      `;
+    })
+    .join("");
+
+  renderGroupModerationAuditPagination(pageData);
+}
+
+async function fetchGroupModerationAuditPage({
+  page = groupModerationAuditState.page,
+  pageSize = groupModerationAuditState.pageSize,
+  silent = false,
+  scrollTop = false,
+} = {}) {
+  const targetPage = Math.max(1, Number(page || 1));
+  const targetSize = [20, 50, 100].includes(Number(pageSize)) ? Number(pageSize) : 20;
+  groupModerationAuditState.page = targetPage;
+  groupModerationAuditState.pageSize = targetSize;
+  const seq = ++groupModerationAuditState.requestSeq;
+  groupModerationAuditState.loading = true;
+  groupModerationAuditState.error = "";
+  renderGroupModerationAuditList();
+  try {
+    const params = new URLSearchParams({
+      page: String(targetPage),
+      page_size: String(targetSize),
+      filter: groupModerationAuditState.filter || "all",
+    });
+    if (groupModerationAuditState.query.trim()) {
+      params.set("q", groupModerationAuditState.query.trim());
+    }
+    const result = await getJson(`/api/modules/group_moderation/actions?${params.toString()}`);
+    if (seq !== groupModerationAuditState.requestSeq) return result;
+    groupModerationAuditState.data = result;
+    groupModerationAuditState.page = Number(result?.page || targetPage);
+    groupModerationAuditState.pageSize = Number(result?.page_size || targetSize);
+    if (scrollTop) {
+      const body = document.querySelector("#groupModerationAuditDialog .glass-dialog-body");
+      if (body) body.scrollTop = 0;
+    }
+    return result;
+  } catch (error) {
+    if (seq !== groupModerationAuditState.requestSeq) return null;
+    groupModerationAuditState.error = error.message || "请求失败";
+    if (!silent) showToast(`加载审计记录失败：${error.message}`, "error");
+    return null;
+  } finally {
+    if (seq === groupModerationAuditState.requestSeq) {
+      groupModerationAuditState.loading = false;
+      renderGroupModerationAuditList();
+    }
+  }
+}
+
+async function toggleGroupModerationMessages(actionId) {
+  if (groupModerationAuditState.expanded.has(actionId)) {
+    groupModerationAuditState.expanded.delete(actionId);
+    renderGroupModerationAuditList();
+    return;
+  }
+  if (groupModerationAuditState.loadingDetail.has(actionId)) return;
+  groupModerationAuditState.loadingDetail.add(actionId);
+  renderGroupModerationAuditList();
+  try {
+    const detail = await getJson(`/api/modules/group_moderation/actions/${actionId}/messages`);
+    groupModerationAuditState.expanded.set(actionId, Array.isArray(detail?.messages) ? detail.messages : []);
+  } catch (error) {
+    showToast(`加载发言样本失败：${error.message}`, "error");
+  } finally {
+    groupModerationAuditState.loadingDetail.delete(actionId);
+    renderGroupModerationAuditList();
+  }
+}
+
+async function triggerAdminUnkick(actionId) {
+  const items = Array.isArray(groupModerationAuditState.data?.items) ? groupModerationAuditState.data.items : [];
+  const record = items.find((item) => Number(item.id) === Number(actionId));
+  if (!record || groupModerationAuditState.unkickingIds.has(actionId)) return;
+  const label = formatGroupModerationTarget(record);
+  if (!window.confirm(`确定在「${record.chat_title || record.chat_id}」中解封 ${label} 吗？`)) return;
+
+  groupModerationAuditState.unkickingIds.add(actionId);
+  renderGroupModerationAuditList();
+  try {
+    const res = await postJson("/api/modules/group_moderation/unkick", {
+      chat_id: record.chat_id,
+      target_id: record.target_id,
+      target_username: record.target_username || "",
+      target_name: record.target_name || "",
+      target_kind: record.target_kind || "user",
+      reason: `后台一键解封（关联 #${actionId}）`,
+    });
+    if (res?.module) applyGroupModerationSnapshot(res.module);
+    if (res?.ok) {
+      showToast(`已解封 ${label}`, "success");
+      await fetchGroupModerationAuditPage({ page: 1, silent: true, scrollTop: true });
+    } else {
+      showToast(`解封失败：${res?.error || "未知错误"}`, "error");
+    }
+  } catch (error) {
+    showToast(`解封失败：${error.message}`, "error");
+  } finally {
+    groupModerationAuditState.unkickingIds.delete(actionId);
+    renderGroupModerationAuditList();
+  }
+}
+
+function openGroupModerationAuditDialog() {
+  const dialog = document.getElementById("groupModerationAuditDialog");
+  if (!dialog) return;
+  if (groupModerationAuditState.searchTimer) {
+    window.clearTimeout(groupModerationAuditState.searchTimer);
+    groupModerationAuditState.searchTimer = null;
+  }
+  groupModerationAuditState.filter = "all";
+  groupModerationAuditState.query = "";
+  groupModerationAuditState.page = 1;
+  groupModerationAuditState.error = "";
+  groupModerationAuditState.expanded.clear();
+  const searchInput = document.getElementById("groupModerationAuditSearch");
+  if (searchInput) searchInput.value = "";
+  document.querySelectorAll("#groupModerationAuditFilter .seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.modFilter === "all");
+  });
+  dialog.classList.remove("hidden");
+  const body = dialog.querySelector(".glass-dialog-body");
+  if (body) body.scrollTop = 0;
+  syncMagnetHistoryScrollLock();
+  renderGroupModerationAuditList();
+  void fetchGroupModerationAuditPage({ page: 1, silent: true, scrollTop: true });
+}
+
+function closeGroupModerationAuditDialog() {
+  const dialog = document.getElementById("groupModerationAuditDialog");
+  if (!dialog || dialog.classList.contains("hidden")) return false;
+  if (groupModerationAuditState.searchTimer) {
+    window.clearTimeout(groupModerationAuditState.searchTimer);
+    groupModerationAuditState.searchTimer = null;
+  }
+  dialog.classList.add("hidden");
+  syncMagnetHistoryScrollLock();
+  return true;
+}
+
+document.getElementById("groupModerationAuditBtn")?.addEventListener("click", openGroupModerationAuditDialog);
+document.getElementById("groupModerationAsideAuditBtn")?.addEventListener("click", openGroupModerationAuditDialog);
+document.getElementById("groupModerationExportBtn")?.addEventListener("click", downloadGroupModerationSamples);
+document.getElementById("groupModerationDialogExport")?.addEventListener("click", downloadGroupModerationSamples);
+document.querySelectorAll("[data-close-group-moderation-audit]").forEach((el) => {
+  el.addEventListener("click", () => closeGroupModerationAuditDialog());
+});
+document.getElementById("groupModerationAuditRefresh")?.addEventListener("click", async () => {
+  try {
+    const updated = await getJson("/api/modules/group_moderation");
+    applyGroupModerationSnapshot(updated);
+  } catch (_err) {}
+  await fetchGroupModerationAuditPage({ silent: false, scrollTop: false });
+});
+document.getElementById("groupModerationAuditFilter")?.addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-mod-filter]");
+  if (!btn) return;
+  groupModerationAuditState.filter = btn.dataset.modFilter || "all";
+  groupModerationAuditState.expanded.clear();
+  document.querySelectorAll("#groupModerationAuditFilter .seg-btn").forEach((item) => {
+    item.classList.toggle("active", item === btn);
+  });
+  void fetchGroupModerationAuditPage({ page: 1, scrollTop: true });
+});
+document.getElementById("groupModerationAuditSearch")?.addEventListener("input", (event) => {
+  groupModerationAuditState.query = event.currentTarget.value || "";
+  if (groupModerationAuditState.searchTimer) {
+    window.clearTimeout(groupModerationAuditState.searchTimer);
+  }
+  groupModerationAuditState.searchTimer = window.setTimeout(() => {
+    groupModerationAuditState.searchTimer = null;
+    void fetchGroupModerationAuditPage({ page: 1, scrollTop: true });
+  }, 220);
+});
+document.getElementById("groupModerationAuditSearch")?.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") return;
+  event.preventDefault();
+  if (groupModerationAuditState.searchTimer) {
+    window.clearTimeout(groupModerationAuditState.searchTimer);
+    groupModerationAuditState.searchTimer = null;
+  }
+  void fetchGroupModerationAuditPage({ page: 1, scrollTop: true });
+});
+document.getElementById("groupModerationAuditList")?.addEventListener("click", (event) => {
+  const toggleBtn = event.target.closest("[data-mod-toggle-msgs]");
+  if (toggleBtn) {
+    const actionId = Number(toggleBtn.dataset.modToggleMsgs || 0);
+    if (actionId > 0) void toggleGroupModerationMessages(actionId);
+    return;
+  }
+  const unkickBtn = event.target.closest("[data-mod-unkick]");
+  if (unkickBtn) {
+    const actionId = Number(unkickBtn.dataset.modUnkick || 0);
+    if (actionId > 0) void triggerAdminUnkick(actionId);
+    return;
+  }
+  const copyBtn = event.target.closest("[data-mod-copy-unkick]");
+  if (copyBtn) {
+    const targetId = String(copyBtn.dataset.modCopyUnkick || "").trim();
+    if (!targetId) return;
+    const mod = findModule("group_moderation");
+    const prefix = (mod?.config?.unkick_command_prefixes || ["/unkick"])[0] || "/unkick";
+    const cmd = `${prefix} ${targetId}`;
+    navigator.clipboard?.writeText(cmd).then(
+      () => showToast(`已复制：${cmd}`, "success"),
+      () => showToast(`请手动复制：${cmd}`, "info"),
+    );
+  }
+});
+document.getElementById("groupModerationAuditPagination")?.addEventListener("click", (event) => {
+  const btn = event.target.closest("[data-mod-page]");
+  if (!btn || btn.disabled) return;
+  const targetPage = Number(btn.dataset.modPage || 1);
+  if (Number.isFinite(targetPage) && targetPage >= 1) {
+    void fetchGroupModerationAuditPage({ page: targetPage, scrollTop: true });
+  }
+});
+document.getElementById("groupModerationAuditPagination")?.addEventListener("change", (event) => {
+  const select = event.target.closest("#groupModerationAuditPageSize");
+  if (!select) return;
+  const size = Number(select.value || 20);
+  void fetchGroupModerationAuditPage({ page: 1, pageSize: size, scrollTop: true });
+});
+document.getElementById("groupModerationAuditPagination")?.addEventListener("submit", (event) => {
+  const form = event.target.closest("#groupModerationAuditJumpForm");
+  if (!form) return;
+  event.preventDefault();
+  const input = form.querySelector("input");
+  const targetPage = Number(input?.value || 0);
+  if (Number.isFinite(targetPage) && targetPage >= 1) {
+    void fetchGroupModerationAuditPage({ page: targetPage, scrollTop: true });
+  }
+});
+
 const MAGNET_IMPORT_STATUS = {
   downloading: "下载中",
   importing: "导入中",
@@ -2201,6 +2761,7 @@ function syncMagnetHistoryScrollLock() {
   const anyOpen =
     notifySheetOpen ||
     !document.getElementById("changelogDialog")?.classList.contains("hidden") ||
+    !document.getElementById("groupModerationAuditDialog")?.classList.contains("hidden") ||
     !document.getElementById("magnetImportHistoryDialog")?.classList.contains("hidden") ||
     !document.getElementById("magnetChannelHistoryDialog")?.classList.contains("hidden") ||
     !document.getElementById("moduleExportDialog")?.classList.contains("hidden") ||
@@ -3076,7 +3637,7 @@ function renderTopbarVersionUpdateIndicator() {
 
   const project = state.status?.project || {};
   const update = state.imageUpdate || changelogState.data?.update || null;
-  const versionText = project.version ? `v${project.version}` : "v1.4.6";
+  const versionText = project.version ? `v${project.version}` : "v1.5.0";
   const hasUpdate = Boolean(update?.update_available && update?.latest_tag);
 
   topbarVersion.classList.toggle("has-update", hasUpdate);
@@ -3277,9 +3838,9 @@ function renderChangelogDialog() {
 
   const data = changelogState.data;
   const update = state.imageUpdate || data?.update || null;
-  const fallbackVersion = String(state.status?.project?.version || "1.4.6").replace(/^v/i, "");
+  const fallbackVersion = String(state.status?.project?.version || "1.5.0").replace(/^v/i, "");
   const currentVersion = String(data?.current_version || fallbackVersion).replace(/^v/i, "");
-  const currentTag = currentVersion ? `v${currentVersion}` : "v1.4.6";
+  const currentTag = currentVersion ? `v${currentVersion}` : "v1.5.0";
   if (badgeEl) badgeEl.textContent = `当前 ${currentTag}`;
   if (subtitleEl && data?.intro) subtitleEl.textContent = data.intro;
   if (refreshBtn) {
