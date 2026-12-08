@@ -236,7 +236,7 @@ class ChatHistoryQueryModule:
             return HandlerResult.failed(self.card.id, str(exc))
 
         # 严格单独发送，不传 reply_to，不回复被统计用户
-        await client.send_message(chat_id, rendered, link_preview=False)
+        await client.send_message(chat_id, rendered, parse_mode="html", link_preview=False)
         self._stat_queries += 1
         self._refresh_metrics()
         logger.info(
@@ -352,11 +352,11 @@ class ChatHistoryQueryModule:
             entries.sort(key=lambda item: item[1], reverse=True)
 
         if used_local and used_live:
-            source_label = "本地库 + 现查"
+            source_label = "缓存 + 现查"
         elif used_live:
             source_label = "现查"
         else:
-            source_label = "本地库"
+            source_label = "缓存"
 
         return format_stat_message(
             user_label=user_label,
@@ -378,7 +378,7 @@ class ChatHistoryQueryModule:
         if not force_live and await self._is_local_backfill_complete(chat_id):
             assert self.chat_history is not None
             count = await asyncio.to_thread(self.chat_history.count_user_messages, chat_id, target_id)
-            return count, "本地库"
+            return count, "缓存"
 
         try:
             live_count = await _fetch_live_user_count(client, chat_id, target, target_id)
@@ -394,7 +394,7 @@ class ChatHistoryQueryModule:
 
         if allow_local_fallback and self.chat_history is not None and self.chat_history.config.enabled:
             count = await asyncio.to_thread(self.chat_history.count_user_messages, chat_id, target_id)
-            return count, "本地库（现查回退）"
+            return count, "缓存（现查回退）"
         raise RuntimeError("当前无法通过 Telegram 现查且本地聊天库未启用。")
 
     async def _is_local_backfill_complete(self, chat_id: int) -> bool:
@@ -467,13 +467,15 @@ class ChatHistoryQueryModule:
             sender_id=target_id,
             limit=limit,
         )
-        chat_title = await self._resolve_chat_title(event, client, int(chat_id))
+        include_chat_title = delivery == "saved"
+        chat_title = await self._resolve_chat_title(event, client, int(chat_id)) if include_chat_title else ""
 
         if not records:
-            if target_label:
-                empty_text = f"🕵️ 未找到 {html.escape(target_label)} 在「{html.escape(chat_title)}」的撤回记录（仅记录模块启用后被删除的消息）。"
-            else:
-                empty_text = f"🕵️ 「{html.escape(chat_title)}」暂无撤回记录（仅记录模块启用后被删除的消息）。"
+            empty_text = format_recall_empty_message(
+                chat_title=chat_title,
+                target_label=target_label,
+                include_chat_title=include_chat_title,
+            )
             await client.send_message(send_target, empty_text, parse_mode="html", link_preview=False)
             return HandlerResult.handled(self.card.id, "recall empty")
 
@@ -483,6 +485,7 @@ class ChatHistoryQueryModule:
             records=records,
             sender_labels=resolved_labels,
             target_label=target_label,
+            include_chat_title=include_chat_title,
         )
         await client.send_message(send_target, rendered, parse_mode="html", link_preview=False)
         self._recall_queries += 1
@@ -746,15 +749,56 @@ def format_stat_message(
     source_label: str,
     include_total: bool = False,
 ) -> str:
-    lines = ["📊 发言统计", f"👤 {user_label}"]
+    safe_user = html.escape(user_label, quote=False)
+    safe_source = html.escape(source_label, quote=False)
+    if len(entries) == 1 and not include_total:
+        title, count = entries[0]
+        safe_title = html.escape(title, quote=False)
+        card_body = (
+            f"<b>{safe_user}</b>\n"
+            f"{safe_title} · <code>{int(count):,}</code> 条\n"
+            f"来源：{safe_source}"
+        )
+        return f"<b>发言统计</b>\n<blockquote>{card_body}</blockquote>"
+
     total = 0
+    rows: list[str] = []
     for title, count in entries:
-        total += int(count)
-        lines.append(f"📍 {title}: {int(count)} 条")
-    if include_total and len(entries) > 1:
-        lines.append(f"📈 合计: {total} 条")
-    lines.append(f"🗂 来源：{source_label}")
-    return "\n".join(lines)
+        value = int(count)
+        total += value
+        rows.append(f"• {html.escape(title, quote=False)}：<code>{value:,}</code> 条")
+    footer = (
+        f"<b>合计</b>：<code>{total:,}</code> 条 · 来源：{safe_source}"
+        if include_total and len(entries) > 1
+        else f"来源：{safe_source}"
+    )
+    card_body = f"<b>{safe_user}</b>\n\n" + "\n".join(rows) + f"\n\n{footer}"
+    tag = "<blockquote expandable>" if len(entries) > 5 else "<blockquote>"
+    header = "<b>发言统计 · 跨群汇总</b>" if include_total and len(entries) > 1 else "<b>发言统计</b>"
+    return f"{header}\n{tag}{card_body}</blockquote>"
+
+
+def format_recall_empty_message(
+    *,
+    chat_title: str = "",
+    target_label: str = "",
+    include_chat_title: bool = False,
+) -> str:
+    header = f"<b>撤回消息 · {html.escape(chat_title, quote=False)}</b>" if include_chat_title and chat_title else "<b>撤回消息</b>"
+    if target_label:
+        safe_target = html.escape(target_label, quote=False)
+        body = (
+            f"未找到 <b>{safe_target}</b> 的撤回记录（仅记录模块启用后被删除的消息）。"
+            if include_chat_title
+            else f"未找到 <b>{safe_target}</b> 在本群的撤回记录（仅记录模块启用后被删除的消息）。"
+        )
+    else:
+        body = (
+            "暂无撤回记录（仅记录模块启用后被删除的消息）。"
+            if include_chat_title
+            else "当前群暂无撤回记录（仅记录模块启用后被删除的消息）。"
+        )
+    return f"{header}\n<blockquote>{body}</blockquote>"
 
 
 def format_recalled_messages(
@@ -763,49 +807,50 @@ def format_recalled_messages(
     records: list[StoredRecalledMessage],
     sender_labels: dict[int, str] | None = None,
     target_label: str = "",
+    include_chat_title: bool = False,
 ) -> str:
     labels = sender_labels or {}
     count = len(records)
-    header_scope = f" · {html.escape(target_label)}" if target_label else ""
     if count == 1:
         record = records[0]
-        sender_text = _record_sender_label(record, labels)
-        time_line = _format_recall_time_range(record.sent_at, record.recalled_at)
-        body = _format_recall_content(record, max_chars=_MAX_SINGLE_RECALL_CONTENT_CHARS)
-        lines = [
-            f"🕵️ <b>撤回消息（1 条{header_scope}）</b>",
-            f"📍 {html.escape(chat_title)}",
-            f"👤 {html.escape(sender_text)}",
-            f"🕒 {html.escape(time_line)}",
-            f"💬 {body}",
-        ]
-        return "\n".join(lines)
+        header = (
+            f"<b>撤回消息 · {html.escape(chat_title, quote=False)}</b>"
+            if include_chat_title and chat_title
+            else "<b>撤回消息</b>"
+        )
+        sender_text = html.escape(_record_sender_label(record, labels), quote=False)
+        time_html = _format_recall_time_html(record.sent_at, record.recalled_at)
+        body_html, is_long = _format_recall_content(record, max_chars=_MAX_SINGLE_RECALL_CONTENT_CHARS)
+        quote_open = "<blockquote expandable>" if is_long else "<blockquote>"
+        return f"{header}\n{quote_open}<b>{sender_text}</b> · {time_html}\n\n{body_html}</blockquote>"
 
-    per_item_limit = max(80, min(_MAX_MULTI_RECALL_CONTENT_CHARS, (TELEGRAM_SAFE_TEXT_LIMIT - 450) // max(1, count)))
-    lines = [
-        f"🕵️ <b>最近撤回消息（{count} 条{header_scope}）</b>",
-        f"📍 {html.escape(chat_title)}",
-    ]
-    current_len = sum(len(line) + 1 for line in lines)
+    header_parts = ["最近撤回"]
+    if include_chat_title and chat_title:
+        header_parts.append(html.escape(chat_title, quote=False))
+    if target_label:
+        header_parts.append(html.escape(target_label, quote=False))
+    header = f"<b>{' · '.join(header_parts)}（{count} 条）</b>"
+
+    per_item_limit = max(80, min(_MAX_MULTI_RECALL_CONTENT_CHARS, (TELEGRAM_SAFE_TEXT_LIMIT - 480) // max(1, count)))
+    blocks: list[str] = [header]
+    current_len = len(header) + 1
     omitted = 0
     for idx, record in enumerate(records, 1):
-        sender_text = _record_sender_label(record, labels)
-        time_line = _format_recall_time_range(record.sent_at, record.recalled_at)
-        body = _format_recall_content(record, max_chars=per_item_limit)
-        entry_lines = [
-            "",
-            f"{idx}. 👤 <b>{html.escape(sender_text)}</b> · {html.escape(time_line)}",
-            f"💬 {body}",
-        ]
-        entry_len = sum(len(line) + 1 for line in entry_lines)
-        if current_len + entry_len > TELEGRAM_SAFE_TEXT_LIMIT - 40:
+        sender_text = html.escape(_record_sender_label(record, labels), quote=False)
+        time_html = _format_recall_time_html(record.sent_at, record.recalled_at)
+        body_html, is_long = _format_recall_content(record, max_chars=per_item_limit)
+        expandable = count >= 3 or is_long
+        quote_open = "<blockquote expandable>" if expandable else "<blockquote>"
+        block = f"{quote_open}<b>{idx}. {sender_text}</b> · {time_html}\n\n{body_html}</blockquote>"
+        block_len = len(block) + 1
+        if current_len + block_len > TELEGRAM_SAFE_TEXT_LIMIT - 40:
             omitted = count - idx + 1
             break
-        lines.extend(entry_lines)
-        current_len += entry_len
+        blocks.append(block)
+        current_len += block_len
     if omitted > 0:
-        lines.append(f"\n…其余 {omitted} 条因长度限制已省略")
-    return "\n".join(lines)
+        blocks.append(f"<i>…其余 {omitted} 条因长度限制已省略</i>")
+    return "\n".join(blocks)
 
 
 async def _fetch_live_user_count(
@@ -891,19 +936,18 @@ def _record_sender_label(record: StoredRecalledMessage, resolved_labels: dict[in
     return "未知用户"
 
 
-def _format_recall_content(record: StoredRecalledMessage, *, max_chars: int) -> str:
+def _format_recall_content(record: StoredRecalledMessage, *, max_chars: int) -> tuple[str, bool]:
     content = (record.content or "").strip()
     if record.media_kind and content == record.media_kind:
-        return f"{html.escape(record.media_kind)}（未保存媒体文件）"
+        return f"<i>{html.escape(record.media_kind, quote=False)}（未保存媒体文件）</i>", False
     if len(content) > max_chars:
         content = content[: max_chars - 1] + "…"
-    escaped = html.escape(content or "[空内容]")
-    if "\n" in escaped or len(escaped) > 160:
-        return f"<blockquote>{escaped}</blockquote>"
-    return escaped
+    plain = content or "[空内容]"
+    is_long = len(plain) > 180 or plain.count("\n") >= 3
+    return html.escape(plain, quote=False), is_long
 
 
-def _format_recall_time_range(sent_at: datetime | None, recalled_at: datetime | None) -> str:
+def _format_recall_time_html(sent_at: datetime | None, recalled_at: datetime | None) -> str:
     now_local = datetime.now().astimezone()
 
     def _fmt(dt: datetime | None) -> str:
@@ -915,11 +959,11 @@ def _format_recall_time_range(sent_at: datetime | None, recalled_at: datetime | 
         return local_dt.strftime("%m-%d %H:%M:%S")
 
     if sent_at is not None and recalled_at is not None:
-        return f"发送 {_fmt(sent_at)} · 撤回 {_fmt(recalled_at)}"
+        return f"<code>{html.escape(_fmt(sent_at), quote=False)}</code> → <code>{html.escape(_fmt(recalled_at), quote=False)}</code>"
     if recalled_at is not None:
-        return f"撤回 {_fmt(recalled_at)}"
+        return f"撤回 <code>{html.escape(_fmt(recalled_at), quote=False)}</code>"
     if sent_at is not None:
-        return f"发送 {_fmt(sent_at)}"
+        return f"发送 <code>{html.escape(_fmt(sent_at), quote=False)}</code>"
     return "时间未知"
 
 

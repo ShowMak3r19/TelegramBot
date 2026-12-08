@@ -208,24 +208,25 @@ def test_stat_reply_uses_local_when_backfill_complete_and_live_when_incomplete(t
     assert ev1.message._deleted_flag["deleted"] is True
     assert len(client.sent) == 1
     assert "reply_to" not in client.sent[0]["kwargs"]
+    assert client.sent[0]["kwargs"].get("parse_mode") == "html"
     assert client.sent[0]["target"] == chat_id
     assert client.sent[0]["text"] == (
-        "📊 发言统计\n"
-        "👤 @Fang_zuming\n"
-        "📍 Audiences Chat 2.0: 29092 条\n"
-        "🗂 来源：现查"
+        "<b>发言统计</b>\n"
+        "<blockquote><b>@Fang_zuming</b>\n"
+        "Audiences Chat 2.0 · <code>29,092</code> 条\n"
+        "来源：现查</blockquote>"
     )
 
-    # 标记该群回填完成后：优先走本地库
+    # 标记该群回填完成后：优先走本地缓存
     store.mark_backfill_complete(chat_id, 100)
     ev2 = _make_message_event("/stat", chat_id=chat_id, message_id=202, replied=replied, client=client)
     res2 = asyncio.run(module.handle_message(ev2))
     assert res2.status == "handled"
     assert client.sent[1]["text"] == (
-        "📊 发言统计\n"
-        "👤 @Fang_zuming\n"
-        "📍 Audiences Chat 2.0: 5 条\n"
-        "🗂 来源：本地库"
+        "<b>发言统计</b>\n"
+        "<blockquote><b>@Fang_zuming</b>\n"
+        "Audiences Chat 2.0 · <code>5</code> 条\n"
+        "来源：缓存</blockquote>"
     )
 
     # 带 live 参数时强制现查
@@ -233,10 +234,10 @@ def test_stat_reply_uses_local_when_backfill_complete_and_live_when_incomplete(t
     res3 = asyncio.run(module.handle_message(ev3))
     assert res3.status == "handled"
     assert client.sent[2]["text"] == (
-        "📊 发言统计\n"
-        "👤 @Fang_zuming\n"
-        "📍 Audiences Chat 2.0: 29092 条\n"
-        "🗂 来源：现查"
+        "<b>发言统计</b>\n"
+        "<blockquote><b>@Fang_zuming</b>\n"
+        "Audiences Chat 2.0 · <code>29,092</code> 条\n"
+        "来源：现查</blockquote>"
     )
     store.close()
 
@@ -265,9 +266,11 @@ def test_stat_all_groups_aggregates_local_and_live(tmp_path: Path) -> None:
     assert client.sent[0]["text"] == format_stat_message(
         user_label="@alice",
         entries=[("群二", 12), ("群一", 3)],
-        source_label="本地库 + 现查",
+        source_label="缓存 + 现查",
         include_total=True,
     )
+    assert "<b>发言统计 · 跨群汇总</b>" in client.sent[0]["text"]
+    assert "来源：缓存 + 现查" in client.sent[0]["text"]
     store.close()
 
 
@@ -325,24 +328,27 @@ def test_recall_captures_text_and_media_stubs_and_ignores_self_deletes(tmp_path:
 
     client = _FakeClient(entities={"alice": alice, 101: alice, 202: bob})
 
-    # 默认查最近 1 条（群内最新撤回）
+    # 默认查最近 1 条（群内最新撤回）：发到当前群时隐藏群名，短内容不折叠
     ev_q1 = _make_message_event("/recall", chat_id=chat_id, chat_title="测试群", message_id=20, client=client)
     res_q1 = asyncio.run(module.handle_message(ev_q1))
     assert res_q1.status == "handled"
     assert ev_q1.message._deleted_flag["deleted"] is True
     assert client.sent[0]["target"] == chat_id
     assert "reply_to" not in client.sent[0]["kwargs"]
-    assert "撤回消息（1 条）" in client.sent[0]["text"]
-    assert "[图片]（未保存媒体文件）" in client.sent[0]["text"]
+    assert client.sent[0]["text"].startswith("<b>撤回消息</b>\n<blockquote>")
+    assert "测试群" not in client.sent[0]["text"]
+    assert "<i>[图片]（未保存媒体文件）</i>" in client.sent[0]["text"]
     assert "Bob Lee" in client.sent[0]["text"]
 
-    # 查最近 2 条并单次私发到收藏夹，确认 HTML 转义生效
+    # 查最近 2 条并单次私发到收藏夹：显示群名，确认 HTML 转义生效且无嵌套 blockquote
     ev_q2 = _make_message_event("/recall 2 me", chat_id=chat_id, chat_title="测试群", message_id=21, client=client)
     res_q2 = asyncio.run(module.handle_message(ev_q2))
     assert res_q2.status == "handled"
     assert client.sent[1]["target"] == "me"
+    assert "<b>最近撤回 · 测试群（2 条）</b>" in client.sent[1]["text"]
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in client.sent[1]["text"]
     assert "@alice" in client.sent[1]["text"]
+    assert client.sent[1]["text"].count("</blockquote>") == 2
 
     # 按人过滤（通过 @username）
     ev_q3 = _make_message_event("/recall @alice", chat_id=chat_id, chat_title="测试群", message_id=22, client=client)
@@ -352,12 +358,36 @@ def test_recall_captures_text_and_media_stubs_and_ignores_self_deletes(tmp_path:
     assert "@alice" in client.sent[2]["text"]
     assert "Bob Lee" not in client.sent[2]["text"]
 
-    # 配置为默认私发收藏夹
+    # 配置为默认私发收藏夹：单条也显示来源群名
     module.update_config({"recall_delivery": "saved"})
     ev_q4 = _make_message_event("/ch", chat_id=chat_id, chat_title="测试群", message_id=23, client=client)
     res_q4 = asyncio.run(module.handle_message(ev_q4))
     assert res_q4.status == "handled"
     assert client.sent[3]["target"] == "me"
+    assert client.sent[3]["text"].startswith("<b>撤回消息 · 测试群</b>\n<blockquote>")
+
+    # 长文本单条自动折叠；3 条及以上多条撤回自动折叠
+    long_text = "第一行\n第二行\n第三行\n第四行，用于触发自动折叠测试"
+    store.record_event(
+        _make_message_event(
+            long_text,
+            chat_id=chat_id,
+            message_id=13,
+            sender_id=101,
+            sender=alice,
+            out=False,
+            date=base_dt + timedelta(seconds=30),
+        )
+    )
+    assert asyncio.run(module.handle_deleted_event(SimpleNamespace(chat_id=chat_id, deleted_ids=[13]))) == 1
+    ev_q5 = _make_message_event("/recall here", chat_id=chat_id, chat_title="测试群", message_id=24, client=client)
+    asyncio.run(module.handle_message(ev_q5))
+    assert "<blockquote expandable>" in client.sent[4]["text"]
+    assert client.sent[4]["text"].count("<blockquote") == 1
+
+    ev_q6 = _make_message_event("/recall 3 here", chat_id=chat_id, chat_title="测试群", message_id=25, client=client)
+    asyncio.run(module.handle_message(ev_q6))
+    assert client.sent[5]["text"].count("<blockquote expandable>") == 3
     store.close()
 
 

@@ -290,7 +290,7 @@ def create_default_registry(
             ModuleCard(
                 id="chat_history_query",
                 name="聊天历史",
-                description="查询群友发言统计（优先本地库、未回填自动现查），并实时捕获撤回消息，支持指令调出被删内容。",
+                description="查询群友发言统计（优先本地缓存、未回填自动现查），并实时捕获撤回消息，支持指令调出被删内容。",
                 category="media",
                 enabled=config.modules.chat_history_query,
                 config=asdict(config.chat_history_query),

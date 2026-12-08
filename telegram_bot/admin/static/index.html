@@ -91,8 +91,8 @@
                 <span id="sidebarTgDot" class="pulse-dot" aria-hidden="true"></span>
                 <span id="sidebarTgState">连接中</span>
               </button>
-              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.6.0，点击查看更新日志" aria-haspopup="dialog">
-                <span id="topbarVersionText">v1.6.0</span>
+              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.6.1，点击查看更新日志" aria-haspopup="dialog">
+                <span id="topbarVersionText">v1.6.1</span>
                 <span id="topbarVersionBadge" class="version-update-badge hidden" aria-hidden="true">新</span>
               </button>
               <div class="service-cluster">
@@ -1120,7 +1120,7 @@
                   <div class="section-head">
                     <div>
                       <h3>查询指令与清理</h3>
-                      <p class="hint">回复群友消息或指定 @用户名 查询群内发言统计（优先本地库，未完成回填时自动现查），以及查询本群或指定用户的已撤回消息。</p>
+                      <p class="hint">回复群友消息或指定 @用户名 查询群内发言统计（优先本地缓存，未完成回填时自动现查），以及查询本群或指定用户的已撤回消息。</p>
                     </div>
                   </div>
                   <div class="form-grid">
@@ -1208,7 +1208,7 @@
               <section class="aside-card">
                 <h4>口径说明</h4>
                 <div class="gif-help">
-                  <span class="tag">回填完成群优先走本地库，毫秒出数</span>
+                  <span class="tag">回填完成群优先走本地缓存，毫秒出数</span>
                   <span class="tag">未回填完成或带 live 自动现查 Telegram</span>
                   <span class="tag">防撤回仅捕获模块启用后删除的消息</span>
                   <span class="tag">统计与防撤回结果均单独发送不回复对方</span>
@@ -2706,7 +2706,7 @@
             <div>
               <div class="changelog-head-row">
                 <h2 id="changelogDialogTitle">版本更新日志</h2>
-                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.6.0</span>
+                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.6.1</span>
                 <span id="changelogUpdateHeaderBadge" class="changelog-update-pill hidden"></span>
               </div>
               <p id="changelogDialogSubtitle">记录 Telebot 各版本的功能更新、问题修复与架构演进</p>
@@ -2779,7 +2779,7 @@
     </section>
 
     <div id="toastHost" class="toast-host" aria-live="polite" aria-atomic="true"></div>
-    <script src="/app.js?v=20261208c"></script>
-    <script src="/ui_studio.js?v=20261208c"></script>
+    <script src="/app.js?v=20261208d"></script>
+    <script src="/ui_studio.js?v=20261208d"></script>
   </body>
 </html>
