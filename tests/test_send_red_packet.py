@@ -705,10 +705,14 @@ def test_send_red_packet_recovers_offline_claims_once(tmp_path: Path) -> None:
     asyncio.run(run())
     packet = next(iter(module.active_packets.values()))
     assert [claim.sender_id for claim in packet.claims] == ["paid", "offline_one", "offline_two"]
-    assert calls == [("-1001", 100), ("-1001", 100)]
+    # 第二次恢复从上次已扫描水位线 108 续扫，避免每次重启/重连重复拉取历史消息触发限流
+    assert calls == [("-1001", 100), ("-1001", 108)]
+    assert packet.last_recovered_message_id == 108
     assert [item["kwargs"]["reply_to"] for item in client.sent if str(item["text"]).startswith("+")] == [101, 102, 103]
     restored = make_module(tmp_path)
-    assert len(next(iter(restored.active_packets.values())).claims) == 3
+    restored_packet = next(iter(restored.active_packets.values()))
+    assert len(restored_packet.claims) == 3
+    assert restored_packet.last_recovered_message_id == 108
 
 
 def test_send_red_packet_live_and_recovered_claim_do_not_double_pay(tmp_path: Path) -> None:

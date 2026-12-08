@@ -5,6 +5,7 @@ import json
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -30,6 +31,8 @@ _HISTORY_LIMIT = 50
 _SCHEDULER_TICK_SECONDS = 15.0
 _SAVE_EVERY_ACTORS = 25
 _SAMPLE_LIMIT = 15
+_CANDIDATE_FETCH_WORKERS = 4
+_CANDIDATE_PREFETCH_BATCH = 16
 
 
 def _default_client(config: NonoAvatarSyncConfig) -> NonoClient:
@@ -287,20 +290,51 @@ class NonoAvatarSyncModule:
                 audit_sources = client.list_latest_avatar_audit_sources()
 
             dirty_count = 0
+            valid_actors: list[tuple[int, str, str]] = []
             for idx, actor in enumerate(actors, 1):
-                if self._cancel_event.is_set():
-                    return {"status": "cancelled", "mode": mode, "detail": f"扫描在第 {idx}/{len(actors)} 位取消"}
                 aid = str(actor.get("id") or "").strip()
-                name = str(actor.get("name") or aid)
                 if not aid:
                     continue
+                name = str(actor.get("name") or aid)
+                valid_actors.append((idx, aid, name))
+
+            def _fetch_one(actor_id: str) -> tuple[list[dict[str, Any]] | None, Exception | None]:
+                if self._cancel_event.is_set():
+                    return None, None
+                try:
+                    return client.get_mystery_candidates(actor_id), None
+                except Exception as exc:
+                    return None, exc
+
+            def _iter_fetched() -> Any:
+                if len(valid_actors) <= 1:
+                    for item in valid_actors:
+                        cands, err = _fetch_one(item[1])
+                        yield item, cands, err
+                    return
+                workers = min(_CANDIDATE_FETCH_WORKERS, len(valid_actors))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    for start in range(0, len(valid_actors), _CANDIDATE_PREFETCH_BATCH):
+                        if self._cancel_event.is_set():
+                            return
+                        batch = valid_actors[start : start + _CANDIDATE_PREFETCH_BATCH]
+                        futures = [pool.submit(_fetch_one, item[1]) for item in batch]
+                        for item, fut in zip(batch, futures):
+                            if self._cancel_event.is_set():
+                                for pending in futures:
+                                    pending.cancel()
+                                return
+                            cands, err = fut.result()
+                            yield item, cands, err
+
+            for (idx, aid, name), candidates, fetch_err in _iter_fetched():
+                if self._cancel_event.is_set():
+                    return {"status": "cancelled", "mode": mode, "detail": f"扫描在第 {idx}/{len(actors)} 位取消"}
                 self._set_progress(f"扫描 {name}", idx, len(actors))
 
-                try:
-                    candidates = client.get_mystery_candidates(aid)
-                except Exception as exc:
+                if fetch_err is not None:
                     stats["errors"] += 1
-                    logger.warning("NONO mystery candidates failed: actor=%s (%s) err=%s", aid, name, exc)
+                    logger.warning("NONO mystery candidates failed: actor=%s (%s) err=%s", aid, name, fetch_err)
                     continue
 
                 if not candidates:

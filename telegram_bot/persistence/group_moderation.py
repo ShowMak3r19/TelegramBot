@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import weakref
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -126,6 +127,13 @@ INSERT INTO banned_user_messages (
 _TEXT_LIMIT = 16384
 
 
+def _safe_close_sqlite(conn: sqlite3.Connection) -> None:
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
 def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
@@ -229,40 +237,54 @@ class GroupModerationStore:
     def __init__(self, path: Path | None = None) -> None:
         self.path = path
         self._lock = threading.RLock()
-        self._memory_conn: sqlite3.Connection | None = None
+        self._conn: sqlite3.Connection | None = None
+        self._finalizer: weakref.finalize | None = None
         self._initialized = False
         self._counts_cache: dict[str, int] | None = None
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
-        if self.path is None:
-            if self._memory_conn is None:
-                self._memory_conn = sqlite3.connect(":memory:", check_same_thread=False)
-                self._memory_conn.row_factory = sqlite3.Row
-                self._memory_conn.executescript(_SCHEMA_SQL)
-                self._initialized = True
-            yield self._memory_conn
-            return
+        if self._conn is not None:
+            if self.path is None or self.path.exists():
+                yield self._conn
+                return
+            self._close_conn_locked()
 
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.path), timeout=15.0, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        try:
-            if not self._initialized:
+        if self.path is None:
+            conn = sqlite3.connect(":memory:", check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            conn.executescript(_SCHEMA_SQL)
+        else:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(self.path), timeout=15.0, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            try:
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA busy_timeout=5000")
+                conn.execute("PRAGMA temp_store=MEMORY")
+                conn.execute("PRAGMA cache_size=-8192")
                 conn.executescript(_SCHEMA_SQL)
-                self._initialized = True
-            yield conn
-        finally:
-            conn.close()
+            except Exception:
+                conn.close()
+                raise
+        self._conn = conn
+        self._finalizer = weakref.finalize(self, _safe_close_sqlite, conn)
+        self._initialized = True
+        yield conn
+
+    def _close_conn_locked(self) -> None:
+        if self._finalizer is not None:
+            self._finalizer.detach()
+            self._finalizer = None
+        if self._conn is not None:
+            _safe_close_sqlite(self._conn)
+            self._conn = None
+        self._initialized = False
 
     def close(self) -> None:
         with self._lock:
-            if self._memory_conn is not None:
-                self._memory_conn.close()
-                self._memory_conn = None
-                self._initialized = False
+            self._close_conn_locked()
 
     def record_action(
         self,
@@ -335,10 +357,22 @@ class GroupModerationStore:
             self._counts_cache = None
             return action_id
 
+    def _missing_disk_db(self) -> bool:
+        return self._conn is None and self.path is not None and not self.path.exists()
+
     def counts(self) -> dict[str, int]:
         with self._lock:
             if self._counts_cache is not None:
                 return dict(self._counts_cache)
+            if self._missing_disk_db():
+                return {
+                    "all": 0,
+                    "kick": 0,
+                    "unkick": 0,
+                    "failed": 0,
+                    "spam_messages": 0,
+                    "unique_banned_targets": 0,
+                }
             with self._connection() as conn:
                 action_rows = conn.execute(
                     "SELECT action, status, COUNT(*) AS cnt FROM moderation_actions GROUP BY action, status"
@@ -381,6 +415,8 @@ class GroupModerationStore:
 
     def latest_action(self) -> dict[str, Any] | None:
         with self._lock:
+            if self._missing_disk_db():
+                return None
             with self._connection() as conn:
                 row = conn.execute(
                     "SELECT * FROM moderation_actions ORDER BY id DESC LIMIT 1"
@@ -392,6 +428,8 @@ class GroupModerationStore:
         if not cleaned:
             return None
         with self._lock:
+            if self._missing_disk_db():
+                return None
             with self._connection() as conn:
                 row = conn.execute(
                     "SELECT * FROM moderation_actions "
@@ -406,6 +444,8 @@ class GroupModerationStore:
         if aid <= 0:
             return None
         with self._lock:
+            if self._missing_disk_db():
+                return None
             with self._connection() as conn:
                 row = conn.execute(
                     "SELECT * FROM moderation_actions WHERE id = ?",
@@ -418,6 +458,8 @@ class GroupModerationStore:
         if aid <= 0:
             return []
         with self._lock:
+            if self._missing_disk_db():
+                return []
             with self._connection() as conn:
                 rows = conn.execute(
                     "SELECT * FROM banned_user_messages "
@@ -476,6 +518,18 @@ class GroupModerationStore:
 
         with self._lock:
             counts = self.counts()
+            if self._missing_disk_db():
+                return {
+                    "total": 0,
+                    "filtered_total": 0,
+                    "page": 1,
+                    "page_size": safe_page_size,
+                    "total_pages": 1,
+                    "filter": normalized_filter,
+                    "query": cleaned_query,
+                    "counts": counts,
+                    "items": [],
+                }
             with self._connection() as conn:
                 filtered_total = int(
                     conn.execute(
@@ -518,6 +572,8 @@ class GroupModerationStore:
         where_sql = "WHERE m.chat_id = ?" if cleaned_chat else ""
         params: list[Any] = [cleaned_chat] if cleaned_chat else []
         with self._lock:
+            if self._missing_disk_db():
+                return []
             with self._connection() as conn:
                 rows = conn.execute(
                     f"""

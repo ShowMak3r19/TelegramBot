@@ -8,15 +8,18 @@ import re
 import time
 import uuid
 from dataclasses import asdict
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from telegram_bot.config import AIConfig, AIDecryptConfig, AIDecryptTemplateConfig
 from telegram_bot.shared.ai_responses import (
     AsyncOpenAI,
+    acquire_async_openai_client,
     collect_image_inputs_for_responses,
     collect_response_text_and_sources,
     extract_usage_counts,
+    release_async_openai_client,
 )
 from telegram_bot.shared.ai_messages import (
     aclose_anthropic,
@@ -141,17 +144,28 @@ class AIDecryptModule:
             self._release_processing(template.id, puzzle_id)
 
     def match_template(self, text: str) -> AIDecryptTemplateConfig | None:
+        templates = self.config.templates
+        if not templates:
+            return None
         folded = text.casefold()
-        compact_folded = compact_match_text(folded)
-        for template in self.config.templates:
+        compact_folded: str | None = None
+        for template in templates:
             if not template.enabled:
                 continue
-            keywords = [keyword.casefold().strip() for keyword in template.trigger_keywords if keyword.strip()]
-            if not keywords:
+            keyword_pairs = _normalized_decrypt_keywords(tuple(template.trigger_keywords))
+            if not keyword_pairs:
                 continue
-            if not all(keyword in folded or compact_match_text(keyword) in compact_folded for keyword in keywords):
-                continue
-            return template
+            matched = True
+            for keyword, compact_keyword in keyword_pairs:
+                if keyword in folded:
+                    continue
+                if compact_folded is None:
+                    compact_folded = compact_match_text(folded)
+                if compact_keyword not in compact_folded:
+                    matched = False
+                    break
+            if matched:
+                return template
         return None
 
     def extract_puzzle_id(self, event: Any, text: str, template: AIDecryptTemplateConfig) -> str:
@@ -185,15 +199,6 @@ class AIDecryptModule:
         if not provider.model:
             raise ValueError("AI 解密需要配置 AI 服务模型")
 
-        client_kwargs: dict[str, Any] = {"api_key": provider.api_key, "timeout": self.config.timeout_seconds}
-        if provider.base_url.strip():
-            client_kwargs["base_url"] = provider.base_url.rstrip("/")
-        http_client = make_httpx_async_client(
-            client_kwargs.get("base_url") or "https://api.openai.com/v1",
-            timeout=self.config.timeout_seconds,
-        )
-        if http_client is not None:
-            client_kwargs["http_client"] = http_client
         user_content: list[dict[str, Any]] = [{"type": "input_text", "text": text.strip()}]
         for image_input in image_inputs:
             image_url = image_input.get("url", "")
@@ -209,7 +214,12 @@ class AIDecryptModule:
         }
         logger.info("AI decrypt request started template=%s model=%s images=%s", template.id, provider.model, len(image_inputs))
         started_at = time.monotonic()
-        client = AsyncOpenAI(**client_kwargs)
+        client, http_client, pooled = acquire_async_openai_client(
+            AsyncOpenAI,
+            api_key=provider.api_key,
+            base_url=provider.base_url,
+            timeout=self.config.timeout_seconds,
+        )
         try:
             response = await client.responses.create(**request_kwargs)
             self._record_ai_usage("ai_decrypt", "responses", provider.model, True, started_at, response)
@@ -217,15 +227,7 @@ class AIDecryptModule:
             self._record_ai_usage("ai_decrypt", "responses", provider.model, False, started_at, error=str(exc))
             raise
         finally:
-            try:
-                await client.close()
-            except Exception:
-                pass
-            if http_client is not None and not getattr(http_client, "is_closed", True):
-                try:
-                    await http_client.aclose()
-                except Exception:
-                    pass
+            await release_async_openai_client(client, http_client, pooled=pooled)
         answer, _sources = collect_response_text_and_sources(response)
         return answer
 
@@ -243,15 +245,6 @@ class AIDecryptModule:
         if not provider.model:
             raise ValueError("AI 解密需要配置 AI 服务模型")
 
-        client_kwargs: dict[str, Any] = {"api_key": provider.api_key, "timeout": self.config.timeout_seconds}
-        if provider.base_url.strip():
-            client_kwargs["base_url"] = provider.base_url.rstrip("/")
-        http_client = make_httpx_async_client(
-            client_kwargs.get("base_url") or "https://api.openai.com/v1",
-            timeout=self.config.timeout_seconds,
-        )
-        if http_client is not None:
-            client_kwargs["http_client"] = http_client
         request_kwargs = {
             "model": provider.model,
             "messages": build_openai_chat_messages(
@@ -268,7 +261,12 @@ class AIDecryptModule:
             len(image_inputs),
         )
         started_at = time.monotonic()
-        client = AsyncOpenAI(**client_kwargs)
+        client, http_client, pooled = acquire_async_openai_client(
+            AsyncOpenAI,
+            api_key=provider.api_key,
+            base_url=provider.base_url,
+            timeout=self.config.timeout_seconds,
+        )
         try:
             response = await client.chat.completions.create(**request_kwargs)
             self._record_ai_usage("ai_decrypt", "chat_completions", provider.model, True, started_at, response)
@@ -276,15 +274,7 @@ class AIDecryptModule:
             self._record_ai_usage("ai_decrypt", "chat_completions", provider.model, False, started_at, error=str(exc))
             raise
         finally:
-            try:
-                await client.close()
-            except Exception:
-                pass
-            if http_client is not None and not getattr(http_client, "is_closed", True):
-                try:
-                    await http_client.aclose()
-                except Exception:
-                    pass
+            await release_async_openai_client(client, http_client, pooled=pooled)
         answer, _sources = collect_chat_completions_text_and_sources(response)
         return answer
 
@@ -351,7 +341,7 @@ class AIDecryptModule:
         self._sync_card_config()
         logger.info("AI decrypt config updated: templates=%s delay_ms=%s", self._enabled_template_count(), self.config.send_delay_ms)
 
-    def cleanup_claimed_ids(self) -> None:
+    def cleanup_claimed_ids(self, *, save: bool = True) -> None:
         now = self.now_func()
         changed = False
         for template_id in list(self.claimed_ids.keys()):
@@ -364,15 +354,16 @@ class AIDecryptModule:
             if fresh != entries:
                 self.claimed_ids[template_id] = fresh
                 changed = True
-        if changed:
+        if save and changed:
             self._save_claimed_ids()
 
     def _enabled_template_count(self) -> int:
         return sum(1 for template in self.config.templates if template.enabled)
 
     def _is_claimed(self, template_id: str, puzzle_id: str) -> bool:
-        self.cleanup_claimed_ids()
-        entries = self.claimed_ids.get(template_id, {})
+        entries = self.claimed_ids.get(template_id)
+        if not entries:
+            return False
         return is_fresh_claim(entries.get(puzzle_id), self.now_func())
 
     async def _reserve_processing(self, template_id: str, puzzle_id: str) -> bool:
@@ -387,7 +378,7 @@ class AIDecryptModule:
         self._processing_ids.discard((template_id, puzzle_id))
 
     def _mark_claimed(self, template_id: str, puzzle_id: str) -> None:
-        self.cleanup_claimed_ids()
+        self.cleanup_claimed_ids(save=False)
         self.claimed_ids.setdefault(template_id, {})[puzzle_id] = self.now_func()
         self._save_claimed_ids()
 
@@ -514,11 +505,26 @@ def compact_match_text(value: str) -> str:
     return "".join(str(value or "").split())
 
 
+@lru_cache(maxsize=128)
+def _normalized_decrypt_keywords(keywords: tuple[str, ...]) -> tuple[tuple[str, str], ...]:
+    pairs: list[tuple[str, str]] = []
+    for raw in keywords:
+        folded = raw.casefold().strip()
+        if folded:
+            pairs.append((folded, compact_match_text(folded)))
+    return tuple(pairs)
+
+
+@lru_cache(maxsize=256)
+def _decrypt_marker_pattern(marker: str) -> re.Pattern[str]:
+    return re.compile(re.escape(marker), re.IGNORECASE)
+
+
 def extract_after_marker(text: str, marker: str) -> str:
     marker = marker.strip()
     if not marker:
         return ""
-    pattern = re.compile(re.escape(marker), re.IGNORECASE)
+    pattern = _decrypt_marker_pattern(marker)
     for line in text.splitlines():
         match = pattern.search(line)
         if not match:

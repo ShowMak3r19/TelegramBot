@@ -8,11 +8,12 @@ ai_reply / ai_decrypt / ai_image 通过此层调用 Anthropic Messages API；
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from typing import Any
 
-from telegram_bot.shared.net import make_httpx_async_client, make_httpx_sync_client
+from telegram_bot.shared.net import make_httpx_async_client, make_httpx_sync_client, resolve_http_proxy_url
 from telegram_bot.shared.telegram_io import obj_get
 
 try:
@@ -20,6 +21,10 @@ try:
 except ImportError:  # pragma: no cover - exercised only in deployments missing deps.
     Anthropic = None  # type: ignore[assignment]
     AsyncAnthropic = None  # type: ignore[assignment]
+
+_REAL_ASYNC_ANTHROPIC = AsyncAnthropic
+_ANTHROPIC_CLIENT_CACHE_MAX = 8
+_anthropic_client_cache: dict[tuple[int, str, str, float, str], tuple[Any, Any]] = {}
 
 logger = logging.getLogger(__name__)
 
@@ -51,10 +56,37 @@ def make_async_anthropic_client(api_key: str, base_url: str, timeout: float) -> 
         raise RuntimeError("缺少 anthropic 依赖，请重新安装 requirements.txt。")
     kwargs = _client_kwargs(api_key, base_url, timeout)
     target_url = kwargs.get("base_url") or "https://api.anthropic.com"
+    proxy_url = resolve_http_proxy_url(target_url) or ""
+
+    loop: asyncio.AbstractEventLoop | None = None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+
+    can_pool = _REAL_ASYNC_ANTHROPIC is not None and AsyncAnthropic is _REAL_ASYNC_ANTHROPIC and loop is not None and not loop.is_closed()
+    if can_pool and loop is not None:
+        stale = [k for k, (lp, _c) in _anthropic_client_cache.items() if lp is None or lp.is_closed()]
+        for k in stale:
+            _anthropic_client_cache.pop(k, None)
+        cache_key = (id(loop), api_key, kwargs.get("base_url", ""), float(timeout), proxy_url)
+        cached = _anthropic_client_cache.get(cache_key)
+        if cached is not None and cached[0] is loop and not loop.is_closed():
+            return cached[1]
+
     http_client = make_httpx_async_client(target_url, timeout=timeout)
     if http_client is not None:
         kwargs["http_client"] = http_client
-    return AsyncAnthropic(**kwargs)
+    client = AsyncAnthropic(**kwargs)
+    if can_pool and loop is not None:
+        if len(_anthropic_client_cache) >= _ANTHROPIC_CLIENT_CACHE_MAX:
+            _anthropic_client_cache.pop(next(iter(_anthropic_client_cache)), None)
+        try:
+            setattr(client, "_tgbot_pooled", True)
+        except Exception:
+            pass
+        _anthropic_client_cache[(id(loop), api_key, kwargs.get("base_url", ""), float(timeout), proxy_url)] = (loop, client)
+    return client
 
 
 def make_sync_anthropic_client(api_key: str, base_url: str, timeout: float) -> Any:
@@ -169,8 +201,10 @@ def _strip_advanced_kwargs(request_kwargs: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in request_kwargs.items() if key not in ("thinking", "output_config")}
 
 
-async def aclose_anthropic(client: Any) -> None:
-    """兼容不同 SDK 版本的关闭方法，吞掉关闭异常。"""
+async def aclose_anthropic(client: Any, *, force: bool = False) -> None:
+    """兼容不同 SDK 版本的关闭方法，吞掉关闭异常；池化客户端在正常单次调用后保持复用。"""
+    if not force and getattr(client, "_tgbot_pooled", False):
+        return
     for name in ("close", "aclose"):
         fn = getattr(client, name, None)
         if fn is None:
@@ -182,6 +216,13 @@ async def aclose_anthropic(client: Any) -> None:
             return
         except Exception:  # pragma: no cover - 关闭失败无需影响主流程
             continue
+
+
+async def aclose_pooled_anthropic_clients() -> None:
+    items = list(_anthropic_client_cache.values())
+    _anthropic_client_cache.clear()
+    for _loop, client in items:
+        await aclose_anthropic(client, force=True)
 
 
 def collect_anthropic_text_and_sources(message: Any) -> tuple[str, list[tuple[str, str]]]:

@@ -76,6 +76,8 @@ class MagnetImportModule:
         self._tasks: set[asyncio.Task] = set()
         self._delete_tasks: set[asyncio.Task] = set()
         self._in_progress: set[str] = set()
+        self._watch_chats_key: tuple[str, ...] | None = None
+        self._watch_chats_set: frozenset[str] = frozenset()
         self._state = self._load_state()
         self.channel = ChannelMagnetImporter(
             lambda: self.config,
@@ -198,6 +200,13 @@ class MagnetImportModule:
         await self.channel.wait_idle()
         await self.avdb.wait_idle()
 
+    def _watch_chats(self) -> frozenset[str]:
+        key = tuple(self.config.watch_chats)
+        if key != self._watch_chats_key:
+            self._watch_chats_key = key
+            self._watch_chats_set = frozenset(key)
+        return self._watch_chats_set
+
     async def handle_message(self, event: Any) -> HandlerResult:
         if is_edited_event(event):
             return HandlerResult.ignored(self.card.id)
@@ -207,7 +216,7 @@ class MagnetImportModule:
             if self.channel.handle(message):
                 return HandlerResult.handled(self.card.id, "channel magnet import queued", {"message_id": message.id})
             return HandlerResult.ignored(self.card.id)
-        if chat_id not in set(self.config.watch_chats):
+        if chat_id not in self._watch_chats():
             return HandlerResult.ignored(self.card.id)
         if is_outgoing(event) and self._is_import_command(message_text(message)):
             return await self._handle_import_command(event, message, chat_id)

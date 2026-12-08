@@ -15,6 +15,7 @@ from telegram_bot.shared import telegram_media
 from telegram_bot.shared.contracts import HandlerResult
 from telegram_bot.shared.net import make_httpx_async_client
 from telegram_bot.shared.ai_responses import (
+    acquire_async_openai_client,
     build_sources_html,
     build_token_stats,
     collect_image_inputs_for_responses,
@@ -22,6 +23,7 @@ from telegram_bot.shared.ai_responses import (
     collect_response_text_and_sources,
     extract_requested_image_indexes,  # noqa: F401 - re-exported for tests
     extract_usage_counts,
+    release_async_openai_client,
 )
 from telegram_bot.shared.ai_messages import (
     aclose_anthropic,
@@ -347,15 +349,6 @@ class AIReplyModule:
         if not provider.model:
             raise ValueError("AI 功能未配置 model，请在管理后台或 config.json 中配置。")
 
-        client_kwargs: dict[str, Any] = {"api_key": provider.api_key, "timeout": reply.timeout_seconds}
-        if provider.base_url.strip():
-            client_kwargs["base_url"] = provider.base_url.rstrip("/")
-        http_client = make_httpx_async_client(
-            client_kwargs.get("base_url") or "https://api.openai.com/v1",
-            timeout=reply.timeout_seconds,
-        )
-        if http_client is not None:
-            client_kwargs["http_client"] = http_client
         input_items: list[dict[str, Any]] = []
         developer_prompt = build_developer_prompt(reply)
         if developer_prompt:
@@ -403,7 +396,12 @@ class AIReplyModule:
             reply.max_tokens,
         )
         started_at = time.monotonic()
-        client = AsyncOpenAI(**client_kwargs)
+        client, http_client, pooled = acquire_async_openai_client(
+            AsyncOpenAI,
+            api_key=provider.api_key,
+            base_url=provider.base_url,
+            timeout=reply.timeout_seconds,
+        )
         try:
             response = await client.responses.create(**request_kwargs)
             self._record_ai_usage("ai_chat", "responses", provider.model, True, started_at, response)
@@ -411,15 +409,7 @@ class AIReplyModule:
             self._record_ai_usage("ai_chat", "responses", provider.model, False, started_at, error=str(exc))
             raise
         finally:
-            try:
-                await client.close()
-            except Exception:
-                pass
-            if http_client is not None and not getattr(http_client, "is_closed", True):
-                try:
-                    await http_client.aclose()
-                except Exception:
-                    pass
+            await release_async_openai_client(client, http_client, pooled=pooled)
 
         status = str(obj_get(response, "status", "") or "").strip().lower()
         incomplete_details = obj_get(response, "incomplete_details", {}) or {}
@@ -458,15 +448,6 @@ class AIReplyModule:
         if not provider.model:
             raise ValueError("AI 功能未配置 model，请在管理后台或 config.json 中配置。")
 
-        client_kwargs: dict[str, Any] = {"api_key": provider.api_key, "timeout": reply.timeout_seconds}
-        if provider.base_url.strip():
-            client_kwargs["base_url"] = provider.base_url.rstrip("/")
-        http_client = make_httpx_async_client(
-            client_kwargs.get("base_url") or "https://api.openai.com/v1",
-            timeout=reply.timeout_seconds,
-        )
-        if http_client is not None:
-            client_kwargs["http_client"] = http_client
         request_kwargs: dict[str, Any] = {
             "model": provider.model,
             "messages": build_openai_chat_messages(
@@ -493,7 +474,12 @@ class AIReplyModule:
             reply.max_tokens,
         )
         started_at = time.monotonic()
-        client = AsyncOpenAI(**client_kwargs)
+        client, http_client, pooled = acquire_async_openai_client(
+            AsyncOpenAI,
+            api_key=provider.api_key,
+            base_url=provider.base_url,
+            timeout=reply.timeout_seconds,
+        )
         try:
             response = await client.chat.completions.create(**request_kwargs)
             self._record_ai_usage("ai_chat", "chat_completions", provider.model, True, started_at, response)
@@ -501,15 +487,7 @@ class AIReplyModule:
             self._record_ai_usage("ai_chat", "chat_completions", provider.model, False, started_at, error=str(exc))
             raise
         finally:
-            try:
-                await client.close()
-            except Exception:
-                pass
-            if http_client is not None and not getattr(http_client, "is_closed", True):
-                try:
-                    await http_client.aclose()
-                except Exception:
-                    pass
+            await release_async_openai_client(client, http_client, pooled=pooled)
 
         answer, sources = collect_chat_completions_text_and_sources(response)
         reasoning_summary = collect_chat_completions_reasoning(response)

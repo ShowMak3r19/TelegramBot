@@ -255,6 +255,9 @@ def test_nono_client_sends_csrf_and_logs_out_cleanly() -> None:
             pass
 
         def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > 0:
+                self.rfile.read(length)
             csrf = self.headers.get("X-CSRF-Token", "")
             seen.append(("POST", self.path, csrf))
             if self.path == "/api/auth/login":

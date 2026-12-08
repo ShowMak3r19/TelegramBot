@@ -183,6 +183,9 @@ class TelegramAdapter:
         self._qr_client: Any | None = None
         self._qr_task: asyncio.Task[Any] | None = None
         self._qr_generation = 0
+        self._monitored_cache_key: tuple[str, ...] | None = None
+        self._monitored_id_set: frozenset[str] = frozenset()
+        self._monitored_username_set: frozenset[str] = frozenset()
 
     def add_reconnect_listener(self, listener: Callable[[], Any]) -> None:
         """看门狗重连成功后回调（断线期间的消息不会自动补发，需要的模块自行补漏）。"""
@@ -833,19 +836,31 @@ class TelegramAdapter:
             "proxy_active": bool(build_telethon_proxy(self.proxy_config)),
         }
 
+    def _monitored_group_sets(self) -> tuple[frozenset[str], frozenset[str]]:
+        raw_key = tuple(str(item) for item in self.config.monitored_groups)
+        if raw_key == self._monitored_cache_key:
+            return self._monitored_id_set, self._monitored_username_set
+        cleaned = [item.strip() for item in raw_key if item.strip()]
+        id_set = frozenset(cleaned)
+        username_set = frozenset(item.lstrip("@").lower() for item in cleaned if not _looks_like_int(item))
+        self._monitored_cache_key = raw_key
+        self._monitored_id_set = id_set
+        self._monitored_username_set = username_set
+        return id_set, username_set
+
     def _should_monitor(self, event: Any) -> bool:
-        groups = [str(item).strip() for item in self.config.monitored_groups if str(item).strip()]
-        if not groups:
+        id_set, username_set = self._monitored_group_sets()
+        if not id_set:
             return True
         chat_id = str(getattr(event, "chat_id", ""))
-        if chat_id in groups:
+        if chat_id in id_set:
             return True
+        if not username_set:
+            return False
         chat = getattr(event, "chat", None) or getattr(getattr(event, "message", None), "chat", None)
         username = str(getattr(chat, "username", "") or "").strip()
-        if username:
-            lowered = {item.lstrip("@").lower() for item in groups if not _looks_like_int(item)}
-            if username.lower() in lowered:
-                return True
+        if username and username.lower() in username_set:
+            return True
         return False
 
     def _log_monitored_message(self, event: Any, event_name: str = "message") -> None:

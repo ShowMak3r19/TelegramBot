@@ -6,6 +6,7 @@ import shutil
 import socket
 import time
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +31,7 @@ class RuntimeMetrics:
         self._last_cpu = cpu_now
         return {
             "pid": os.getpid(),
-            "platform": platform.platform(),
+            "platform": _cached_platform_string(),
             "uptime_seconds": int(now - self.started_at),
             "cpu_percent": round(self._last_cpu_percent, 2),
             "memory_bytes": _memory_bytes(),
@@ -48,9 +49,28 @@ def ensure_runtime_dirs(project_root: Path, dirs: list[str]) -> None:
         path.mkdir(parents=True, exist_ok=True)
 
 
+@lru_cache(maxsize=1)
+def _cached_platform_string() -> str:
+    return platform.platform()
+
+
+@lru_cache(maxsize=1)
+def _static_host_info() -> dict[str, Any]:
+    return {
+        "hostname": socket.gethostname(),
+        "system_platform": platform.node() or platform.system().lower(),
+        "os": platform.system().lower(),
+        "architecture": platform.machine(),
+        "processor": platform.processor() or _linux_cpu_name() or "unknown",
+        "cores": os.cpu_count() or 0,
+        "total_memory": _total_memory_bytes(),
+    }
+
+
 def system_snapshot(project_root: Path, app_uptime_seconds: int) -> dict[str, Any]:
+    host = _static_host_info()
     disk = shutil.disk_usage(project_root)
-    total_memory = _total_memory_bytes()
+    total_memory = int(host["total_memory"])
     process_memory = _memory_bytes()
     memory_percent = round((process_memory / total_memory) * 100, 1) if total_memory else 0.0
     disk_percent = round((disk.used / disk.total) * 100, 1) if disk.total else 0.0
@@ -58,15 +78,15 @@ def system_snapshot(project_root: Path, app_uptime_seconds: int) -> dict[str, An
 
     return {
         "device": {
-            "hostname": socket.gethostname(),
-            "system_platform": platform.node() or platform.system().lower(),
+            "hostname": host["hostname"],
+            "system_platform": host["system_platform"],
             "uptime_seconds": app_uptime_seconds,
-            "os": platform.system().lower(),
-            "architecture": platform.machine(),
+            "os": host["os"],
+            "architecture": host["architecture"],
         },
         "hardware": {
-            "processor": platform.processor() or _linux_cpu_name() or "unknown",
-            "cores": os.cpu_count() or 0,
+            "processor": host["processor"],
+            "cores": host["cores"],
             "memory_total_bytes": total_memory,
             "memory_used_bytes": process_memory,
             "disk_total_bytes": disk.total,

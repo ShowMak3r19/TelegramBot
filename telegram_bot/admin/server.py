@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import gzip
 import hmac
 import json
 import logging
@@ -40,6 +41,23 @@ logger = logging.getLogger(__name__)
 SESSION_COOKIE_NAME = "telegrambot_admin_session"
 _MAX_BODY_BYTES = 2 * 1024 * 1024
 _MAX_SESSION_TOKENS = 256
+_GZIP_MIN_BYTES = 512
+_STATIC_CACHE_MAX_BYTES = 2 * 1024 * 1024
+_STATIC_CACHE_MAX_ENTRIES = 32
+_COMPRESSIBLE_TYPES = (
+    "text/",
+    "application/json",
+    "application/javascript",
+    "application/x-javascript",
+    "application/manifest+json",
+    "application/x-ndjson",
+    "image/svg+xml",
+)
+
+
+def _is_compressible_content_type(content_type: str) -> bool:
+    lowered = content_type.split(";", 1)[0].strip().lower()
+    return any(lowered.startswith(prefix) for prefix in _COMPRESSIBLE_TYPES)
 
 
 def _safe_next_url(raw: str) -> str:
@@ -136,9 +154,55 @@ class AdminServer:
         app = self.app
         static_dir = Path(__file__).resolve().parent / "static"
         session_tokens = self.session_tokens
+        static_cache: dict[str, tuple[int, int, str, str, bytes, bytes | None]] = {}
+        static_cache_lock = threading.Lock()
 
         class Handler(BaseHTTPRequestHandler):
-            server_version = "TelegramBotAdmin/0.1"
+            server_version = "TelegramBotAdmin/1.0"
+            protocol_version = "HTTP/1.1"
+            timeout = 15
+
+            def _accepts_gzip(self) -> bool:
+                return "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+
+            def _write_body(self, data: bytes) -> None:
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def _send_payload(
+                self,
+                data: bytes,
+                content_type: str,
+                *,
+                status: HTTPStatus = HTTPStatus.OK,
+                headers: dict[str, str] | None = None,
+                precompressed_gzip: bytes | None = None,
+            ) -> None:
+                body = data
+                compressed = False
+                if self._accepts_gzip() and _is_compressible_content_type(content_type):
+                    if precompressed_gzip is not None:
+                        if len(precompressed_gzip) < len(data):
+                            body = precompressed_gzip
+                            compressed = True
+                    elif len(data) >= _GZIP_MIN_BYTES:
+                        gz = gzip.compress(data, compresslevel=5)
+                        if len(gz) < len(data):
+                            body = gz
+                            compressed = True
+
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                if compressed:
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Vary", "Accept-Encoding")
+                self.send_header("Content-Length", str(len(body)))
+                for key, value in (headers or {}).items():
+                    self.send_header(key, value)
+                self.end_headers()
+                self._write_body(body)
 
             def do_GET(self) -> None:
                 parsed = urllib.parse.urlparse(self.path)
@@ -273,7 +337,14 @@ class AdminServer:
             def _handle_api_get(self, parsed: urllib.parse.ParseResult) -> None:
                 query = urllib.parse.parse_qs(parsed.query)
                 if parsed.path == "/api/status":
-                    self._json(app.status_snapshot())
+                    compact = query.get("compact", ["0"])[0].strip().lower() in {"1", "true", "yes"}
+                    if compact:
+                        try:
+                            self._json(app.status_snapshot(compact=True))
+                        except TypeError:
+                            self._json(app.status_snapshot())
+                    else:
+                        self._json(app.status_snapshot())
                 elif parsed.path == "/api/notifications":
                     self._json(app.notifications_snapshot())
                 elif parsed.path == "/api/changelog":
@@ -718,20 +789,37 @@ class AdminServer:
                     self.send_header("Cache-Control", "no-cache, must-revalidate")
                     self.end_headers()
                     return
-                if target.suffix == ".webmanifest":
-                    content_type = "application/manifest+json"
+                cache_key = str(target)
+                cached = None
+                with static_cache_lock:
+                    entry = static_cache.get(cache_key)
+                    if entry is not None and entry[0] == stat.st_mtime_ns and entry[1] == stat.st_size:
+                        cached = entry
+                if cached is not None:
+                    _, _, content_type, etag, data, gz_data = cached
                 else:
-                    content_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-                data = target.read_bytes()
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", content_type)
-                self.send_header("ETag", etag)
-                self.send_header("Cache-Control", "no-cache, must-revalidate")
+                    if target.suffix == ".webmanifest":
+                        content_type = "application/manifest+json"
+                    else:
+                        content_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+                    data = target.read_bytes()
+                    gz_data = (
+                        gzip.compress(data, compresslevel=6)
+                        if len(data) >= _GZIP_MIN_BYTES and _is_compressible_content_type(content_type)
+                        else None
+                    )
+                    if len(data) <= _STATIC_CACHE_MAX_BYTES:
+                        with static_cache_lock:
+                            if len(static_cache) >= _STATIC_CACHE_MAX_ENTRIES:
+                                static_cache.clear()
+                            static_cache[cache_key] = (stat.st_mtime_ns, stat.st_size, content_type, etag, data, gz_data)
+                extra_headers = {
+                    "ETag": etag,
+                    "Cache-Control": "no-cache, must-revalidate",
+                }
                 if target.suffix in {".html", ".css", ".js", ".webmanifest"}:
-                    self.send_header("Pragma", "no-cache")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                    extra_headers["Pragma"] = "no-cache"
+                self._send_payload(data, content_type, headers=extra_headers, precompressed_gzip=gz_data)
 
             def _download_log(self, name: str) -> None:
                 log_dir = (app.project_root / app.config.logs.dir).resolve()
@@ -753,15 +841,24 @@ class AdminServer:
                 if target is None:
                     self.send_error(HTTPStatus.NOT_FOUND)
                     return
+                stat = target.stat()
+                etag = f'W/"{stat.st_mtime_ns:x}-{stat.st_size:x}"'
+                if (self.headers.get("If-None-Match") or "").strip() == etag:
+                    self.send_response(HTTPStatus.NOT_MODIFIED)
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+                    self.end_headers()
+                    return
                 content_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
                 data = target.read_bytes()
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", content_type)
+                self.send_header("ETag", etag)
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Cache-Control", "public, max-age=31536000, immutable")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.end_headers()
-                self.wfile.write(data)
+                self._write_body(data)
 
             def _serve_skin_asset(self, skin_id: str, asset: str) -> None:
                 skins_dir = resolve_skins_dir(app)
@@ -769,15 +866,24 @@ class AdminServer:
                 if target is None:
                     self.send_error(HTTPStatus.NOT_FOUND)
                     return
+                stat = target.stat()
+                etag = f'W/"{stat.st_mtime_ns:x}-{stat.st_size:x}"'
+                if (self.headers.get("If-None-Match") or "").strip() == etag:
+                    self.send_response(HTTPStatus.NOT_MODIFIED)
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", "public, max-age=3600")
+                    self.end_headers()
+                    return
                 content_type = mimetypes.guess_type(target.name)[0] or "image/webp"
                 data = target.read_bytes()
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", content_type)
+                self.send_header("ETag", etag)
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Cache-Control", "public, max-age=3600")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.end_headers()
-                self.wfile.write(data)
+                self._write_body(data)
 
             def _export_skin(self, skin_id: str) -> None:
                 skins_dir = resolve_skins_dir(app)
@@ -819,14 +925,8 @@ class AdminServer:
                 return data if isinstance(data, dict) else {}
 
             def _json(self, data: Any, status: HTTPStatus = HTTPStatus.OK, headers: dict[str, str] | None = None) -> None:
-                payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(payload)))
-                for key, value in (headers or {}).items():
-                    self.send_header(key, value)
-                self.end_headers()
-                self.wfile.write(payload)
+                payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                self._send_payload(payload, "application/json; charset=utf-8", status=status, headers=headers)
 
         return Handler
 

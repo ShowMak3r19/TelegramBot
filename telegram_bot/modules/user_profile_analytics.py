@@ -24,6 +24,11 @@ _EMOTION_RE = re.compile(
     r"[!！]{1,}|哈哈+|笑死|卧槽|我操|我靠|离谱|牛逼|牛皮|绝了|无语|崩溃|太强|好家伙|绷不住|典中典|麻了|寄了|草+|666+|nb|lmao|wtf",
     re.IGNORECASE,
 )
+_SLASH_CMD_RE = re.compile(r"/[a-zA-Z0-9_]+(?:@[a-zA-Z0-9_]+)?(?:\s+.*)?")
+_SHORT_ASCII_TOKEN_RE = re.compile(r"[a-z]{1,2}")
+_WHITESPACE_RE = re.compile(r"\s+")
+_HAHA_ONLY_RE = re.compile(r"哈{2,}")
+_SHORT_TECH_ALLOWLIST = frozenset({"ai", "pt", "qb", "ui", "os", "go", "js", "ts", "py", "ip", "tv", "pc", "vr"})
 
 # 泛泛的礼貌/应答词不计入“个人特色口头禅”
 _GENERIC_CATCHPHRASES = frozenset(
@@ -223,7 +228,7 @@ def classify_message_noise(text: str) -> str:
             # 排除负数字（如 -5）以外的短横线命令（如 -re, -q）
             if not (stripped.startswith("-") and len(stripped) > 1 and stripped[1].isdigit()):
                 return "bot_cmd"
-    if re.fullmatch(r"/[a-zA-Z0-9_]+(?:@[a-zA-Z0-9_]+)?(?:\s+.*)?", stripped) and len(stripped) <= 64:
+    if _SLASH_CMD_RE.fullmatch(stripped) and len(stripped) <= 64:
         return "bot_cmd"
     return ""
 
@@ -283,7 +288,7 @@ def extract_terms_from_text(text: str) -> list[str]:
         word = match.group(0).strip("._+-").lower()
         if len(word) < 2 or word in _TERM_STOP_WORDS or word.isdigit():
             continue
-        if re.fullmatch(r"[a-z]{1,2}", word) and word not in {"ai", "pt", "qb", "ui", "os", "go", "js", "ts", "py", "ip", "tv", "pc", "vr"}:
+        if _SHORT_ASCII_TOKEN_RE.fullmatch(word) and word not in _SHORT_TECH_ALLOWLIST:
             continue
         tokens.append(word)
 
@@ -421,11 +426,11 @@ def extract_catchphrases(
     """Extract repeated short expressions / verbal tics specific to this user."""
     user_phrases: Counter[str] = Counter()
     for raw in user_texts:
-        compact = re.sub(r"\s+", " ", (raw or "").strip())
+        compact = _WHITESPACE_RE.sub(" ", (raw or "").strip())
         if not compact or _URL_RE.search(compact):
             continue
         norm = compact.strip("。.,，!！?？~～… ").lower()
-        if norm in _GENERIC_CATCHPHRASES or re.fullmatch(r"哈{2,}", norm):
+        if norm in _GENERIC_CATCHPHRASES or _HAHA_ONLY_RE.fullmatch(norm):
             continue
         if 2 <= len(norm) <= 8 and not _PURE_SYMBOL_OR_NUM_RE.fullmatch(norm):
             if classify_message_noise(norm) == "":
@@ -441,7 +446,7 @@ def extract_catchphrases(
 
     bg_phrases: Counter[str] = Counter()
     for raw in group_background_texts:
-        compact = re.sub(r"\s+", " ", (raw or "").strip())
+        compact = _WHITESPACE_RE.sub(" ", (raw or "").strip())
         norm = compact.strip("。.,，!！?？~～… ").lower()
         if norm in candidates:
             bg_phrases[norm] += 1
@@ -583,7 +588,7 @@ def compute_profile_analytics(
     url_count = sum(1 for t in texts if _URL_RE.search(t))
     url_ratio = url_count / len(texts) if texts else 0.0
 
-    normalized_texts = [re.sub(r"\s+", " ", t.strip()).lower() for t in texts if t.strip()]
+    normalized_texts = [_WHITESPACE_RE.sub(" ", t.strip()).lower() for t in texts if t.strip()]
     unique_texts = len(set(normalized_texts))
     repeat_ratio = (len(normalized_texts) - unique_texts) / len(normalized_texts) if normalized_texts else 0.0
 
@@ -630,10 +635,12 @@ def compute_profile_analytics(
         }
         target_msg_keys: set[tuple[int | None, int]] = set()
         target_msg_ids_fallback: set[int] = set()
+        target_msg_ids_any: set[int] = set()
         for s in samples:
             raw_id = getattr(s, "raw_message_id", None) or getattr(s, "message_id", None)
             if raw_id is None:
                 continue
+            target_msg_ids_any.add(raw_id)
             s_chat_id = getattr(s, "chat_id", None)
             if s_chat_id is not None:
                 target_msg_keys.add((s_chat_id, raw_id))
@@ -654,9 +661,7 @@ def compute_profile_analytics(
                         not target_msg_keys and reply_id in target_msg_ids_fallback
                     )
                 else:
-                    is_reply_to_target = reply_id in target_msg_ids_fallback or any(
-                        mid == reply_id for _, mid in target_msg_keys
-                    )
+                    is_reply_to_target = reply_id in target_msg_ids_any
             if (
                 target_user_id is not None
                 and sid is not None

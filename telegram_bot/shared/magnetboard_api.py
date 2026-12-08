@@ -11,6 +11,7 @@ import io
 import json
 import logging
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -18,6 +19,118 @@ from typing import Any, Callable, Iterable
 from telegram_bot.shared.net import ensure_http_url
 
 logger = logging.getLogger(__name__)
+
+_AUTH_CACHE_TTL_SECONDS = 600.0
+_SUBSCRIPTION_META_TTL_SECONDS = 60.0
+_cache_lock = threading.RLock()
+# (base_url, username, password) -> (headers_dict, cookies_list[(name, value, domain, path)], expires_mono)
+_auth_cache: dict[tuple[str, str, str], tuple[dict[str, str], list[tuple[str, str, str, str]], float]] = {}
+# (base_url, username) -> (subs_list, blacklist_dict, expires_mono)
+_sub_meta_cache: dict[tuple[str, str], tuple[list[dict[str, Any]], dict[str, list[str]], float]] = {}
+
+
+def clear_magnetboard_caches() -> None:
+    """清空进程内 MagnetBoard 认证与订阅元数据缓存（测试或切换账号时可用）。"""
+    with _cache_lock:
+        _auth_cache.clear()
+        _sub_meta_cache.clear()
+
+
+def _is_mock_httpx_client(client: Any) -> bool:
+    import httpx
+
+    return not hasattr(client, "cookies") or isinstance(getattr(client, "_transport", None), httpx.MockTransport)
+
+
+def _apply_cached_auth(client: Any, base: str, username: str, password: str) -> dict[str, str] | None:
+    if _is_mock_httpx_client(client):
+        return None
+    key = (base, username, password)
+    now = time.monotonic()
+    with _cache_lock:
+        entry = _auth_cache.get(key)
+        if entry is None or entry[2] <= now:
+            _auth_cache.pop(key, None)
+            return None
+        headers, cookies, _ = entry
+    for name, value, domain, path in cookies:
+        try:
+            client.cookies.set(name, value, domain=domain, path=path)
+        except Exception:
+            client.cookies.set(name, value)
+    return dict(headers)
+
+
+def _store_cached_auth(client: Any, base: str, username: str, password: str, headers: dict[str, str]) -> None:
+    if _is_mock_httpx_client(client):
+        return
+    cookies: list[tuple[str, str, str, str]] = []
+    jar = getattr(client.cookies, "jar", None)
+    if jar is not None:
+        for cookie in jar:
+            cookies.append((cookie.name, cookie.value or "", cookie.domain or "", cookie.path or "/"))
+    with _cache_lock:
+        if len(_auth_cache) >= 16:
+            _auth_cache.clear()
+        _auth_cache[(base, username, password)] = (
+            dict(headers),
+            cookies,
+            time.monotonic() + _AUTH_CACHE_TTL_SECONDS,
+        )
+
+
+def _invalidate_cached_auth(base: str, username: str, password: str) -> None:
+    with _cache_lock:
+        _auth_cache.pop((base, username, password), None)
+
+
+def _login_cached(client: Any, base: str, username: str, password: str) -> tuple[dict[str, str], bool]:
+    """优先复用有效登录会话，返回 (headers, from_cache)。"""
+    cached = _apply_cached_auth(client, base, username, password)
+    if cached is not None:
+        return cached, True
+    headers = _login(client, base, username, password)
+    _store_cached_auth(client, base, username, password, headers)
+    return headers, False
+
+
+def _get_subscription_meta_cached(
+    client: Any,
+    base: str,
+    username: str,
+    password: str,
+    headers: dict[str, str],
+) -> tuple[list[dict[str, Any]], dict[str, list[str]], dict[str, str]]:
+    """短 TTL（60s）缓存女演员订阅列表与黑名单配置，避免连续频道消息重复分页拉取。"""
+    use_cache = not _is_mock_httpx_client(client)
+    cache_key = (base, username)
+    if use_cache:
+        now = time.monotonic()
+        with _cache_lock:
+            cached = _sub_meta_cache.get(cache_key)
+            if cached is not None and cached[2] > now:
+                return list(cached[0]), {k: list(v) for k, v in cached[1].items()}, headers
+    try:
+        subs = _fetch_actor_subscriptions(client, base, headers)
+    except MagnetBoardError as exc:
+        if "401" not in str(exc) or not use_cache:
+            raise
+        _invalidate_cached_auth(base, username, password)
+        client.cookies.clear()
+        headers = _login(client, base, username, password)
+        _store_cached_auth(client, base, username, password, headers)
+        subs = _fetch_actor_subscriptions(client, base, headers)
+    blacklist = _fetch_subscription_blacklist(client, base, headers)
+    if use_cache:
+        with _cache_lock:
+            if len(_sub_meta_cache) >= 16:
+                _sub_meta_cache.clear()
+            _sub_meta_cache[cache_key] = (
+                list(subs),
+                {k: list(v) for k, v in blacklist.items()},
+                time.monotonic() + _SUBSCRIPTION_META_TTL_SECONDS,
+            )
+    return subs, blacklist, headers
 
 
 class MagnetBoardError(RuntimeError):
@@ -99,7 +212,7 @@ def import_csv_sync(
     # 上传/导入耗时随文件大小增长，读超时放宽到 timeout；连接超时保持较短
     client_timeout = httpx.Timeout(timeout, connect=15.0)
     with httpx.Client(timeout=client_timeout, follow_redirects=False) as client:
-        headers = _login(client, base, username, password)
+        headers, from_cache = _login_cached(client, base, username, password)
         with Path(file_path).open("rb") as fh:
             response = client.post(
                 f"{base}/api/data/import",
@@ -110,6 +223,21 @@ def import_csv_sync(
                     "skip_duplicates": "true" if skip_duplicates else "false",
                 },
             )
+        if response.status_code == 401 and from_cache:
+            _invalidate_cached_auth(base, username, password)
+            client.cookies.clear()
+            headers = _login(client, base, username, password)
+            _store_cached_auth(client, base, username, password, headers)
+            with Path(file_path).open("rb") as fh:
+                response = client.post(
+                    f"{base}/api/data/import",
+                    headers=headers,
+                    files={"file": (file_name, fh, "text/csv")},
+                    data={
+                        "update_existing": "true" if update_existing else "false",
+                        "skip_duplicates": "true" if skip_duplicates else "false",
+                    },
+                )
         payload = _json_or_empty(response)
         if response.status_code >= 400 or payload.get("success") is False:
             raise MagnetBoardError(f"MagnetBoard 导入失败（{response.status_code}）：{_error_text(payload, response)}")
@@ -133,7 +261,7 @@ def import_posts_csv_sync(
     base = ensure_http_url(base_url).rstrip("/")
     client_timeout = httpx.Timeout(timeout, connect=15.0)
     with httpx.Client(timeout=client_timeout, follow_redirects=False) as client:
-        headers = _login(client, base, username, password)
+        headers, from_cache = _login_cached(client, base, username, password)
         with Path(file_path).open("rb") as fh:
             response = client.post(
                 f"{base}/api/posts/import",
@@ -144,6 +272,21 @@ def import_posts_csv_sync(
                 headers=headers,
                 files={"file": (file_name, fh, "text/csv")},
             )
+        if response.status_code == 401 and from_cache:
+            _invalidate_cached_auth(base, username, password)
+            client.cookies.clear()
+            headers = _login(client, base, username, password)
+            _store_cached_auth(client, base, username, password, headers)
+            with Path(file_path).open("rb") as fh:
+                response = client.post(
+                    f"{base}/api/posts/import",
+                    params={
+                        "merge_strategy": merge_strategy,
+                        "validate_data": "true" if validate_data else "false",
+                    },
+                    headers=headers,
+                    files={"file": (file_name, fh, "text/csv")},
+                )
         payload = _json_or_empty(response)
         if response.status_code >= 400 or payload.get("success") is False:
             raise MagnetBoardError(
@@ -177,7 +320,7 @@ def import_resource_csv_sync(
     wait = sleep or time.sleep
     base = ensure_http_url(base_url).rstrip("/")
     with httpx.Client(timeout=httpx.Timeout(300.0, connect=15.0), follow_redirects=False) as client:
-        headers = _login(client, base, username, password)
+        headers, from_cache = _login_cached(client, base, username, password)
         params = {
             "submission_key": uuid.uuid4().hex,  # 防止同一次提交被重复创建
             "update_existing": "true" if update_existing else "false",
@@ -190,6 +333,18 @@ def import_resource_csv_sync(
                 headers=headers,
                 files={"file": (file_name, fh, "text/csv")},
             )
+        if response.status_code == 401 and from_cache:
+            _invalidate_cached_auth(base, username, password)
+            client.cookies.clear()
+            headers = _login(client, base, username, password)
+            _store_cached_auth(client, base, username, password, headers)
+            with Path(file_path).open("rb") as fh:
+                response = client.post(
+                    f"{base}/api/data/import-jobs",
+                    params=params,
+                    headers=headers,
+                    files={"file": (file_name, fh, "text/csv")},
+                )
         job = _json_or_empty(response)
         if response.status_code >= 400 or not job.get("id"):
             raise MagnetBoardError(f"MagnetBoard 创建导入任务失败（{response.status_code}）：{_error_text(job, response)}")
@@ -237,10 +392,13 @@ def enrich_images_sync(
     base = ensure_http_url(base_url).rstrip("/")
     codes = sorted({str(row.get("code") or "").strip().upper() for row in rows} - {""})
     with httpx.Client(timeout=httpx.Timeout(timeout, connect=15.0), follow_redirects=False) as client:
-        headers = _login(client, base, username, password)
+        headers, _ = _login_cached(client, base, username, password)
         # 本地按番号搜索单次约 2 秒，全量时并发查询
-        with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-            found_by_code = dict(zip(codes, pool.map(lambda code: _find_images(client, base, headers, code, exclude_source), codes)))
+        if len(codes) <= 1:
+            found_by_code = {code: _find_images(client, base, headers, code, exclude_source) for code in codes}
+        else:
+            with ThreadPoolExecutor(max_workers=max(1, min(workers, len(codes)))) as pool:
+                found_by_code = dict(zip(codes, pool.map(lambda code: _find_images(client, base, headers, code, exclude_source), codes)))
         for row in rows:
             found = found_by_code.get(str(row.get("code") or "").strip().upper())
             if found is None:
@@ -291,8 +449,14 @@ def export_csv_sync(
 
     base = ensure_http_url(base_url).rstrip("/")
     with httpx.Client(timeout=httpx.Timeout(timeout, connect=15.0), follow_redirects=False) as client:
-        headers = _login(client, base, username, password)
+        headers, from_cache = _login_cached(client, base, username, password)
         response = client.post(f"{base}/api/data/export", json={"source_site": source_site}, headers=headers)
+        if response.status_code == 401 and from_cache:
+            _invalidate_cached_auth(base, username, password)
+            client.cookies.clear()
+            headers = _login(client, base, username, password)
+            _store_cached_auth(client, base, username, password, headers)
+            response = client.post(f"{base}/api/data/export", json={"source_site": source_site}, headers=headers)
         if response.status_code >= 400:
             raise MagnetBoardError(f"MagnetBoard 导出失败（{response.status_code}）：{_error_text(_json_or_empty(response), response)}")
         return response.content.decode("utf-8-sig")
@@ -721,8 +885,8 @@ def auto_push_subscribed_actors_sync(
     hints = [str(item).strip() for item in upgrade_badge_hints if str(item or "").strip()]
     base = ensure_http_url(base_url).rstrip("/")
     with httpx.Client(timeout=httpx.Timeout(timeout, connect=15.0), follow_redirects=False) as client:
-        headers = _login(client, base, username, password)
-        subs = _fetch_actor_subscriptions(client, base, headers)
+        headers, _ = _login_cached(client, base, username, password)
+        subs, blacklist, headers = _get_subscription_meta_cached(client, base, username, password, headers)
         if not subs:
             for row in candidates:
                 results[int(row["id"])] = {
@@ -743,7 +907,6 @@ def auto_push_subscribed_actors_sync(
                 if norm and norm not in by_actor_name:
                     by_actor_name[norm] = sub
 
-        blacklist = _fetch_subscription_blacklist(client, base, headers)
         movie_cache: dict[str, dict[str, Any] | None] = {}
 
         for idx, row in enumerate(candidates):

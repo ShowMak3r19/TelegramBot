@@ -27,8 +27,10 @@ from telegram_bot.shared.ai_messages import (
 )
 from telegram_bot.shared.ai_responses import (
     AsyncOpenAI,
+    acquire_async_openai_client,
     collect_response_text_and_sources,
     extract_usage_counts,
+    release_async_openai_client,
 )
 from telegram_bot.shared.contracts import HandlerResult
 from telegram_bot.shared.net import make_httpx_async_client
@@ -1067,41 +1069,103 @@ class UserProfileModule:
             )
         total_tokens = 0
         summaries: list[dict[str, Any]] = []
+        map_concurrency = 3
 
-        for index, chunk in enumerate(chunks, start=1):
+        if len(chunks) <= 1:
+            for index, chunk in enumerate(chunks, start=1):
+                status_message = await self._edit_or_send(
+                    event,
+                    status_message,
+                    replied,
+                    format_profile_progress(
+                        f"③ 全量分析 {index}/{len(chunks)}：正在提取第 {index} 批事实素材……",
+                        f"共 {len(samples)} 条有效文字，所有消息都会逐批交给 {provider.model or 'AI 模型'}。",
+                        coverage_line,
+                    ),
+                    phase=f"ai_all_chunk_{index}",
+                )
+                prompt = build_profile_chunk_prompt(
+                    target_label,
+                    chunk,
+                    self.config,
+                    chunk_index=index,
+                    total_chunks=len(chunks),
+                    total_samples=len(samples),
+                )
+                logger.info(
+                    "User profile all-history chunk ready: target=%s chunk=%s/%s samples=%s prompt_chars=%s",
+                    target_label,
+                    index,
+                    len(chunks),
+                    len(chunk),
+                    len(prompt),
+                )
+                raw, used_tokens = await self._generate_profile_with_timeout(
+                    prompt,
+                    system_prompt=PROFILE_EXTRACT_SYSTEM_PROMPT,
+                )
+                total_tokens += used_tokens
+                summaries.append(normalize_chunk_extract(raw, chunk))
+        else:
             status_message = await self._edit_or_send(
                 event,
                 status_message,
                 replied,
                 format_profile_progress(
-                    f"③ 全量分析 {index}/{len(chunks)}：正在提取第 {index} 批事实素材……",
-                    f"共 {len(samples)} 条有效文字，所有消息都会逐批交给 {provider.model or 'AI 模型'}。",
+                    f"③ 全量分析 0/{len(chunks)}：正在并发提取事实素材……",
+                    f"共 {len(samples)} 条有效文字，分 {len(chunks)} 批并发交给 {provider.model or 'AI 模型'}。",
                     coverage_line,
                 ),
-                phase=f"ai_all_chunk_{index}",
+                phase="ai_all_chunk_batch",
             )
-            prompt = build_profile_chunk_prompt(
-                target_label,
-                chunk,
-                self.config,
-                chunk_index=index,
-                total_chunks=len(chunks),
-                total_samples=len(samples),
-            )
-            logger.info(
-                "User profile all-history chunk ready: target=%s chunk=%s/%s samples=%s prompt_chars=%s",
-                target_label,
-                index,
-                len(chunks),
-                len(chunk),
-                len(prompt),
-            )
-            raw, used_tokens = await self._generate_profile_with_timeout(
-                prompt,
-                system_prompt=PROFILE_EXTRACT_SYSTEM_PROMPT,
-            )
-            total_tokens += used_tokens
-            summaries.append(normalize_chunk_extract(raw, chunk))
+            semaphore = asyncio.Semaphore(map_concurrency)
+            progress_lock = asyncio.Lock()
+            completed_chunks = 0
+            ordered_summaries: list[dict[str, Any] | None] = [None] * len(chunks)
+            chunk_tokens: list[int] = [0] * len(chunks)
+
+            async def _run_chunk(idx: int, chunk_items: list[ProfileSample]) -> None:
+                nonlocal completed_chunks, status_message
+                prompt = build_profile_chunk_prompt(
+                    target_label,
+                    chunk_items,
+                    self.config,
+                    chunk_index=idx,
+                    total_chunks=len(chunks),
+                    total_samples=len(samples),
+                )
+                logger.info(
+                    "User profile all-history chunk ready: target=%s chunk=%s/%s samples=%s prompt_chars=%s",
+                    target_label,
+                    idx,
+                    len(chunks),
+                    len(chunk_items),
+                    len(prompt),
+                )
+                async with semaphore:
+                    raw, used_tokens = await self._generate_profile_with_timeout(
+                        prompt,
+                        system_prompt=PROFILE_EXTRACT_SYSTEM_PROMPT,
+                    )
+                ordered_summaries[idx - 1] = normalize_chunk_extract(raw, chunk_items)
+                chunk_tokens[idx - 1] = used_tokens
+                async with progress_lock:
+                    completed_chunks += 1
+                    status_message = await self._edit_or_send(
+                        event,
+                        status_message,
+                        replied,
+                        format_profile_progress(
+                            f"③ 全量分析 {completed_chunks}/{len(chunks)}：已完成第 {completed_chunks} 批事实提取……",
+                            f"共 {len(samples)} 条有效文字，分 {len(chunks)} 批并发交给 {provider.model or 'AI 模型'}。",
+                            coverage_line,
+                        ),
+                        phase=f"ai_all_chunk_{completed_chunks}",
+                    )
+
+            await asyncio.gather(*(_run_chunk(i, ch) for i, ch in enumerate(chunks, start=1)))
+            total_tokens += sum(chunk_tokens)
+            summaries = [item for item in ordered_summaries if item is not None]
 
         reduce_level = 1
         while True:
@@ -1131,35 +1195,42 @@ class UserProfileModule:
                 total_tokens += used_tokens
                 return raw, total_tokens, status_message
 
-            reduced: list[dict[str, Any]] = []
-            for index, group in enumerate(groups, start=1):
-                status_message = await self._edit_or_send(
-                    event,
-                    status_message,
-                    replied,
-                    format_profile_progress(
-                        f"④ 分层汇总 {reduce_level}：正在合并 {index}/{len(groups)}……",
-                        f"已完整处理 {len(samples)} 条消息，正在压缩局部事实卡片以适配模型上下文。",
-                        coverage_line,
-                    ),
-                    phase=f"ai_all_reduce_{reduce_level}_{index}",
-                )
+            semaphore = asyncio.Semaphore(map_concurrency)
+            ordered_reduced: list[dict[str, Any] | None] = [None] * len(groups)
+            group_tokens: list[int] = [0] * len(groups)
+            status_message = await self._edit_or_send(
+                event,
+                status_message,
+                replied,
+                format_profile_progress(
+                    f"④ 分层汇总 {reduce_level}：正在并发合并 {len(groups)} 组素材……",
+                    f"已完整处理 {len(samples)} 条消息，正在压缩局部事实卡片以适配模型上下文。",
+                    coverage_line,
+                ),
+                phase=f"ai_all_reduce_{reduce_level}",
+            )
+
+            async def _run_reduce_group(g_idx: int, grp: list[dict[str, Any]]) -> None:
                 prompt = build_profile_reduce_prompt(
                     target_label,
                     samples,
-                    group,
+                    grp,
                     self.config,
                     final=False,
                     reduce_level=reduce_level,
                     analytics=analytics,
                 )
-                raw, used_tokens = await self._generate_profile_with_timeout(
-                    prompt,
-                    system_prompt=PROFILE_EXTRACT_SYSTEM_PROMPT,
-                )
-                total_tokens += used_tokens
-                reduced.append(normalize_chunk_extract(raw, samples, max_moments=12))
-            summaries = reduced
+                async with semaphore:
+                    raw, used_tokens = await self._generate_profile_with_timeout(
+                        prompt,
+                        system_prompt=PROFILE_EXTRACT_SYSTEM_PROMPT,
+                    )
+                ordered_reduced[g_idx - 1] = normalize_chunk_extract(raw, samples, max_moments=12)
+                group_tokens[g_idx - 1] = used_tokens
+
+            await asyncio.gather(*(_run_reduce_group(i, g) for i, g in enumerate(groups, start=1)))
+            total_tokens += sum(group_tokens)
+            summaries = [item for item in ordered_reduced if item is not None]
             reduce_level += 1
 
     async def _generate_profile_with_timeout(
@@ -1280,16 +1351,12 @@ class UserProfileModule:
         if AsyncOpenAI is None:
             raise RuntimeError("缺少 openai 依赖，请重新安装 requirements.txt。")
         provider = self.ai_config.reply_provider
-        client_kwargs: dict[str, Any] = {"api_key": provider.api_key, "timeout": self.config.timeout_seconds}
-        if provider.base_url.strip():
-            client_kwargs["base_url"] = provider.base_url.rstrip("/")
-        http_client = make_httpx_async_client(
-            client_kwargs.get("base_url") or "https://api.openai.com/v1",
+        client, http_client, pooled = acquire_async_openai_client(
+            AsyncOpenAI,
+            api_key=provider.api_key,
+            base_url=provider.base_url,
             timeout=self.config.timeout_seconds,
         )
-        if http_client is not None:
-            client_kwargs["http_client"] = http_client
-        client = AsyncOpenAI(**client_kwargs)
         try:
             return await client.responses.create(
                 model=provider.model,
@@ -1301,30 +1368,18 @@ class UserProfileModule:
                 max_output_tokens=self.config.max_tokens,
             )
         finally:
-            try:
-                await client.close()
-            except Exception:
-                pass
-            if http_client is not None and not getattr(http_client, "is_closed", True):
-                try:
-                    await http_client.aclose()
-                except Exception:
-                    pass
+            await release_async_openai_client(client, http_client, pooled=pooled)
 
     async def _call_openai_chat_completions(self, prompt: str, system_prompt: str = PROFILE_SYSTEM_PROMPT) -> Any:
         if AsyncOpenAI is None:
             raise RuntimeError("缺少 openai 依赖，请重新安装 requirements.txt。")
         provider = self.ai_config.reply_provider
-        client_kwargs: dict[str, Any] = {"api_key": provider.api_key, "timeout": self.config.timeout_seconds}
-        if provider.base_url.strip():
-            client_kwargs["base_url"] = provider.base_url.rstrip("/")
-        http_client = make_httpx_async_client(
-            client_kwargs.get("base_url") or "https://api.openai.com/v1",
+        client, http_client, pooled = acquire_async_openai_client(
+            AsyncOpenAI,
+            api_key=provider.api_key,
+            base_url=provider.base_url,
             timeout=self.config.timeout_seconds,
         )
-        if http_client is not None:
-            client_kwargs["http_client"] = http_client
-        client = AsyncOpenAI(**client_kwargs)
         try:
             return await client.chat.completions.create(
                 model=provider.model,
@@ -1337,15 +1392,7 @@ class UserProfileModule:
                 max_tokens=self.config.max_tokens,
             )
         finally:
-            try:
-                await client.close()
-            except Exception:
-                pass
-            if http_client is not None and not getattr(http_client, "is_closed", True):
-                try:
-                    await http_client.aclose()
-                except Exception:
-                    pass
+            await release_async_openai_client(client, http_client, pooled=pooled)
 
     async def _call_anthropic(self, prompt: str, system_prompt: str = PROFILE_SYSTEM_PROMPT) -> Any:
         provider = self.ai_config.reply_provider

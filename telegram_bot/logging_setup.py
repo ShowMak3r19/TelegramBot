@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections import deque
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -11,8 +12,8 @@ from .config import LogConfig
 class RecentLogBuffer(logging.Handler):
     def __init__(self, capacity: int = 300) -> None:
         super().__init__()
-        self.capacity = capacity
-        self.records: list[dict[str, str]] = []
+        self.capacity = max(1, int(capacity))
+        self.records: deque[dict[str, str]] = deque(maxlen=self.capacity)
 
     def emit(self, record: logging.LogRecord) -> None:
         item = {
@@ -22,8 +23,6 @@ class RecentLogBuffer(logging.Handler):
             "message": record.getMessage(),
         }
         self.records.append(item)
-        if len(self.records) > self.capacity:
-            self.records = self.records[-self.capacity :]
 
     def tail(self, limit: int = 100) -> list[dict[str, str]]:
         count = max(0, int(limit or 0))
@@ -31,7 +30,8 @@ class RecentLogBuffer(logging.Handler):
             return []
         self.acquire()
         try:
-            return list(self.records[-count:])
+            items = list(self.records)
+            return items[-count:]
         finally:
             self.release()
 
@@ -115,9 +115,23 @@ def read_log_tail(config: LogConfig, project_root: Path, name: str, lines: int =
     count = max(0, min(int(lines or 0), 10_000))
     if not count:
         return ""
-    with path.open("r", encoding="utf-8", errors="replace") as fp:
-        content = fp.readlines()
-    return "".join(content[-count:])
+    chunk_size = 65_536
+    with path.open("rb") as fp:
+        fp.seek(0, 2)
+        remaining = fp.tell()
+        if remaining == 0:
+            return ""
+        chunks: list[bytes] = []
+        newline_count = 0
+        while remaining > 0 and newline_count <= count:
+            read_size = min(chunk_size, remaining)
+            remaining -= read_size
+            fp.seek(remaining)
+            block = fp.read(read_size)
+            chunks.append(block)
+            newline_count += block.count(b"\n")
+    raw = b"".join(reversed(chunks)).decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    return "".join(raw.splitlines(keepends=True)[-count:])
 
 
 def _resolve_path(project_root: Path, value: str) -> Path:

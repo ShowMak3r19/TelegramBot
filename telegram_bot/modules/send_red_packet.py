@@ -56,6 +56,7 @@ class ActivePacket:
     announcement_message_id: str = ""
     quiz_question: str = ""
     quiz_explanation: str = ""
+    last_recovered_message_id: int = 0
 
 
 @dataclass
@@ -133,34 +134,58 @@ class SendRedPacketModule:
             announcement_id = int(packet.announcement_message_id)
             if announcement_id <= 0 or self.active_packets.get(packet.id) is not packet:
                 continue
+            start_min_id = max(announcement_id, int(packet.last_recovered_message_id or 0))
+            max_seen_id = start_min_id
+            watermark_blocked = False
+            scanned_since_save = 0
             try:
-                async for message in self._history_reader(packet.chat_id, min_id=announcement_id):
+                async for message in self._history_reader(packet.chat_id, min_id=start_min_id):
                     if not self.card.enabled or self.card.status != "running":
                         return
                     if self.active_packets.get(packet.id) is not packet:
                         break
-                    if int(getattr(message, "id", 0) or 0) <= announcement_id:
+                    msg_id = int(getattr(message, "id", 0) or 0)
+                    if msg_id <= start_min_id:
                         continue
-                    if str(getattr(message, "chat_id", "")) != packet.chat_id or getattr(message, "out", False):
+                    if str(getattr(message, "chat_id", "")) != packet.chat_id:
                         continue
-                    sender_id = _sender_id(message)
-                    if not sender_id or sender_id == packet.creator_id:
-                        continue
-                    if any(claim.sender_id == sender_id for claim in packet.claims):
-                        continue
-                    if not is_packet_claim_text(packet, _message_text(message)):
-                        continue
-                    event = SimpleNamespace(message=message, client=getattr(message, "client", None))
-                    result = await self._claim_packet(event, packet)
-                    if result.status == "handled":
-                        logger.info(
-                            "Send red packet missed claim recovered: id=%s sender_id=%s message_id=%s amount=%s",
-                            packet.id, sender_id, message.id, result.metadata["amount"],
-                        )
+                    if not getattr(message, "out", False):
+                        sender_id = _sender_id(message)
+                        if (
+                            sender_id
+                            and sender_id != packet.creator_id
+                            and not any(claim.sender_id == sender_id for claim in packet.claims)
+                            and is_packet_claim_text(packet, _message_text(message))
+                        ):
+                            event = SimpleNamespace(message=message, client=getattr(message, "client", None))
+                            result = await self._claim_packet(event, packet)
+                            if result.status == "handled":
+                                logger.info(
+                                    "Send red packet missed claim recovered: id=%s sender_id=%s message_id=%s amount=%s",
+                                    packet.id, sender_id, message.id, result.metadata["amount"],
+                                )
+                            elif result.status == "failed":
+                                # 补发失败时暂停推进水位线，确保下次重连仍可重试该条消息
+                                watermark_blocked = True
+                    if not watermark_blocked and msg_id > max_seen_id:
+                        max_seen_id = msg_id
+                        scanned_since_save += 1
+                        if scanned_since_save >= 500 and self.active_packets.get(packet.id) is packet:
+                            async with self._claim_lock:
+                                if max_seen_id > packet.last_recovered_message_id:
+                                    packet.last_recovered_message_id = max_seen_id
+                                    self._save_state()
+                            scanned_since_save = 0
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.exception("Failed to recover send red packet claims: id=%s", packet.id)
+            finally:
+                if max_seen_id > packet.last_recovered_message_id and self.active_packets.get(packet.id) is packet:
+                    async with self._claim_lock:
+                        if max_seen_id > packet.last_recovered_message_id and self.active_packets.get(packet.id) is packet:
+                            packet.last_recovered_message_id = max_seen_id
+                            self._save_state()
 
     async def handle_message(self, event: Any) -> HandlerResult:
         if is_edited_event(event):
@@ -1080,6 +1105,7 @@ def packet_from_dict(data: Any) -> ActivePacket | None:
             announcement_message_id=str(data.get("announcement_message_id") or ""),
             quiz_question=str(data.get("quiz_question") or ""),
             quiz_explanation=str(data.get("quiz_explanation") or ""),
+            last_recovered_message_id=max(0, int(data.get("last_recovered_message_id") or 0)),
         )
     except (KeyError, TypeError, ValueError):
         return None
@@ -1103,6 +1129,7 @@ def packet_to_dict(packet: ActivePacket) -> dict[str, Any]:
         "announcement_message_id": packet.announcement_message_id,
         "quiz_question": packet.quiz_question,
         "quiz_explanation": packet.quiz_explanation,
+        "last_recovered_message_id": max(0, int(packet.last_recovered_message_id or 0)),
     }
 
 

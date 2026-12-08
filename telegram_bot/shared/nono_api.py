@@ -15,14 +15,14 @@
 
 from __future__ import annotations
 
-import http.cookiejar
 import json
 import re
+import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from typing import Any, Callable
+
+import httpx
 
 from telegram_bot.shared.net import ensure_http_url, resolve_http_proxy_url
 
@@ -79,16 +79,18 @@ class NonoClient:
         self._username = str(username or "").strip()
         self._password = str(password or "")
         self.timeout = max(5.0, float(timeout))
-        self._cookie_jar = http.cookiejar.CookieJar()
-        handlers: list[Any] = []
-        if bypass_proxy:
-            handlers.append(urllib.request.ProxyHandler({}))
-        else:
+        client_kwargs: dict[str, Any] = {
+            "timeout": httpx.Timeout(self.timeout, connect=15.0),
+            "follow_redirects": True,
+            "trust_env": not bypass_proxy,
+            "limits": httpx.Limits(max_connections=12, max_keepalive_connections=8),
+        }
+        if not bypass_proxy:
             proxy_url = resolve_http_proxy_url(self.base_url)
-            if proxy_url and proxy_url.startswith(("http://", "https://")):
-                handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
-        handlers.append(urllib.request.HTTPCookieProcessor(self._cookie_jar))
-        self._opener = urllib.request.build_opener(*handlers)
+            if proxy_url:
+                client_kwargs["proxy"] = proxy_url
+        self._client = httpx.Client(**client_kwargs)
+        self._auth_lock = threading.Lock()
         self._authed = False
 
     def __enter__(self) -> "NonoClient":
@@ -98,13 +100,24 @@ class NonoClient:
         self.close()
 
     def close(self) -> None:
-        if self._authed:
-            self.logout()
+        try:
+            if self._authed:
+                self.logout()
+        finally:
+            try:
+                self._client.close()
+            except Exception:
+                pass
 
     def _csrf_token(self) -> str:
-        for cookie in self._cookie_jar:
-            if cookie.name == "nono_csrf":
-                return urllib.parse.unquote(cookie.value)
+        raw = self._client.cookies.get("nono_csrf")
+        if raw:
+            return urllib.parse.unquote(str(raw))
+        jar = getattr(self._client.cookies, "jar", None)
+        if jar is not None:
+            for cookie in jar:
+                if cookie.name == "nono_csrf":
+                    return urllib.parse.unquote(cookie.value or "")
         return ""
 
     def request(
@@ -117,7 +130,9 @@ class NonoClient:
         auth: bool = True,
     ) -> dict[str, Any]:
         if auth and not self._authed:
-            self.login()
+            with self._auth_lock:
+                if not self._authed:
+                    self.login()
         url = f"{self.base_url}{path}"
         data = None
         headers = {"Accept": "application/json"}
@@ -134,36 +149,37 @@ class NonoClient:
                 csrf = self._csrf_token()
                 if csrf:
                     req_headers["X-CSRF-Token"] = csrf
-            req = urllib.request.Request(url, data=data, headers=req_headers, method=verb)
             try:
-                with self._opener.open(req, timeout=self.timeout) as resp:
-                    raw = resp.read().decode("utf-8", errors="replace")
-                    parsed = json.loads(raw) if raw else {}
-                    if not isinstance(parsed, dict):
-                        raise NonoApiError(f"NONO {verb} {path} 返回格式异常")
-                    if not parsed.get("ok"):
-                        err = parsed.get("error") if isinstance(parsed.get("error"), dict) else {}
-                        code = str(err.get("code") or "").strip()
-                        message = str(err.get("message") or "接口返回失败").strip()
-                        raise NonoApiError(f"NONO API 错误：{f'{code} ' if code else ''}{message}")
-                    return parsed
-            except urllib.error.HTTPError as exc:
-                raw = exc.read().decode("utf-8", errors="replace")
-                msg = raw[:300]
-                try:
-                    payload = json.loads(raw)
-                    err = payload.get("error") if isinstance(payload, dict) and isinstance(payload.get("error"), dict) else {}
-                    parsed_msg = f"{err.get('code', '')} {err.get('message', '')}".strip()
-                    if parsed_msg:
-                        msg = parsed_msg
-                except Exception:
-                    pass
-                last_err = NonoApiError(f"NONO HTTP {exc.code}：{msg or exc.reason}")
-                if exc.code in {429, 500, 502, 503, 504} and attempt < attempts:
-                    time.sleep(min(10.0, 1.5 * attempt))
-                    continue
-                raise last_err from exc
-            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+                resp = self._client.request(verb, url, content=data, headers=req_headers)
+                if resp.status_code >= 400:
+                    raw = resp.text
+                    msg = raw[:300]
+                    try:
+                        payload = json.loads(raw)
+                        err = payload.get("error") if isinstance(payload, dict) and isinstance(payload.get("error"), dict) else {}
+                        parsed_msg = f"{err.get('code', '')} {err.get('message', '')}".strip()
+                        if parsed_msg:
+                            msg = parsed_msg
+                    except Exception:
+                        pass
+                    last_err = NonoApiError(f"NONO HTTP {resp.status_code}：{msg or resp.reason_phrase}")
+                    if resp.status_code in {429, 500, 502, 503, 504} and attempt < attempts:
+                        time.sleep(min(10.0, 1.5 * attempt))
+                        continue
+                    raise last_err
+                raw = resp.text
+                parsed = json.loads(raw) if raw else {}
+                if not isinstance(parsed, dict):
+                    raise NonoApiError(f"NONO {verb} {path} 返回格式异常")
+                if not parsed.get("ok"):
+                    err = parsed.get("error") if isinstance(parsed.get("error"), dict) else {}
+                    code = str(err.get("code") or "").strip()
+                    message = str(err.get("message") or "接口返回失败").strip()
+                    raise NonoApiError(f"NONO API 错误：{f'{code} ' if code else ''}{message}")
+                return parsed
+            except NonoApiError:
+                raise
+            except (httpx.HTTPError, TimeoutError, ConnectionError, OSError) as exc:
                 last_err = NonoApiError(f"NONO 网络请求失败：{exc}")
                 if attempt < attempts:
                     time.sleep(min(10.0, 1.5 * attempt))

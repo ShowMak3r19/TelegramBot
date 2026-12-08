@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import weakref
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Iterator
@@ -74,6 +75,13 @@ _STATUS_SEARCH_LABELS: dict[str, tuple[str, ...]] = {
 }
 
 
+def _safe_close_sqlite(conn: sqlite3.Connection) -> None:
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
 def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
@@ -144,40 +152,54 @@ class ChannelHistoryStore:
     def __init__(self, path: Path | None = None) -> None:
         self.path = path
         self._lock = threading.RLock()
-        self._memory_conn: sqlite3.Connection | None = None
+        self._conn: sqlite3.Connection | None = None
+        self._finalizer: weakref.finalize | None = None
         self._initialized = False
         self._counts_cache: dict[str, int] | None = None
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
-        if self.path is None:
-            if self._memory_conn is None:
-                self._memory_conn = sqlite3.connect(":memory:", check_same_thread=False)
-                self._memory_conn.row_factory = sqlite3.Row
-                _ensure_schema(self._memory_conn)
-                self._initialized = True
-            yield self._memory_conn
-            return
+        if self._conn is not None:
+            if self.path is None or self.path.exists():
+                yield self._conn
+                return
+            self._close_conn_locked()
 
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.path), timeout=15.0, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        try:
-            if not self._initialized:
+        if self.path is None:
+            conn = sqlite3.connect(":memory:", check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            _ensure_schema(conn)
+        else:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(self.path), timeout=15.0, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            try:
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA busy_timeout=5000")
+                conn.execute("PRAGMA temp_store=MEMORY")
+                conn.execute("PRAGMA cache_size=-8192")
                 _ensure_schema(conn)
-                self._initialized = True
-            yield conn
-        finally:
-            conn.close()
+            except Exception:
+                conn.close()
+                raise
+        self._conn = conn
+        self._finalizer = weakref.finalize(self, _safe_close_sqlite, conn)
+        self._initialized = True
+        yield conn
+
+    def _close_conn_locked(self) -> None:
+        if self._finalizer is not None:
+            self._finalizer.detach()
+            self._finalizer = None
+        if self._conn is not None:
+            _safe_close_sqlite(self._conn)
+            self._conn = None
+        self._initialized = False
 
     def close(self) -> None:
         with self._lock:
-            if self._memory_conn is not None:
-                self._memory_conn.close()
-                self._memory_conn = None
-                self._initialized = False
+            self._close_conn_locked()
 
     def append(self, entries: list[dict[str, Any]]) -> int:
         rows = [_entry_row(item) for item in entries if isinstance(item, dict)]
@@ -235,12 +257,17 @@ class ChannelHistoryStore:
                     conn.execute("DELETE FROM channel_history")
             self._counts_cache = {"all": 0, "imported": 0, "skipped": 0, "failed": 0, "pushed": 0}
 
+    def _missing_disk_db(self) -> bool:
+        return self._conn is None and self.path is not None and not self.path.exists()
+
     def pushed_message_ids(self, message_ids: Iterable[int]) -> set[int]:
         ids = sorted({_to_int(mid, 0) for mid in message_ids if _to_int(mid, 0) > 0})
         if not ids:
             return set()
         placeholders = ", ".join("?" for _ in ids)
         with self._lock:
+            if self._missing_disk_db():
+                return set()
             with self._connection() as conn:
                 rows = conn.execute(
                     f"SELECT DISTINCT message_id FROM channel_history WHERE push_status = 'pushed' AND message_id IN ({placeholders})",
@@ -283,6 +310,8 @@ class ChannelHistoryStore:
         with self._lock:
             if self._counts_cache is not None:
                 return dict(self._counts_cache)
+            if self._missing_disk_db():
+                return {"all": 0, "imported": 0, "skipped": 0, "failed": 0, "pushed": 0}
             with self._connection() as conn:
                 totals = {"all": 0, "imported": 0, "skipped": 0, "failed": 0, "pushed": 0}
                 for row in conn.execute("SELECT status, COUNT(*) AS cnt FROM channel_history GROUP BY status"):
@@ -385,6 +414,18 @@ class ChannelHistoryStore:
 
         with self._lock:
             counts = self.counts()
+            if self._missing_disk_db():
+                return {
+                    "items": [],
+                    "page": 1,
+                    "page_size": safe_page_size,
+                    "total": 0,
+                    "filtered_total": 0,
+                    "total_pages": 1,
+                    "status": status_key,
+                    "query": str(query or "").strip(),
+                    "counts": counts,
+                }
             with self._connection() as conn:
                 if not where_sql:
                     filtered_total = counts["all"]

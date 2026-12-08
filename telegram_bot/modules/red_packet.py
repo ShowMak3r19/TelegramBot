@@ -8,6 +8,7 @@ import random
 import re
 import time
 from dataclasses import asdict
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
 
@@ -434,10 +435,10 @@ class RedPacketModule:
         return sum(1 for template in self.config.templates if template.enabled)
 
     def _is_claimed(self, template_id: str, red_packet_id: str) -> bool:
-        self.cleanup_claimed_ids()
-        entries = self.claimed_ids.get(template_id, {})
-        claimed_at = entries.get(red_packet_id)
-        return _is_fresh_claim(claimed_at, self.now_func())
+        entries = self.claimed_ids.get(template_id)
+        if not entries:
+            return False
+        return _is_fresh_claim(entries.get(red_packet_id), self.now_func())
 
     def _mark_claimed(self, template_id: str, red_packet_id: str) -> None:
         self.cleanup_claimed_ids(save=False)
@@ -512,8 +513,18 @@ def _message_text(message: Any) -> str:
     return ""
 
 
+@lru_cache(maxsize=256)
+def _folded_values(values: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(value.casefold().strip() for value in values if value.strip())
+
+
+@lru_cache(maxsize=256)
+def _marker_pattern(marker: str) -> re.Pattern[str]:
+    return re.compile(re.escape(marker), re.IGNORECASE)
+
+
 def _matches_any(text: str, values: list[str]) -> bool:
-    cleaned = [value.casefold().strip() for value in values if value.strip()]
+    cleaned = _folded_values(tuple(values))
     if not cleaned:
         return False
     return any(value in text for value in cleaned)
@@ -535,7 +546,7 @@ def _extract_after_marker(text: str, marker: str) -> str:
     marker = marker.strip()
     if not marker:
         return ""
-    pattern = re.compile(re.escape(marker), re.IGNORECASE)
+    pattern = _marker_pattern(marker)
     lines = text.splitlines()
     for index, line in enumerate(lines):
         match = pattern.search(line)
@@ -594,7 +605,7 @@ def _is_outgoing(event: Any) -> bool:
 
 
 def _matching_button_text(event: Any, button_texts: list[str]) -> str:
-    configured = [item.casefold().strip() for item in button_texts if item.strip()]
+    configured = _folded_values(tuple(button_texts))
     if not configured:
         return ""
     for button_text in _message_button_texts(event):

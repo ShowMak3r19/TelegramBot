@@ -49,6 +49,19 @@ class ModuleRegistry:
     def cards(self) -> list[dict[str, Any]]:
         return [module.card.__dict__ for module in self.all()]
 
+    def card_summaries(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": module.card.id,
+                "name": module.card.name,
+                "description": module.card.description,
+                "category": module.card.category,
+                "enabled": module.card.enabled,
+                "status": module.card.status,
+            }
+            for module in self.all()
+        ]
+
     async def start_enabled(self) -> None:
         for module in self.all():
             if module.card.enabled:

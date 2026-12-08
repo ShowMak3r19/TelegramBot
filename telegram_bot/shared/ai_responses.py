@@ -16,6 +16,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from telegram_bot.shared.net import make_httpx_async_client, resolve_http_proxy_url
 from telegram_bot.shared.telegram_io import (
     event_message as _event_message,
     get_reply_message as _get_reply_message,
@@ -34,6 +35,90 @@ try:
     from openai import AsyncOpenAI
 except ImportError:  # pragma: no cover - exercised only in deployments missing deps.
     AsyncOpenAI = None  # type: ignore[assignment]
+
+_REAL_ASYNC_OPENAI = AsyncOpenAI
+_OPENAI_CLIENT_CACHE_MAX = 8
+# key -> (loop_ref, client, http_client)
+_openai_client_cache: dict[tuple[int, str, str, float, str], tuple[Any, Any, Any]] = {}
+
+
+def acquire_async_openai_client(
+    client_cls: Any,
+    *,
+    api_key: str,
+    base_url: str,
+    timeout: float,
+) -> tuple[Any, Any, bool]:
+    """获取可复用的 AsyncOpenAI 客户端，返回 (client, http_client, pooled)。
+
+    仅当使用真实 openai.AsyncOpenAI 且处于运行中的事件循环时启用连接池复用；
+    测试注入 Mock/Fake 客户端时走按次创建与释放，确保 100% 兼容。
+    """
+    if client_cls is None:
+        raise RuntimeError("缺少 openai 依赖，请重新安装 requirements.txt。")
+    cleaned_base = (base_url or "").strip().rstrip("/")
+    target_url = cleaned_base or "https://api.openai.com/v1"
+    proxy_url = resolve_http_proxy_url(target_url) or ""
+
+    loop: asyncio.AbstractEventLoop | None = None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+
+    can_pool = _REAL_ASYNC_OPENAI is not None and client_cls is _REAL_ASYNC_OPENAI and loop is not None and not loop.is_closed()
+    if can_pool and loop is not None:
+        _prune_closed_openai_clients()
+        cache_key = (id(loop), api_key, cleaned_base, float(timeout), proxy_url)
+        cached = _openai_client_cache.get(cache_key)
+        if cached is not None:
+            cached_loop, cached_client, cached_http = cached
+            if cached_loop is loop and not loop.is_closed() and not getattr(cached_http, "is_closed", False):
+                return cached_client, cached_http, True
+            _openai_client_cache.pop(cache_key, None)
+
+    client_kwargs: dict[str, Any] = {"api_key": api_key, "timeout": timeout}
+    if cleaned_base:
+        client_kwargs["base_url"] = cleaned_base
+    http_client = make_httpx_async_client(target_url, timeout=timeout)
+    if http_client is not None:
+        client_kwargs["http_client"] = http_client
+    client = client_cls(**client_kwargs)
+
+    if can_pool and loop is not None:
+        if len(_openai_client_cache) >= _OPENAI_CLIENT_CACHE_MAX:
+            oldest_key = next(iter(_openai_client_cache))
+            _openai_client_cache.pop(oldest_key, None)
+        _openai_client_cache[(id(loop), api_key, cleaned_base, float(timeout), proxy_url)] = (loop, client, http_client)
+        return client, http_client, True
+    return client, http_client, False
+
+
+async def release_async_openai_client(client: Any, http_client: Any, *, pooled: bool) -> None:
+    if pooled:
+        return
+    try:
+        await client.close()
+    except Exception:
+        pass
+    if http_client is not None and not getattr(http_client, "is_closed", True):
+        try:
+            await http_client.aclose()
+        except Exception:
+            pass
+
+
+def _prune_closed_openai_clients() -> None:
+    stale = [key for key, (loop, _c, _h) in _openai_client_cache.items() if loop is None or loop.is_closed()]
+    for key in stale:
+        _openai_client_cache.pop(key, None)
+
+
+async def aclose_pooled_openai_clients() -> None:
+    items = list(_openai_client_cache.values())
+    _openai_client_cache.clear()
+    for _loop, client, http_client in items:
+        await release_async_openai_client(client, http_client, pooled=False)
 
 logger = logging.getLogger(__name__)
 

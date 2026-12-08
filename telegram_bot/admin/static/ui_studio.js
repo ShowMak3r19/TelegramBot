@@ -638,40 +638,50 @@
   const ambientEngine = (() => {
     let canvas = null;
     let ctx = null;
+    let wallpaperEl = null;
+    let cursorGlowEl = null;
     let rafId = null;
     let width = 0;
     let height = 0;
     let particles = [];
     let pointer = { nx: 0, ny: 0, x: 0.5, y: 0.35, active: false };
     let smooth = { px: 0, py: 0, cx: 0.5, cy: 0.35 };
+    let lastApplied = { px: NaN, py: NaN, cx: NaN, cy: NaN };
+    let cachedAccent = [20, 212, 162];
+    let cachedIsLight = false;
+    let lastCanvasDraw = 0;
+    let spotlightRafId = null;
+    let pendingSpotlight = null;
+    const CANVAS_FRAME_MS = 32; // ~30fps 足够柔滑，减少高刷屏 GPU 负载
     const reduceMotion = () => window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
 
     function initParticles() {
       particles = Array.from({ length: 48 }, () => ({
         x: Math.random(),
         y: Math.random(),
-        vx: (Math.random() - 0.5) * 0.00028,
-        vy: -0.00012 - Math.random() * 0.00026,
+        vx: (Math.random() - 0.5) * 0.00056,
+        vy: -0.00024 - Math.random() * 0.00052,
         r: 1.1 + Math.random() * 2.2,
         phase: Math.random() * Math.PI * 2,
         alpha: 0.25 + Math.random() * 0.55,
       }));
     }
 
-    function resize() {
-      if (!canvas) return;
-      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-      width = Math.max(1, window.innerWidth);
-      height = Math.max(1, window.innerHeight);
-      canvas.width = Math.round(width * dpr);
-      canvas.height = Math.round(height * dpr);
-      ctx = canvas.getContext("2d");
-      if (ctx) ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    function refreshVisualTokens() {
+      const raw = getComputedStyle(document.documentElement).getPropertyValue("--accent-rgb").trim() || "20 212 162";
+      cachedAccent = raw.split(/\s+/).map((n) => Number(n) || 0);
+      cachedIsLight = document.documentElement.dataset.theme === "light";
     }
 
-    function accentRgb() {
-      const raw = getComputedStyle(document.documentElement).getPropertyValue("--accent-rgb").trim() || "20 212 162";
-      return raw.split(/\s+/).map((n) => Number(n) || 0);
+    function resize() {
+      if (!canvas) return;
+      width = Math.max(1, window.innerWidth);
+      height = Math.max(1, window.innerHeight);
+      canvas.width = width;
+      canvas.height = height;
+      ctx = canvas.getContext("2d");
+      if (ctx) ctx.setTransform(1, 0, 0, 1, 0, 0);
+      lastCanvasDraw = 0;
     }
 
     function drawFrame(now) {
@@ -690,103 +700,136 @@
       smooth.cx += (pointer.x - smooth.cx) * 0.12;
       smooth.cy += (pointer.y - smooth.cy) * 0.12;
 
-      if (wantParallax) {
-        document.documentElement.style.setProperty("--parallax-x", `${smooth.px.toFixed(2)}px`);
-        document.documentElement.style.setProperty("--parallax-y", `${smooth.py.toFixed(2)}px`);
+      // 仅写入对应图层元素且过滤微小抖动，避免每帧触发 :root 全文档样式重算
+      if (wantParallax && wallpaperEl) {
+        if (Number.isNaN(lastApplied.px) || Math.abs(smooth.px - lastApplied.px) >= 0.05 || Math.abs(smooth.py - lastApplied.py) >= 0.05) {
+          lastApplied.px = smooth.px;
+          lastApplied.py = smooth.py;
+          wallpaperEl.style.setProperty("--parallax-x", `${smooth.px.toFixed(2)}px`);
+          wallpaperEl.style.setProperty("--parallax-y", `${smooth.py.toFixed(2)}px`);
+        }
       }
-      if (wantSpotlight && pointer.active) {
-        document.documentElement.style.setProperty("--cursor-x", `${(smooth.cx * width).toFixed(1)}px`);
-        document.documentElement.style.setProperty("--cursor-y", `${(smooth.cy * height).toFixed(1)}px`);
-      }
-
-      ctx.clearRect(0, 0, width, height);
-      const [ar, ag, ab] = accentRgb();
-      const isLight = document.documentElement.dataset.theme === "light";
-      const t = now * 0.00042;
-
-      if (mode === "aurora") {
-        const blobs = [
-          { x: 0.22 + Math.sin(t * 0.9) * 0.12 + pointer.nx * 0.03, y: 0.18 + Math.cos(t * 0.7) * 0.1, r: Math.max(width, height) * 0.38, c: `rgba(${ar},${ag},${ab},${isLight ? 0.13 : 0.16})` },
-          { x: 0.78 + Math.cos(t * 0.8) * 0.11 - pointer.nx * 0.025, y: 0.28 + Math.sin(t * 0.65) * 0.12, r: Math.max(width, height) * 0.34, c: `rgba(56,189,248,${isLight ? 0.11 : 0.13})` },
-          { x: 0.52 + Math.sin(t * 0.55 + 1.4) * 0.15, y: 0.84 + Math.cos(t * 0.6) * 0.08, r: Math.max(width, height) * 0.32, c: `rgba(168,85,247,${isLight ? 0.08 : 0.1})` },
-        ];
-        ctx.globalCompositeOperation = isLight ? "source-over" : "lighter";
-        blobs.forEach((b) => {
-          const g = ctx.createRadialGradient(b.x * width, b.y * height, 0, b.x * width, b.y * height, b.r);
-          g.addColorStop(0, b.c);
-          g.addColorStop(1, "rgba(0,0,0,0)");
-          ctx.fillStyle = g;
-          ctx.fillRect(0, 0, width, height);
-        });
-        ctx.globalCompositeOperation = "source-over";
-      } else if (mode === "stardust") {
-        const mx = smooth.cx * width;
-        const my = smooth.cy * height;
-        particles.forEach((p) => {
-          p.x += p.vx;
-          p.y += p.vy;
-          if (p.y < -0.02) {
-            p.y = 1.02;
-            p.x = Math.random();
-          }
-          if (p.x < -0.02) p.x = 1.02;
-          if (p.x > 1.02) p.x = -0.02;
-
-          let px = p.x * width;
-          let py = p.y * height;
-          let boost = 0;
-          if (pointer.active) {
-            const dx = px - mx;
-            const dy = py - my;
-            const dist = Math.hypot(dx, dy);
-            if (dist < 140 && dist > 1) {
-              const force = (1 - dist / 140) * 14;
-              px += (dx / dist) * force;
-              py += (dy / dist) * force;
-              boost = (1 - dist / 140) * 0.45;
-              ctx.strokeStyle = `rgba(${ar},${ag},${ab},${(1 - dist / 140) * (isLight ? 0.16 : 0.22)})`;
-              ctx.lineWidth = 0.8;
-              ctx.beginPath();
-              ctx.moveTo(mx, my);
-              ctx.lineTo(px, py);
-              ctx.stroke();
-            }
-          }
-          const twinkle = 0.65 + 0.35 * Math.sin(now * 0.002 + p.phase);
-          const alpha = Math.min(0.95, (p.alpha * twinkle + boost) * (isLight ? 0.55 : 0.85));
-          ctx.fillStyle = boost > 0.08 ? `rgba(${ar},${ag},${ab},${alpha})` : isLight ? `rgba(40,55,75,${alpha})` : `rgba(244,240,238,${alpha})`;
-          ctx.beginPath();
-          ctx.arc(px, py, p.r + boost * 1.4, 0, Math.PI * 2);
-          ctx.fill();
-        });
-      } else if (mode === "mesh") {
-        ctx.strokeStyle = `rgba(${ar},${ag},${ab},${isLight ? 0.12 : 0.14})`;
-        ctx.lineWidth = 1;
-        const bands = 6;
-        for (let b = 0; b < bands; b++) {
-          ctx.beginPath();
-          const baseY = height * (0.18 + (b / (bands - 1)) * 0.66);
-          for (let x = 0; x <= width; x += 28) {
-            const wave =
-              Math.sin(x * 0.0032 + t * 2.1 + b * 0.85) * 26 +
-              Math.cos(x * 0.0018 - t * 1.4 + b) * 16 +
-              pointer.ny * 14;
-            if (x === 0) ctx.moveTo(x, baseY + wave);
-            else ctx.lineTo(x, baseY + wave);
-          }
-          ctx.stroke();
+      if (wantSpotlight && pointer.active && cursorGlowEl) {
+        const cxPx = smooth.cx * width;
+        const cyPx = smooth.cy * height;
+        if (Number.isNaN(lastApplied.cx) || Math.abs(cxPx - lastApplied.cx) >= 0.4 || Math.abs(cyPx - lastApplied.cy) >= 0.4) {
+          lastApplied.cx = cxPx;
+          lastApplied.cy = cyPx;
+          cursorGlowEl.style.setProperty("--cursor-x", `${cxPx.toFixed(1)}px`);
+          cursorGlowEl.style.setProperty("--cursor-y", `${cyPx.toFixed(1)}px`);
         }
       }
 
-      if (mode !== "none" || wantParallax) {
+      if (mode !== "none" && now - lastCanvasDraw >= CANVAS_FRAME_MS) {
+        lastCanvasDraw = now;
+        ctx.clearRect(0, 0, width, height);
+        const [ar, ag, ab] = cachedAccent;
+        const isLight = cachedIsLight;
+        const t = now * 0.00042;
+
+        if (mode === "aurora") {
+          const blobs = [
+            { x: 0.22 + Math.sin(t * 0.9) * 0.12 + pointer.nx * 0.03, y: 0.18 + Math.cos(t * 0.7) * 0.1, r: Math.max(width, height) * 0.38, c: `rgba(${ar},${ag},${ab},${isLight ? 0.13 : 0.16})` },
+            { x: 0.78 + Math.cos(t * 0.8) * 0.11 - pointer.nx * 0.025, y: 0.28 + Math.sin(t * 0.65) * 0.12, r: Math.max(width, height) * 0.34, c: `rgba(56,189,248,${isLight ? 0.11 : 0.13})` },
+            { x: 0.52 + Math.sin(t * 0.55 + 1.4) * 0.15, y: 0.84 + Math.cos(t * 0.6) * 0.08, r: Math.max(width, height) * 0.32, c: `rgba(168,85,247,${isLight ? 0.08 : 0.1})` },
+          ];
+          ctx.globalCompositeOperation = isLight ? "source-over" : "lighter";
+          blobs.forEach((b) => {
+            const g = ctx.createRadialGradient(b.x * width, b.y * height, 0, b.x * width, b.y * height, b.r);
+            g.addColorStop(0, b.c);
+            g.addColorStop(1, "rgba(0,0,0,0)");
+            ctx.fillStyle = g;
+            ctx.fillRect(0, 0, width, height);
+          });
+          ctx.globalCompositeOperation = "source-over";
+        } else if (mode === "stardust") {
+          const mx = smooth.cx * width;
+          const my = smooth.cy * height;
+          particles.forEach((p) => {
+            p.x += p.vx;
+            p.y += p.vy;
+            if (p.y < -0.02) {
+              p.y = 1.02;
+              p.x = Math.random();
+            }
+            if (p.x < -0.02) p.x = 1.02;
+            if (p.x > 1.02) p.x = -0.02;
+
+            let px = p.x * width;
+            let py = p.y * height;
+            let boost = 0;
+            if (pointer.active) {
+              const dx = px - mx;
+              const dy = py - my;
+              const dist = Math.hypot(dx, dy);
+              if (dist < 140 && dist > 1) {
+                const force = (1 - dist / 140) * 14;
+                px += (dx / dist) * force;
+                py += (dy / dist) * force;
+                boost = (1 - dist / 140) * 0.45;
+                ctx.strokeStyle = `rgba(${ar},${ag},${ab},${(1 - dist / 140) * (isLight ? 0.16 : 0.22)})`;
+                ctx.lineWidth = 0.8;
+                ctx.beginPath();
+                ctx.moveTo(mx, my);
+                ctx.lineTo(px, py);
+                ctx.stroke();
+              }
+            }
+            const twinkle = 0.65 + 0.35 * Math.sin(now * 0.002 + p.phase);
+            const alpha = Math.min(0.95, (p.alpha * twinkle + boost) * (isLight ? 0.55 : 0.85));
+            ctx.fillStyle = boost > 0.08 ? `rgba(${ar},${ag},${ab},${alpha})` : isLight ? `rgba(40,55,75,${alpha})` : `rgba(244,240,238,${alpha})`;
+            ctx.beginPath();
+            ctx.arc(px, py, p.r + boost * 1.4, 0, Math.PI * 2);
+            ctx.fill();
+          });
+        } else if (mode === "mesh") {
+          ctx.strokeStyle = `rgba(${ar},${ag},${ab},${isLight ? 0.12 : 0.14})`;
+          ctx.lineWidth = 1;
+          const bands = 6;
+          for (let b = 0; b < bands; b++) {
+            ctx.beginPath();
+            const baseY = height * (0.18 + (b / (bands - 1)) * 0.66);
+            for (let x = 0; x <= width; x += 28) {
+              const wave =
+                Math.sin(x * 0.0032 + t * 2.1 + b * 0.85) * 26 +
+                Math.cos(x * 0.0018 - t * 1.4 + b) * 16 +
+                pointer.ny * 14;
+              if (x === 0) ctx.moveTo(x, baseY + wave);
+              else ctx.lineTo(x, baseY + wave);
+            }
+            ctx.stroke();
+          }
+        }
+      }
+
+      const parallaxSettled = !wantParallax || (Math.abs(targetPx - smooth.px) < 0.04 && Math.abs(targetPy - smooth.py) < 0.04);
+      const cursorSettled =
+        !wantSpotlight ||
+        !pointer.active ||
+        (Math.abs((pointer.x - smooth.cx) * width) < 0.35 && Math.abs((pointer.y - smooth.cy) * height) < 0.35);
+
+      if (mode !== "none" || !parallaxSettled || !cursorSettled) {
+        rafId = window.requestAnimationFrame(drawFrame);
+      }
+    }
+
+    function wakeLoop() {
+      if (rafId || !canvas || document.hidden || reduceMotion()) return;
+      const app = studioState.prefs.appearance;
+      if (app.ambientEffect !== "none" || app.mouseParallax || app.cardSpotlight) {
         rafId = window.requestAnimationFrame(drawFrame);
       }
     }
 
     function syncMode() {
       if (!canvas) return;
+      refreshVisualTokens();
+      lastCanvasDraw = 0;
       const app = studioState.prefs.appearance;
-      const shouldRun = !document.hidden && !reduceMotion() && (app.ambientEffect !== "none" || app.mouseParallax);
+      if (app.ambientEffect === "none" && ctx) {
+        ctx.clearRect(0, 0, width, height);
+      }
+      const shouldRun = !document.hidden && !reduceMotion() && (app.ambientEffect !== "none" || app.mouseParallax || app.cardSpotlight);
       if (!shouldRun) {
         if (rafId) {
           window.cancelAnimationFrame(rafId);
@@ -798,11 +841,24 @@
       if (!rafId) rafId = window.requestAnimationFrame(drawFrame);
     }
 
+    function flushSpotlight() {
+      spotlightRafId = null;
+      const pending = pendingSpotlight;
+      pendingSpotlight = null;
+      if (!pending || !pending.card.isConnected) return;
+      const rect = pending.card.getBoundingClientRect();
+      pending.card.style.setProperty("--mx", `${(pending.x - rect.left).toFixed(1)}px`);
+      pending.card.style.setProperty("--my", `${(pending.y - rect.top).toFixed(1)}px`);
+    }
+
     function init() {
       canvas = document.getElementById("ambientCanvas");
+      wallpaperEl = document.getElementById("wallpaperLayer");
+      cursorGlowEl = document.getElementById("cursorGlow");
       if (!canvas) return;
       initParticles();
       resize();
+      refreshVisualTokens();
       window.addEventListener("resize", resize);
       document.addEventListener("visibilitychange", syncMode);
 
@@ -815,13 +871,13 @@
           pointer.y = event.clientY / height;
           pointer.nx = (pointer.x - 0.5) * 2;
           pointer.ny = (pointer.y - 0.5) * 2;
+          wakeLoop();
 
           if (studioState.prefs.appearance.cardSpotlight) {
             const card = event.target?.closest?.(".summary-card, .template-summary-card, .module-card, .kpi-tile, .quick-entry-tile");
             if (card) {
-              const rect = card.getBoundingClientRect();
-              card.style.setProperty("--mx", `${(event.clientX - rect.left).toFixed(1)}px`);
-              card.style.setProperty("--my", `${(event.clientY - rect.top).toFixed(1)}px`);
+              pendingSpotlight = { card, x: event.clientX, y: event.clientY };
+              if (!spotlightRafId) spotlightRafId = window.requestAnimationFrame(flushSpotlight);
             }
           }
         },

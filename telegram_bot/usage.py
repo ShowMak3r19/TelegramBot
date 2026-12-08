@@ -1,32 +1,118 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+
+@dataclass(frozen=True, slots=True)
+class _ParsedUsageRow:
+    ts: float
+    year: int
+    day_bucket: str
+    md_bucket: str
+    hm_bucket: str
+    success: bool
+    model: str
+    feature: str
+    latency_ms: int
+    input_tokens: int
+    output_tokens: int
+    total_tokens: int
+    cached_tokens: int
+    reasoning_tokens: int
+
+
+class _UsageFileCache:
+    """增量缓存 ai_usage.jsonl 解析结果，避免每次查询重读整文件。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[str, tuple[int, int, int, list[_ParsedUsageRow]]] = {}
+
+    def load(self, path: Path, fallback_now: float) -> list[_ParsedUsageRow]:
+        try:
+            stat = path.stat()
+        except OSError:
+            return []
+        key = str(path.resolve())
+        ino = int(getattr(stat, "st_ino", 0))
+        size = int(stat.st_size)
+        mtime_ns = int(stat.st_mtime_ns)
+
+        with self._lock:
+            cached = self._entries.get(key)
+            if cached is not None:
+                c_ino, c_size, c_mtime_ns, c_rows = cached
+                if c_ino == ino and c_size == size and c_mtime_ns == mtime_ns:
+                    return list(c_rows)
+                if c_ino == ino and size > c_size:
+                    appended = _parse_usage_lines(path, fallback_now, start_offset=c_size)
+                    merged = [*c_rows, *appended]
+                    self._entries[key] = (ino, size, mtime_ns, merged)
+                    return list(merged)
+
+        rows = _parse_usage_lines(path, fallback_now, start_offset=0)
+        with self._lock:
+            if len(self._entries) >= 8:
+                self._entries.clear()
+            self._entries[key] = (ino, size, mtime_ns, rows)
+        return list(rows)
+
+
+_USAGE_CACHE = _UsageFileCache()
+
+
+def _parse_usage_lines(path: Path, fallback_now: float, *, start_offset: int = 0) -> list[_ParsedUsageRow]:
+    rows: list[_ParsedUsageRow] = []
+    with path.open("rb") as fp:
+        if start_offset > 0:
+            fp.seek(start_offset)
+        for raw_line in fp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(item, dict):
+                continue
+            ts = float(item.get("ts") or fallback_now)
+            lt = time.localtime(ts)
+            input_tokens = _int(item.get("input_tokens") or item.get("prompt_tokens"))
+            output_tokens = _int(item.get("output_tokens") or item.get("completion_tokens"))
+            total_tokens = _int(item.get("total_tokens")) or input_tokens + output_tokens
+            rows.append(
+                _ParsedUsageRow(
+                    ts=ts,
+                    year=lt.tm_year,
+                    day_bucket=f"{lt.tm_year:04d}-{lt.tm_mon:02d}-{lt.tm_mday:02d}",
+                    md_bucket=f"{lt.tm_mon:02d}-{lt.tm_mday:02d}",
+                    hm_bucket=f"{lt.tm_hour:02d}:{lt.tm_min:02d}",
+                    success=bool(item.get("success", True)),
+                    model=str(item.get("model") or "unknown"),
+                    feature=str(item.get("feature") or "unknown"),
+                    latency_ms=_int(item.get("latency_ms")),
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    total_tokens=total_tokens,
+                    cached_tokens=_int(item.get("cached_tokens")),
+                    reasoning_tokens=_int(item.get("reasoning_tokens")),
+                )
+            )
+    return rows
 
 
 def build_ai_usage_stats(path: Path, range_key: str = "today") -> dict[str, Any]:
     normalized = range_key if range_key in {"today", "7d", "30d", "all"} else "today"
     now = time.time()
     start_ts = _range_start(normalized, now)
-    items: list[dict[str, Any]] = []
-
-    if path.exists():
-        with path.open("r", encoding="utf-8", errors="replace") as fp:
-            for line in fp:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    item = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                ts = float(item.get("ts") or now)
-                if start_ts is not None and ts < start_ts:
-                    continue
-                item["ts"] = ts
-                items.append(item)
+    all_rows = _USAGE_CACHE.load(path, now)
+    items = [row for row in all_rows if start_ts is None or row.ts >= start_ts]
 
     summary = {
         "requests": 0,
@@ -49,45 +135,50 @@ def build_ai_usage_stats(path: Path, range_key: str = "today") -> dict[str, Any]
 
     effective_start = start_ts
     if effective_start is None and items:
-        effective_start = min(float(item["ts"]) for item in items)
-    span_years = len({time.localtime(float(item["ts"])).tm_year for item in items}) > 1 if items else False
+        effective_start = min(item.ts for item in items)
+    span_years = len({item.year for item in items}) > 1 if items else False
+    include_year = span_years or normalized == "all"
 
     for item in items:
-        success = bool(item.get("success", True))
-        model_key = str(item.get("model") or "unknown")
-        feature_key = str(item.get("feature") or "unknown")
-        bucket_key = _bucket_key(float(item["ts"]), normalized, include_year=span_years or normalized == "all")
-        latency = _int(item.get("latency_ms"))
-        input_tokens = _int(item.get("input_tokens") or item.get("prompt_tokens"))
-        output_tokens = _int(item.get("output_tokens") or item.get("completion_tokens"))
-        total_tokens = _int(item.get("total_tokens")) or input_tokens + output_tokens
-        cached_tokens = _int(item.get("cached_tokens"))
-        reasoning_tokens = _int(item.get("reasoning_tokens"))
+        bucket_key = (
+            item.hm_bucket
+            if normalized == "today"
+            else (item.day_bucket if include_year else item.md_bucket)
+        )
 
-        _add_row(summary, success, latency, input_tokens, output_tokens, total_tokens, cached_tokens, reasoning_tokens)
         _add_row(
-            models.setdefault(model_key, _empty_row({"model": model_key})),
-            success,
-            latency,
-            input_tokens,
-            output_tokens,
-            total_tokens,
-            cached_tokens,
-            reasoning_tokens,
+            summary,
+            item.success,
+            item.latency_ms,
+            item.input_tokens,
+            item.output_tokens,
+            item.total_tokens,
+            item.cached_tokens,
+            item.reasoning_tokens,
         )
         _add_row(
-            features.setdefault(feature_key, _empty_row({"feature": feature_key})),
-            success,
-            latency,
-            input_tokens,
-            output_tokens,
-            total_tokens,
-            cached_tokens,
-            reasoning_tokens,
+            models.setdefault(item.model, _empty_row({"model": item.model})),
+            item.success,
+            item.latency_ms,
+            item.input_tokens,
+            item.output_tokens,
+            item.total_tokens,
+            item.cached_tokens,
+            item.reasoning_tokens,
+        )
+        _add_row(
+            features.setdefault(item.feature, _empty_row({"feature": item.feature})),
+            item.success,
+            item.latency_ms,
+            item.input_tokens,
+            item.output_tokens,
+            item.total_tokens,
+            item.cached_tokens,
+            item.reasoning_tokens,
         )
         bucket = series.setdefault(bucket_key, {"bucket": bucket_key, "requests": 0, "total_tokens": 0})
         bucket["requests"] += 1
-        bucket["total_tokens"] += total_tokens
+        bucket["total_tokens"] += item.total_tokens
 
     _finish_row(summary, now, effective_start)
     for row in models.values():

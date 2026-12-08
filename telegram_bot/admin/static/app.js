@@ -682,12 +682,16 @@ function showToast(message, type = "success") {
   }, type === "error" ? 5200 : 2600);
 }
 
+let lastStatusTgRuntimeKey = "";
+let lastModulesOverviewKey = "";
+let lastNotificationsSig = "";
+
 async function refreshAll() {
   await Promise.all([refreshStatus(), refreshModules(), refreshAi(), refreshAiUsage(), refreshLogs(), refreshSettings()]);
 }
 
 async function refreshStatus() {
-  const data = await getJson("/api/status");
+  const data = await getJson("/api/status?compact=1");
   state.status = data;
 
   document.getElementById("serviceState").textContent = data.service.state;
@@ -769,10 +773,24 @@ function renderDashboardKpis(data) {
       sidebarState.textContent = "Telegram 未连接";
     }
   }
-  renderTelegramAccountRuntime(tg);
-  window.uiStudio?.onSettingsUpdated?.(tg.monitored_groups || []);
+  const tgRuntimeKey = JSON.stringify([
+    Boolean(tg.enabled),
+    connected,
+    authState,
+    Boolean(tg.proxy_active),
+    tg.last_error || "",
+    tg.account?.id || "",
+    tg.account?.username || "",
+    tg.account?.display_name || "",
+    Array.isArray(tg.monitored_groups) ? tg.monitored_groups : [],
+  ]);
+  if (tgRuntimeKey !== lastStatusTgRuntimeKey) {
+    lastStatusTgRuntimeKey = tgRuntimeKey;
+    renderTelegramAccountRuntime(tg);
+    window.uiStudio?.onSettingsUpdated?.(tg.monitored_groups || []);
+  }
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.5.0";
+    const versionText = project.version ? `v${project.version}` : "v1.5.1";
     const versionTextEl = document.getElementById("topbarVersionText");
     if (versionTextEl) {
       versionTextEl.textContent = versionText;
@@ -803,11 +821,18 @@ function renderDashboardKpis(data) {
 async function refreshModules() {
   const data = await getJson("/api/modules");
   state.modules = data.modules || [];
-  updateModulesOverview(state.modules);
+  updateModulesOverview(state.modules, { force: true });
   renderModuleCards();
 }
 
-function updateModulesOverview(modules) {
+function updateModulesOverview(modules, options = {}) {
+  const overviewSig = modules.map((item) => `${item.id}:${item.enabled ? 1 : 0}:${item.name || ""}`).join("|");
+  const changed = Boolean(options.force) || overviewSig !== lastModulesOverviewKey;
+  if (!changed) {
+    return;
+  }
+  lastModulesOverviewKey = overviewSig;
+
   const total = modules.length;
   const enabledCount = modules.filter((item) => item.enabled).length;
 
@@ -847,7 +872,7 @@ function updateModulesOverview(modules) {
 
   const quickHost = document.getElementById("dashboardQuickModules");
   if (quickHost) {
-    quickHost.innerHTML = "";
+    const frag = document.createDocumentFragment();
     modules.forEach((mod) => {
       const chip = document.createElement("button");
       chip.type = "button";
@@ -860,8 +885,9 @@ function updateModulesOverview(modules) {
         </span>
       `;
       chip.addEventListener("click", () => openModuleConfig(mod));
-      quickHost.appendChild(chip);
+      frag.appendChild(chip);
     });
+    quickHost.replaceChildren(frag);
   }
   window.uiStudio?.onModulesUpdated?.(modules);
 }
@@ -3637,7 +3663,7 @@ function renderTopbarVersionUpdateIndicator() {
 
   const project = state.status?.project || {};
   const update = state.imageUpdate || changelogState.data?.update || null;
-  const versionText = project.version ? `v${project.version}` : "v1.5.0";
+  const versionText = project.version ? `v${project.version}` : "v1.5.1";
   const hasUpdate = Boolean(update?.update_available && update?.latest_tag);
 
   topbarVersion.classList.toggle("has-update", hasUpdate);
@@ -3838,9 +3864,9 @@ function renderChangelogDialog() {
 
   const data = changelogState.data;
   const update = state.imageUpdate || data?.update || null;
-  const fallbackVersion = String(state.status?.project?.version || "1.5.0").replace(/^v/i, "");
+  const fallbackVersion = String(state.status?.project?.version || "1.5.1").replace(/^v/i, "");
   const currentVersion = String(data?.current_version || fallbackVersion).replace(/^v/i, "");
-  const currentTag = currentVersion ? `v${currentVersion}` : "v1.5.0";
+  const currentTag = currentVersion ? `v${currentVersion}` : "v1.5.1";
   if (badgeEl) badgeEl.textContent = `当前 ${currentTag}`;
   if (subtitleEl && data?.intro) subtitleEl.textContent = data.intro;
   if (refreshBtn) {
@@ -4156,7 +4182,13 @@ function normalizeNotificationPayload(payload) {
 }
 
 function applyNotificationsData(payload) {
-  state.notifications = normalizeNotificationPayload(payload);
+  const normalized = normalizeNotificationPayload(payload);
+  const sig = JSON.stringify(normalized);
+  state.notifications = normalized;
+  if (sig === lastNotificationsSig) {
+    return;
+  }
+  lastNotificationsSig = sig;
   renderNotificationBadge();
   if (state.notifyOpen) {
     renderNotificationPanel();

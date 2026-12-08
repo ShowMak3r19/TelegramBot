@@ -69,7 +69,10 @@ class ChatHistoryStore:
         configured_path = Path(config.database_path)
         self.path = configured_path if configured_path.is_absolute() else project_root / configured_path
         self._connection: sqlite3.Connection | None = None
+        self._read_connection: sqlite3.Connection | None = None
         self._lock = threading.RLock()
+        self._read_lock = threading.RLock()
+        self._schema_ready = False
         self._closed = False
 
     def record_event(self, event: Any) -> bool:
@@ -89,6 +92,19 @@ class ChatHistoryStore:
                 return False
             self._connect().execute(_UPSERT_MESSAGE_SQL, values)
         return True
+
+    def should_archive_event(self, event: Any) -> bool:
+        """Fast pre-check before hopping to a worker thread."""
+        if not self.config.enabled or self._closed:
+            return False
+        nested_message = getattr(event, "message", None)
+        message = nested_message if getattr(nested_message, "id", None) is not None else event
+        raw = getattr(message, "raw_text", getattr(message, "message", ""))
+        if isinstance(raw, str) and raw.strip():
+            return True
+        if raw and str(raw).strip():
+            return True
+        return _is_edited_event(event, message)
 
     def record_events(self, events: list[Any], *, fallback_chat_id: Any = None) -> int:
         """Persist a Telegram history page in one transaction and return text rows stored."""
@@ -144,7 +160,10 @@ class ChatHistoryStore:
 
         text = str(getattr(message, "raw_text", getattr(message, "message", "")) or "").strip()
         if not text:
-            return chat_id, message_id, None
+            # 仅编辑消息清空文本时删除已有归档；新消息无文字（贴纸/纯图等）直接跳过，避免无效写盘
+            if _is_edited_event(event, message):
+                return chat_id, message_id, None
+            return None
         text = text[: self.config.max_text_length]
 
         sender_id = _as_int(getattr(message, "sender_id", getattr(event, "sender_id", None)))
@@ -192,9 +211,10 @@ class ChatHistoryStore:
         numeric_sender_id = _as_int(sender_id)
         if numeric_chat_id is None or numeric_sender_id is None:
             return []
-        with self._lock:
+        with self._read_lock:
             if self._closed:
                 return []
+            # sent_at 为 Unix 时间戳（>0），SQLite 中 NULL 在 DESC 排最后，直接按索引顺序避免临时 B-Tree 排序
             query = """
                 SELECT
                     chat_id,
@@ -207,13 +227,13 @@ class ChatHistoryStore:
                     reply_to_message_id
                 FROM chat_messages
                 WHERE chat_id = ? AND sender_id = ?
-                ORDER BY COALESCE(sent_at, 0) DESC, message_id DESC
+                ORDER BY sent_at DESC, message_id DESC
             """
             parameters: tuple[Any, ...] = (numeric_chat_id, numeric_sender_id)
             if limit is not None:
                 query += " LIMIT ?"
                 parameters += (max(1, int(limit)),)
-            rows = self._connect().execute(query, parameters).fetchall()
+            rows = self._connect_read().execute(query, parameters).fetchall()
 
         messages = [
             StoredChatMessage(
@@ -262,12 +282,12 @@ class ChatHistoryStore:
                 reply_to_message_id
             FROM chat_messages
             WHERE chat_id IN ({placeholders}) AND sender_id = ?
-            ORDER BY COALESCE(sent_at, 0) ASC, chat_id ASC, message_id ASC
+            ORDER BY sent_at ASC, chat_id ASC, message_id ASC
         """
-        with self._lock:
+        with self._read_lock:
             if self._closed:
                 return []
-            rows = self._connect().execute(
+            rows = self._connect_read().execute(
                 query,
                 (*numeric_chat_ids, numeric_sender_id),
             ).fetchall()
@@ -297,10 +317,10 @@ class ChatHistoryStore:
         if numeric_chat_id is None:
             return []
         bounded_limit = max(1, int(limit))
-        with self._lock:
+        with self._read_lock:
             if self._closed:
                 return []
-            rows = self._connect().execute(
+            rows = self._connect_read().execute(
                 """
                 SELECT
                     chat_id,
@@ -355,10 +375,10 @@ class ChatHistoryStore:
         if not unique_ids:
             return {}
         result: dict[int, StoredChatMessage] = {}
-        with self._lock:
+        with self._read_lock:
             if self._closed:
                 return {}
-            connection = self._connect()
+            connection = self._connect_read()
             batch_size = 500
             for start in range(0, len(unique_ids), batch_size):
                 batch = unique_ids[start : start + batch_size]
@@ -504,10 +524,10 @@ class ChatHistoryStore:
         numeric_chat_id = _as_int(chat_id)
         if numeric_chat_id is None:
             return None
-        with self._lock:
+        with self._read_lock:
             if self._closed:
                 return None
-            row = self._connect().execute(
+            row = self._connect_read().execute(
                 """
                 SELECT chat_id, last_message_id, is_complete, scanned_messages,
                        stored_messages, updated_at, completed_at, last_error
@@ -531,10 +551,37 @@ class ChatHistoryStore:
 
     def close(self) -> None:
         with self._lock:
-            self._closed = True
-            if self._connection is not None:
-                self._connection.close()
-                self._connection = None
+            with self._read_lock:
+                self._closed = True
+                if self._read_connection is not None:
+                    self._read_connection.close()
+                    self._read_connection = None
+                if self._connection is not None:
+                    self._connection.close()
+                    self._connection = None
+
+    def _connect_read(self) -> sqlite3.Connection:
+        if self._closed:
+            raise RuntimeError("Chat history store is closed")
+        if self._read_connection is not None:
+            return self._read_connection
+        if not self._schema_ready:
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("Chat history store is closed")
+                self._connect()
+        connection = sqlite3.connect(self.path, timeout=10.0, isolation_level=None, check_same_thread=False)
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA busy_timeout=5000")
+            connection.execute("PRAGMA temp_store=MEMORY")
+            connection.execute("PRAGMA cache_size=-32768")
+            connection.execute("PRAGMA mmap_size=268435456")
+        except Exception:
+            connection.close()
+            raise
+        self._read_connection = connection
+        return connection
 
     def _connect(self) -> sqlite3.Connection:
         if self._closed:
@@ -548,6 +595,10 @@ class ChatHistoryStore:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("PRAGMA synchronous=NORMAL")
             connection.execute("PRAGMA busy_timeout=5000")
+            connection.execute("PRAGMA temp_store=MEMORY")
+            connection.execute("PRAGMA cache_size=-32768")
+            connection.execute("PRAGMA mmap_size=268435456")
+            connection.execute("PRAGMA journal_size_limit=67108864")
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS chat_messages (
@@ -590,8 +641,13 @@ class ChatHistoryStore:
             connection.close()
             raise
         self._connection = connection
+        self._schema_ready = True
         logger.info("Chat history database ready: path=%s", self.path)
         return connection
+
+
+def _is_edited_event(event: Any, message: Any) -> bool:
+    return bool(getattr(event, "_tgbot_edited", False) or getattr(message, "edit_date", None) is not None)
 
 
 def _as_int(value: Any) -> int | None:

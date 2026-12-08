@@ -23,6 +23,8 @@ from .modules import ModuleRegistry, create_default_registry
 from .notifications import NotificationCenter
 from .persistence import ChatHistoryStore
 from .runtime import RuntimeMetrics, ensure_runtime_dirs, system_snapshot
+from .shared.ai_messages import aclose_pooled_anthropic_clients
+from .shared.ai_responses import aclose_pooled_openai_clients
 from .shared.net import (
     normalize_proxy_scheme,
     parse_proxy_url,
@@ -156,6 +158,8 @@ class TelegramBotApplication:
         await self.chat_history_backfill.stop()
         await self.modules.stop_all()
         await self.telegram.stop()
+        await aclose_pooled_openai_clients()
+        await aclose_pooled_anthropic_clients()
         self.service_state = "stopped"
         logger.info("Core service stopped")
 
@@ -205,11 +209,12 @@ class TelegramBotApplication:
         func = mapping[action]
         asyncio.run_coroutine_threadsafe(func(), self.loop)
 
-    async def _on_telegram_message(self, event: Any) -> None:
-        self.metrics.messages_seen += 1
+    async def _archive_telegram_event(self, event: Any) -> None:
+        if not self.chat_history.should_archive_event(event):
+            return
         try:
             await asyncio.to_thread(self.chat_history.record_event, event)
-        except Exception as exc:
+        except Exception:
             self.notifications.record_system_error(
                 source_id="chat_history",
                 source_name="群聊历史存储",
@@ -218,6 +223,13 @@ class TelegramBotApplication:
                 detail="本地群聊数据库写入失败，请检查磁盘空间与目录权限。",
             )
             logger.exception("Failed to archive monitored Telegram message text")
+
+    async def _on_telegram_message(self, event: Any) -> None:
+        self.metrics.messages_seen += 1
+        # 归档与模块分发并行启动，不让磁盘 I/O 拖慢自动抢红包等低延迟响应
+        archive_task: asyncio.Task[None] | None = None
+        if self.chat_history.should_archive_event(event):
+            archive_task = asyncio.create_task(self._archive_telegram_event(event))
         try:
             results = await self.modules.dispatch_message(event)
             active_results = [result for result in results if result.status != "ignored"]
@@ -243,7 +255,7 @@ class TelegramBotApplication:
                         result.module_id,
                         result.message or "模块处理消息失败",
                     )
-        except Exception as exc:
+        except Exception:
             self.metrics.failures += 1
             self.notifications.record_system_error(
                 source_id="dispatcher",
@@ -253,8 +265,11 @@ class TelegramBotApplication:
                 detail="消息分发过程中发生内部异常，部分群聊指令可能未能响应。",
             )
             logger.exception("Telegram message dispatch failed")
+        finally:
+            if archive_task is not None:
+                await archive_task
 
-    def status_snapshot(self) -> dict[str, Any]:
+    def status_snapshot(self, *, compact: bool = False) -> dict[str, Any]:
         metrics = self.metrics.snapshot()
         system = system_snapshot(self.project_root, metrics["uptime_seconds"])
         self._record_dashboard_sample(metrics, system)
@@ -270,8 +285,8 @@ class TelegramBotApplication:
             "chat_history_backfill": self.chat_history_backfill.status(),
             "metrics": metrics,
             "system": system,
-            "history": self.dashboard_history,
-            "modules": self.modules.cards(),
+            "history": [] if compact else self.dashboard_history,
+            "modules": self.modules.card_summaries() if compact else self.modules.cards(),
             "notifications": self.notifications.snapshot(),
             "update": self.update_checker.snapshot(),
             "logs": {

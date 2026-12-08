@@ -46,6 +46,17 @@ ASCII_WORD_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_+\-.]{1,24}")
 NUMBER_RE = re.compile(r"\d{2,}[a-zA-Z%]?")
 MENTION_TAG_RE = re.compile(r"[@#][\w_\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff-]+")
 URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_NON_WORD_CHAR_RE = re.compile(r"[^\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaffa-zA-Z0-9_+\-.]+")
+_SHORT_ASCII_RE = re.compile(r"[a-z]{1,2}", re.IGNORECASE)
+_ZERO_O_RE = re.compile(r"[o0]+", re.IGNORECASE)
+_PUNCT_ONLY_RE = re.compile(r"[._+\-]+")
+_SAFE_CHAT_ID_RE = re.compile(r"[^a-zA-Z0-9_-]+")
+_SPIRAL_OFFSETS: tuple[tuple[float, float], ...] = tuple(
+    (math.cos(tick * 0.38) * (5.2 * math.sqrt(tick)), math.sin(tick * 0.38) * (5.2 * math.sqrt(tick)))
+    for tick in range(3600)
+)
+_LAYOUT_PADDING = 4.0
+_LAYOUT_GRID_CELL = 48.0
 
 
 class WordCloudModule:
@@ -208,7 +219,7 @@ def collect_words(
     effective_stop_words = stop_words if stop_words is not None else _build_stop_words(config)
     cleaned = URL_RE.sub(" ", text)
     cleaned = MENTION_TAG_RE.sub(" ", cleaned)
-    cleaned = re.sub(r"[^\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaffa-zA-Z0-9_+\-.]+", " ", cleaned)
+    cleaned = _NON_WORD_CHAR_RE.sub(" ", cleaned)
 
     for match in ASCII_WORD_RE.finditer(cleaned):
         add_word(counts, match.group(0), config, 2, stop_words=effective_stop_words)
@@ -259,11 +270,11 @@ def is_useful_word(
         return False
     if word.isdigit():
         return False
-    if re.fullmatch(r"[a-z]{1,2}", word, re.IGNORECASE):
+    if _SHORT_ASCII_RE.fullmatch(word):
         return False
-    if re.fullmatch(r"[o0]+", word, re.IGNORECASE):
+    if _ZERO_O_RE.fullmatch(word):
         return False
-    if re.fullmatch(r"[._+\-]+", word):
+    if _PUNCT_ONLY_RE.fullmatch(word):
         return False
     return True
 
@@ -313,35 +324,106 @@ def layout_words(
     font_path: str | None,
 ) -> list[dict[str, Any]]:
     placed: list[dict[str, Any]] = []
-    center_x = width / 2
-    center_y = height / 2 - 28
+    # 4px 严格内部位图（零误报快速排斥）+ 空间网格精确检测 + 单调失败尺寸剪枝
+    step = 4
+    rows_n = (height // step) + 2
+    occ = [0] * rows_n
+    grid: dict[tuple[int, int], list[tuple[float, float, float, float]]] = {}
+    failed_sizes: list[tuple[float, float]] = []
+    cell = 64.0
+    pad = _LAYOUT_PADDING
+    center_x = width / 2.0
+    center_y = height / 2.0 - 28.0
+    max_x_bound = float(width - margin)
+    max_y_bound = float(height - 78)
+    min_bound = float(margin)
+    max_word_width = width - margin * 2
+    max_r2 = (width * 0.5) ** 2 + (height * 0.5) ** 2
+    spiral = [(dx, dy) for dx, dy in _SPIRAL_OFFSETS if dx * dx + dy * dy <= max_r2]
+
     for original in words:
-        item = dict(original)
+        word_text = str(original["word"])
+        base_size = int(original["size"])
         for attempt in range(4):
-            item["size"] = max(10, int(original["size"]) - attempt * 4)
-            font = load_font(font_path, int(item["size"]))
-            text_width, text_height = measure_text(draw, str(item["word"]), font)
-            item["width"] = text_width
-            item["height"] = text_height
-            if text_width > width - margin * 2:
+            size = max(10, base_size - attempt * 4)
+            font = load_font(font_path, size)
+            text_width, text_height = measure_text(draw, word_text, font)
+            if text_width > max_word_width:
                 continue
+            if any(text_width >= fw and text_height >= fh for fw, fh in failed_sizes):
+                continue
+            cx = center_x - text_width * 0.5
+            cy = center_y - text_height * 0.5
+            bw_cells = max(1, int((text_width + pad * 2) // step))
+            bh_cells = max(1, int((text_height + pad * 2) // step))
+            base_mask = (1 << bw_cells) - 1
             placed_item = False
-            for tick in range(3600):
-                angle = tick * 0.38
-                radius = 5.2 * math.sqrt(tick)
-                x = center_x + math.cos(angle) * radius - text_width / 2
-                y = center_y + math.sin(angle) * radius - text_height / 2
-                if x < margin or y < margin or x + text_width > width - margin or y + text_height > height - 78:
+            for dx, dy in spiral:
+                x = cx + dx
+                y = cy + dy
+                if x < min_bound or y < min_bound or x + text_width > max_x_bound or y + text_height > max_y_bound:
                     continue
+                ax1 = x - pad
+                ay1 = y - pad
+                ax2 = x + text_width + pad
+                ay2 = y + text_height + pad
+                mx = int(ax1) // step
+                my1 = int(ay1) // step
+                my2 = min(rows_n - 1, my1 + bh_cells - 1)
+                row_mask = base_mask << mx
+                if (occ[my1] & row_mask) or (occ[my2] & row_mask) or (occ[(my1 + my2) >> 1] & row_mask):
+                    continue
+                hit = False
+                for r in range(my1 + 1, my2):
+                    if occ[r] & row_mask:
+                        hit = True
+                        break
+                if hit:
+                    continue
+                gx1 = int(ax1 // cell)
+                gy1 = int(ay1 // cell)
+                gx2 = int(ax2 // cell)
+                gy2 = int(ay2 // cell)
+                for gx in range(gx1, gx2 + 1):
+                    for gy in range(gy1, gy2 + 1):
+                        bucket = grid.get((gx, gy))
+                        if not bucket:
+                            continue
+                        for bx1, by1, bx2, by2 in bucket:
+                            if ax1 < bx2 and ax2 > bx1 and ay1 < by2 and ay2 > by1:
+                                hit = True
+                                break
+                        if hit:
+                            break
+                    if hit:
+                        break
+                if hit:
+                    continue
+                box = (ax1, ay1, ax2, ay2)
+                for gx in range(gx1, gx2 + 1):
+                    for gy in range(gy1, gy2 + 1):
+                        grid.setdefault((gx, gy), []).append(box)
+                ix1 = math.ceil(ax1 / step)
+                ix2 = math.floor(ax2 / step)
+                iy1 = math.ceil(ay1 / step)
+                iy2 = math.floor(ay2 / step)
+                if ix2 > ix1 and iy2 > iy1:
+                    imask = ((1 << (ix2 - ix1)) - 1) << ix1
+                    for r in range(max(0, iy1), min(rows_n, iy2)):
+                        occ[r] |= imask
+                item = dict(original)
+                item["size"] = size
+                item["width"] = text_width
+                item["height"] = text_height
                 item["x"] = x
                 item["y"] = y
-                if overlaps(item, placed):
-                    continue
-                placed.append(dict(item))
+                placed.append(item)
                 placed_item = True
                 break
             if placed_item:
                 break
+            failed_sizes = [(fw, fh) for fw, fh in failed_sizes if not (fw >= text_width and fh >= text_height)]
+            failed_sizes.append((text_width, text_height))
     return placed
 
 
@@ -476,4 +558,4 @@ def _is_outgoing(event: Any) -> bool:
 
 
 def _safe_chat_id(chat_id: Any) -> str:
-    return re.sub(r"[^a-zA-Z0-9_-]+", "_", str(chat_id))
+    return _SAFE_CHAT_ID_RE.sub("_", str(chat_id))
