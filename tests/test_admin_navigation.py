@@ -579,6 +579,41 @@ def test_chat_history_query_admin_view_and_bindings() -> None:
         assert f'name="{field}"' in index_html
 
 
+def test_chat_summary_admin_view_and_bindings() -> None:
+    admin_static = ROOT / "telegram_bot" / "admin" / "static"
+    index_html = (admin_static / "index.html").read_text(encoding="utf-8")
+    app_js = (admin_static / "app.js").read_text(encoding="utf-8")
+    ui_studio_js = (admin_static / "ui_studio.js").read_text(encoding="utf-8")
+
+    assert 'chat_summary: "moduleChatSummary"' in app_js
+    assert 'moduleChatSummary: "chat_summary"' in app_js
+    assert 'moduleChatSummary: ["群聊分析"' in app_js
+    assert 'data-view="moduleChatSummary"' in index_html
+    assert 'id="moduleChatSummary"' in index_html
+    assert 'data-icon="chat_summary"' in index_html
+    assert 'id="chatSummarySettingsForm"' in index_html
+    assert 'id="saveChatSummaryConfig"' in index_html
+    assert "fillChatSummarySettings" in app_js
+    assert "collectChatSummarySettings" in app_js
+    assert "saveChatSummaryConfig" in app_js
+    assert 'id: "moduleChatSummary"' in ui_studio_js
+    assert 'if (viewId === "moduleChatSummary")' in ui_studio_js
+    for field in (
+        "command_prefixes",
+        "default_limit",
+        "min_limit",
+        "max_limit",
+        "min_required_messages",
+        "delete_command",
+        "model",
+        "timeout_seconds",
+        "max_tokens",
+        "system_prompt",
+    ):
+        assert f'name="{field}"' in index_html
+
+
+
 
 
 

@@ -67,6 +67,7 @@
     { id: "moduleSendRedPacket", label: "发红包", icon: "send_red_packet", category: "互动与红包", moduleId: "send_red_packet" },
     { id: "moduleChatGames", label: "聊天小游戏", icon: "chat_games", category: "互动与红包", moduleId: "chat_games" },
     { id: "moduleAiReply", label: "AI 自动回复", icon: "ai_reply", category: "AI 能力", moduleId: "ai_reply" },
+    { id: "moduleChatSummary", label: "群聊分析", icon: "chat_summary", category: "AI 能力", moduleId: "chat_summary" },
     { id: "moduleUserProfile", label: "群友画像", icon: "user_profile", category: "AI 能力", moduleId: "user_profile" },
     { id: "moduleAiImage", label: "AI 生图", icon: "ai_image", category: "AI 能力", moduleId: "ai_image" },
     { id: "moduleAiDecrypt", label: "AI 解密", icon: "ai_decrypt", category: "AI 能力", moduleId: "ai_decrypt" },
@@ -92,7 +93,7 @@
     return [
       { id: "g_overview", title: "仪表盘", items: ["dashboard", "modules"] },
       { id: "g_interactive", title: "互动与红包", items: ["moduleRedPacket", "moduleSendRedPacket", "moduleChatGames"] },
-      { id: "g_ai", title: "AI 能力", items: ["moduleAiReply", "moduleUserProfile", "moduleAiImage", "moduleAiDecrypt"] },
+      { id: "g_ai", title: "AI 能力", items: ["moduleAiReply", "moduleChatSummary", "moduleUserProfile", "moduleAiImage", "moduleAiDecrypt"] },
       { id: "g_media", title: "媒体与效率", items: ["moduleGif", "moduleWordCloud", "moduleQuote", "moduleCheckin", "moduleAutoForward", "moduleGroupModeration", "moduleChatHistoryQuery"] },
       { id: "g_sync", title: "同步与导入", items: ["moduleMagnetImport", "moduleRexWidgetSync", "moduleNonoAvatarSync"] },
       { id: "g_system", title: "设置中心", items: ["sidebarArrange", "settings", "aiServices", "aiUsage"] },
@@ -2323,6 +2324,53 @@
         </div>
       `;
       bindSummaryHubClicks(host, allModalCards, viewId);
+      return;
+    }
+
+    if (viewId === "moduleChatSummary") {
+      const form = document.getElementById("chatSummarySettingsForm");
+      if (!form) return;
+      const sections = Array.from(form.querySelectorAll(":scope > .section-card"));
+      sections.forEach((s) => s.classList.add("modal-card-source"));
+      const host = ensureSummaryHost(form, sections[0], "moduleChatSummary");
+      const cmds = firstLines(formVal("chatSummarySettingsForm", "command_prefixes"), 4);
+      const delCmd = Boolean(formVal("chatSummarySettingsForm", "delete_command"));
+      const modelOverride = String(formVal("chatSummarySettingsForm", "model") || "").trim();
+      const sysPrompt = formVal("chatSummarySettingsForm", "system_prompt");
+
+      host.innerHTML = `
+        <div class="summary-hub-group">
+          <div class="summary-hub-label"><span>群聊分析配置</span><small class="hint">点击卡片编辑抓取范围、触发命令、独立模型与提示词</small></div>
+          <div class="summary-card-grid">
+            ${makeSummaryCardHtml({
+              icon: "chat_summary",
+              title: "抓取范围与触发指令",
+              desc: "配置触发命令、默认与最大分析条数，支持条数、时间窗与引用起点。",
+              pillText: `默认 ${formVal("chatSummarySettingsForm", "default_limit") || 200} 条`,
+              pillKind: "ok",
+              chips: [
+                ...cmds.slice(0, 3),
+                `上限 ${formVal("chatSummarySettingsForm", "max_limit") || 2000} 条`,
+                delCmd ? "删指令发新消息" : "保留原指令",
+              ],
+              sectionIdx: 0,
+            })}
+            ${makeSummaryCardHtml({
+              icon: "spark",
+              title: "模型与分析提示词",
+              desc: sysPrompt ? clipText(sysPrompt, 68) : "复用 AI 回复接口，对群聊内容进行结构化分析",
+              pillText: modelOverride || "跟随默认模型",
+              pillKind: "accent",
+              chips: [
+                `超时 ${formVal("chatSummarySettingsForm", "timeout_seconds") || 180}s`,
+                `Tokens ${formVal("chatSummarySettingsForm", "max_tokens") || 4000}`,
+              ],
+              sectionIdx: 1,
+            })}
+          </div>
+        </div>
+      `;
+      bindSummaryHubClicks(host, sections, viewId);
       return;
     }
 

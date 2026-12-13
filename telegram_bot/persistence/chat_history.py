@@ -950,6 +950,117 @@ class ChatHistoryStore:
         messages.reverse()
         return messages
 
+    def get_chat_messages_range(
+        self,
+        chat_id: Any,
+        *,
+        min_message_id: int | None = None,
+        max_message_id: int | None = None,
+        since_ts: float | None = None,
+        limit: int = 200,
+    ) -> list[StoredChatMessage]:
+        """Return chat messages in chronological order using the (chat_id, message_id) PK index."""
+        if not self.config.enabled or not self.path.exists():
+            return []
+        numeric_chat_id = _as_int(chat_id)
+        if numeric_chat_id is None:
+            return []
+        bounded_limit = max(1, min(int(limit or 200), 10000))
+        min_id = _as_int(min_message_id) if min_message_id is not None else None
+        max_id = _as_int(max_message_id) if max_message_id is not None else None
+
+        clauses = ["chat_id = ?"]
+        params: list[Any] = [numeric_chat_id]
+        if min_id is not None:
+            clauses.append("message_id >= ?")
+            params.append(min_id)
+        if max_id is not None:
+            clauses.append("message_id < ?")
+            params.append(max_id)
+
+        where_sql = " AND ".join(clauses)
+        # 指定起点消息时顺序往后取；否则倒序取最近 limit 条再翻转为正序，全程命中主键索引
+        ascending = min_id is not None
+        order_sql = "ORDER BY message_id ASC" if ascending else "ORDER BY message_id DESC"
+        params.append(bounded_limit)
+
+        with self._read_lock:
+            if self._closed:
+                return []
+            rows = self._connect_read().execute(
+                f"""
+                SELECT
+                    chat_id,
+                    message_id,
+                    sender_id,
+                    sent_at,
+                    edited_at,
+                    text,
+                    is_outgoing,
+                    reply_to_message_id
+                FROM chat_messages
+                WHERE {where_sql}
+                {order_sql}
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+
+        messages: list[StoredChatMessage] = []
+        for row in rows:
+            sent_ts = float(row[3]) if row[3] is not None else None
+            if since_ts is not None and sent_ts is not None and sent_ts < since_ts:
+                continue
+            messages.append(
+                StoredChatMessage(
+                    chat_id=int(row[0]),
+                    message_id=int(row[1]),
+                    sender_id=int(row[2]) if row[2] is not None else None,
+                    sent_at=_from_timestamp(row[3]),
+                    edited_at=_from_timestamp(row[4]),
+                    text=str(row[5]),
+                    is_outgoing=bool(row[6]),
+                    reply_to_message_id=int(row[7]) if row[7] is not None else None,
+                )
+            )
+        if not ascending:
+            messages.reverse()
+        return messages
+
+    def get_sender_profiles(self, sender_ids: list[Any]) -> dict[int, tuple[str, str]]:
+        """Batch lookup cached (username, display_name) pairs for sender IDs."""
+        if not self.config.enabled or not self.path.exists():
+            return {}
+        unique_ids = list(
+            dict.fromkeys(
+                parsed
+                for value in sender_ids
+                if (parsed := _as_int(value)) is not None
+            )
+        )
+        if not unique_ids:
+            return {}
+        result: dict[int, tuple[str, str]] = {}
+        with self._read_lock:
+            if self._closed:
+                return {}
+            connection = self._connect_read()
+            batch_size = 500
+            for start in range(0, len(unique_ids), batch_size):
+                batch = unique_ids[start : start + batch_size]
+                placeholders = ",".join("?" for _ in batch)
+                rows = connection.execute(
+                    f"""
+                    SELECT sender_id, username, display_name
+                    FROM chat_sender_profiles
+                    WHERE sender_id IN ({placeholders})
+                    """,
+                    tuple(batch),
+                ).fetchall()
+                for row in rows:
+                    result[int(row[0])] = (str(row[1] or ""), str(row[2] or ""))
+        return result
+
     def get_messages_by_ids(
         self,
         chat_id: Any,

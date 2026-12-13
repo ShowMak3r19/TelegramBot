@@ -77,6 +77,8 @@ const BADGE_ICONS = {
     '<rect class="ico-soft" x="3.2" y="6.8" width="17.6" height="10.8" rx="5.2"/><path class="ico-line" d="M8.5 10.2v4M6.5 12.2h4"/><circle class="ico-solid" cx="15.2" cy="11.1" r="1.3"/><circle class="ico-solid" cx="17.5" cy="13.4" r="1.3"/>',
   ai_reply:
     '<path class="ico-soft" d="M5.6 4.8h12.8A2.6 2.6 0 0 1 21 7.4v8a2.6 2.6 0 0 1-2.6 2.6H10l-4.1 2.7a.6.6 0 0 1-.95-.48V18A2.6 2.6 0 0 1 3 15.4v-8a2.6 2.6 0 0 1 2.6-2.6z"/><path class="ico-solid" d="M12 7.4c.3 2.5 1.5 3.7 4 4-2.5.3-3.7 1.5-4 4-.3-2.5-1.5-3.7-4-4 2.5-.3 3.7-1.5 4-4z"/>',
+  chat_summary:
+    '<rect class="ico-soft" x="3.5" y="4" width="13.8" height="16" rx="3"/><path class="ico-line" d="M6.8 8.5h7.2M6.8 12h7.2M6.8 15.5h4.4"/><path class="ico-solid" d="M17.8 11.4c.28 2.15 1.28 3.15 3.4 3.4-2.12.25-3.12 1.25-3.4 3.4-.28-2.15-1.28-3.15-3.4-3.4 2.12-.25 3.12-1.25 3.4-3.4z"/>',
   user_profile:
     '<circle class="ico-solid" cx="10.4" cy="8.2" r="3.4"/><path class="ico-soft" d="M4.1 19.6c.7-3.4 3.1-5.4 6.3-5.4s5.6 2 6.3 5.4a1.2 1.2 0 0 1-1.18 1.4H5.28a1.2 1.2 0 0 1-1.18-1.4z"/><path class="ico-solid" d="M18.2 4.2c.22 1.6.98 2.38 2.6 2.6-1.62.22-2.38.98-2.6 2.6-.22-1.62-.98-2.38-2.6-2.6 1.62-.22 2.38-.98 2.6-2.6z"/>',
   ai_image:
@@ -152,6 +154,7 @@ const MODULE_CATEGORY_KEYS = {
   send_red_packet: "interactive",
   chat_games: "interactive",
   ai_reply: "ai",
+  chat_summary: "ai",
   user_profile: "ai",
   ai_image: "ai",
   ai_decrypt: "ai",
@@ -180,6 +183,7 @@ const viewIconMap = {
   moduleRedPacket: "red_packet",
   moduleSendRedPacket: "send_red_packet",
   moduleAiReply: "ai_reply",
+  moduleChatSummary: "chat_summary",
   moduleUserProfile: "user_profile",
   moduleAiImage: "ai_image",
   moduleAiDecrypt: "ai_decrypt",
@@ -210,6 +214,7 @@ const titles = {
   moduleRedPacket: ["自动抢红包", "红包/抽奖模板 · 动态口令识别"],
   moduleSendRedPacket: ["发红包", "拼手气红包 · 预随机金额分配"],
   moduleAiReply: ["AI 自动回复", "群聊回复 · 触发词和模型参数"],
+  moduleChatSummary: ["群聊分析", "大上下文总结 · 话题梳理 · 按问题深挖"],
   moduleUserProfile: ["群友画像", "发言样本 · 人设速写 · 原消息论据"],
   moduleAiImage: ["AI 生图", "作图命令 · 尺寸比例和发送策略"],
   moduleAiDecrypt: ["AI 解密", "红包解密游戏 · 视觉识别和答案发送"],
@@ -235,6 +240,7 @@ const moduleViewMap = {
   red_packet: "moduleRedPacket",
   send_red_packet: "moduleSendRedPacket",
   ai_reply: "moduleAiReply",
+  chat_summary: "moduleChatSummary",
   user_profile: "moduleUserProfile",
   ai_image: "moduleAiImage",
   ai_decrypt: "moduleAiDecrypt",
@@ -381,6 +387,7 @@ bindSaveButton("saveTelegramAccountBtn", saveTelegramAccountSettings, "Telegram 
 bindSaveButton("saveProxyConfigBtn", saveProxySettings, "网络代理配置已保存");
 bindSaveButton("saveAiServicesConfig", saveAiServicesConfig, "AI 服务配置已保存");
 bindSaveButton("saveAiReplyConfig", saveAiReplyConfig, "AI 自动回复配置已保存");
+bindSaveButton("saveChatSummaryConfig", saveChatSummaryConfig, "群聊分析配置已保存");
 bindSaveButton("saveUserProfileConfig", saveUserProfileConfig, "群友画像配置已保存");
 bindSaveButton("saveAiImageConfig", saveAiImageConfig, "AI 生图配置已保存");
 bindSaveButton("saveAiDecryptConfig", saveAiDecryptConfig, "AI 解密配置已保存");
@@ -545,6 +552,7 @@ function moduleIconKey(moduleId) {
     red_packet: "red_packet",
     send_red_packet: "send_red_packet",
     ai_reply: "ai_reply",
+    chat_summary: "chat_summary",
     user_profile: "user_profile",
     ai_image: "ai_image",
     ai_decrypt: "ai_decrypt",
@@ -588,6 +596,10 @@ function prepareView(viewId) {
   }
   if (viewId === "moduleAiReply" || viewId === "moduleAiImage" || viewId === "aiServices") {
     void refreshAi();
+  }
+  if (viewId === "moduleChatSummary") {
+    const module = findModule("chat_summary");
+    if (module) fillChatSummarySettings(module);
   }
   if (viewId === "moduleUserProfile") {
     const module = findModule("user_profile");
@@ -802,7 +814,7 @@ function renderDashboardKpis(data) {
     window.uiStudio?.onSettingsUpdated?.(tg.monitored_groups || []);
   }
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.6.1";
+    const versionText = project.version ? `v${project.version}` : "v1.7.0";
     const versionTextEl = document.getElementById("topbarVersionText");
     if (versionTextEl) {
       versionTextEl.textContent = versionText;
@@ -1005,6 +1017,9 @@ async function toggleModuleEnabled(moduleId, enabled) {
   }
   if (moduleId === "ai_reply" || moduleId === "ai_image") {
     await refreshAi();
+  }
+  if (moduleId === "chat_summary" && document.getElementById("moduleChatSummary").classList.contains("active")) {
+    fillChatSummarySettings(result.module, enabled ? "模块已启用并实时生效" : "模块已禁用并实时生效");
   }
   if (moduleId === "user_profile" && document.getElementById("moduleUserProfile").classList.contains("active")) {
     fillUserProfileSettings(result.module, enabled ? "模块已启用并实时生效" : "模块已禁用并实时生效");
@@ -1712,6 +1727,56 @@ async function saveGifConfig() {
   if (index >= 0) state.modules[index] = result.module;
   document.getElementById("gifSaveState").textContent = result.ok ? "已保存，后续 GIF 截取会使用新配置。" : "保存失败";
   fillGifSettings(result.module.config || {});
+  await refreshModules();
+  return result;
+}
+
+function fillChatSummarySettings(module, notice = "") {
+  const config = module.config || {};
+  const form = document.getElementById("chatSummarySettingsForm");
+  if (!form) return;
+  setFormLines(form, "command_prefixes", config.command_prefixes || ["/sum", "/zj", "总结", "分析"]);
+  setFormValue(form, "default_limit", config.default_limit ?? 200);
+  setFormValue(form, "min_limit", config.min_limit ?? 10);
+  setFormValue(form, "max_limit", config.max_limit ?? 2000);
+  setFormValue(form, "min_required_messages", config.min_required_messages ?? 3);
+  form.elements.delete_command.checked = config.delete_command !== false;
+  setFormValue(form, "model", config.model || "");
+  setFormValue(form, "timeout_seconds", config.timeout_seconds ?? 180);
+  setFormValue(form, "max_tokens", config.max_tokens ?? 4000);
+  setFormValue(form, "system_prompt", config.system_prompt || "");
+  const stateTag = document.getElementById("chatSummaryModuleState");
+  if (stateTag) {
+    stateTag.textContent = module.enabled ? "模块已启用" : "模块未启用";
+    stateTag.className = `tag ${module.enabled ? "enabled" : "disabled"}`;
+  }
+  const saveState = document.getElementById("chatSummarySaveState");
+  if (saveState) {
+    saveState.textContent = notice || "保存后新的群聊分析指令会实时生效。";
+  }
+}
+
+function collectChatSummarySettings() {
+  const form = document.getElementById("chatSummarySettingsForm");
+  return {
+    command_prefixes: splitLines(form.elements.command_prefixes.value),
+    default_limit: Number(form.elements.default_limit.value || 200),
+    min_limit: Number(form.elements.min_limit.value || 10),
+    max_limit: Number(form.elements.max_limit.value || 2000),
+    min_required_messages: Number(form.elements.min_required_messages.value || 3),
+    delete_command: Boolean(form.elements.delete_command.checked),
+    model: form.elements.model.value.trim(),
+    timeout_seconds: Number(form.elements.timeout_seconds.value || 180),
+    max_tokens: Number(form.elements.max_tokens.value || 4000),
+    system_prompt: form.elements.system_prompt.value.trim(),
+  };
+}
+
+async function saveChatSummaryConfig() {
+  const result = await putJson("/api/modules/chat_summary", { config: collectChatSummarySettings() });
+  const index = state.modules.findIndex((module) => module.id === "chat_summary");
+  if (index >= 0) state.modules[index] = result.module;
+  fillChatSummarySettings(result.module, result.ok ? "已保存，后续群聊分析会使用新配置。" : "保存失败");
   await refreshModules();
   return result;
 }
@@ -3740,7 +3805,7 @@ function renderTopbarVersionUpdateIndicator() {
 
   const project = state.status?.project || {};
   const update = state.imageUpdate || changelogState.data?.update || null;
-  const versionText = project.version ? `v${project.version}` : "v1.6.1";
+  const versionText = project.version ? `v${project.version}` : "v1.7.0";
   const hasUpdate = Boolean(update?.update_available && update?.latest_tag);
 
   topbarVersion.classList.toggle("has-update", hasUpdate);
@@ -3941,9 +4006,9 @@ function renderChangelogDialog() {
 
   const data = changelogState.data;
   const update = state.imageUpdate || data?.update || null;
-  const fallbackVersion = String(state.status?.project?.version || "1.6.1").replace(/^v/i, "");
+  const fallbackVersion = String(state.status?.project?.version || "1.7.0").replace(/^v/i, "");
   const currentVersion = String(data?.current_version || fallbackVersion).replace(/^v/i, "");
-  const currentTag = currentVersion ? `v${currentVersion}` : "v1.6.1";
+  const currentTag = currentVersion ? `v${currentVersion}` : "v1.7.0";
   if (badgeEl) badgeEl.textContent = `当前 ${currentTag}`;
   if (subtitleEl && data?.intro) subtitleEl.textContent = data.intro;
   if (refreshBtn) {

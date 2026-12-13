@@ -52,6 +52,7 @@ _MODULE_CONFIG_ATTRS: dict[str, str] = {
     "chat_history_query": "chat_history_query",
     "word_cloud": "word_cloud",
     "user_profile": "user_profile",
+    "chat_summary": "chat_summary",
     "quote": "quote",
     "chat_games": "chat_games",
     "magnet_import": "magnet_import",
@@ -918,6 +919,8 @@ class TelegramBotApplication:
                 self.config.word_cloud = module.config
             if module_id == "user_profile" and hasattr(module, "config"):
                 self.config.user_profile = module.config
+            if module_id == "chat_summary" and hasattr(module, "config"):
+                self.config.chat_summary = module.config
             if module_id == "quote" and hasattr(module, "config"):
                 self.config.quote = module.config
             if module_id == "chat_games" and hasattr(module, "config"):

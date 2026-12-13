@@ -16,6 +16,7 @@ from .auto_forward import AutoForwardModule
 from .base import FeatureModule, ModuleCard
 from .chat_games import ChatGamesModule
 from .chat_history_query import ChatHistoryQueryModule
+from .chat_summary import ChatSummaryModule
 from .checkin import CheckinModule
 from .gif import GifModule
 from .group_moderation import GroupModerationModule
@@ -178,6 +179,22 @@ def create_default_registry(
             ),
             config.ai,
             project_root,
+        )
+    )
+    registry.register(
+        ChatSummaryModule(
+            ModuleCard(
+                id="chat_summary",
+                name="群聊分析",
+                description="基于大量群聊上下文进行话题总结与自定义问题分析，支持按条数、时间窗或引用起点抓取。",
+                category="ai",
+                enabled=config.modules.chat_summary,
+                config=asdict(config.chat_summary),
+            ),
+            config.chat_summary,
+            config.ai,
+            project_root,
+            chat_history,
         )
     )
     registry.register(

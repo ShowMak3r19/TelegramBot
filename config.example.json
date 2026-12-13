@@ -1,6 +1,6 @@
 {
   "project_name": "Telebot",
-  "version": "1.6.1",
+  "version": "1.7.0",
   "admin": {
     "host": "127.0.0.1",
     "port": 8088,
@@ -51,6 +51,7 @@
     "red_packet": false,
     "send_red_packet": false,
     "ai_reply": false,
+    "chat_summary": false,
     "ai_image": false,
     "ai_decrypt": false,
     "gif": false,
@@ -255,6 +256,23 @@
     "max_tokens": 4000,
     "delete_command": false,
     "style_prompt": "像熟悉群聊黑话的损友一样写：毒舌、有梗、敢吐槽，允许适度夸张、反差和好笑的外号，少说四平八稳的套话。每个笑点仍要能在样本中找到依据；可以损，但不要恶意羞辱、攻击外貌，也不要触碰敏感属性或把娱乐性观察写成事实诊断。"
+  },
+  "chat_summary": {
+    "command_prefixes": [
+      "/sum",
+      "/zj",
+      "总结",
+      "分析"
+    ],
+    "default_limit": 200,
+    "min_limit": 10,
+    "max_limit": 2000,
+    "min_required_messages": 3,
+    "delete_command": true,
+    "model": "",
+    "timeout_seconds": 180.0,
+    "max_tokens": 4000,
+    "system_prompt": "你是专业的 Telegram 群聊分析助手，擅长从大量多人聊天记录中梳理脉络、归纳话题与分歧，并针对用户的具体问题给出清晰、客观、有理有据的回答。请严格依据聊天记录作答，准确区分发言人与回复关系，不编造记录里不存在的事实；若记录中未涉及相关内容请直接说明。默认使用简体中文，层次清晰、重点突出。"
   },
   "quote": {
     "command_prefixes": [

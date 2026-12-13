@@ -93,6 +93,7 @@ class ModuleSwitchConfig:
     red_packet: bool = False
     send_red_packet: bool = False
     ai_reply: bool = False
+    chat_summary: bool = False
     ai_image: bool = False
     ai_decrypt: bool = False
     gif: bool = False
@@ -388,6 +389,25 @@ class UserProfileConfig:
 
 
 @dataclass
+class ChatSummaryConfig:
+    command_prefixes: list[str] = field(default_factory=lambda: ["/sum", "/zj", "总结", "分析"])
+    default_limit: int = 200
+    min_limit: int = 10
+    max_limit: int = 2000
+    min_required_messages: int = 3
+    delete_command: bool = True
+    model: str = ""
+    timeout_seconds: float = 180.0
+    max_tokens: int = 4000
+    system_prompt: str = (
+        "你是专业的 Telegram 群聊分析助手，擅长从大量多人聊天记录中梳理脉络、归纳话题与分歧，"
+        "并针对用户的具体问题给出清晰、客观、有理有据的回答。"
+        "请严格依据聊天记录作答，准确区分发言人与回复关系，不编造记录里不存在的事实；"
+        "若记录中未涉及相关内容请直接说明。默认使用简体中文，层次清晰、重点突出。"
+    )
+
+
+@dataclass
 class QuoteConfig:
     command_prefixes: list[str] = field(default_factory=lambda: ["/q", "语录"])
     api_url: str = "https://quote-api-enhanced.zhetengsha.eu.org/generate.webp"
@@ -576,6 +596,7 @@ class AppConfig:
     chat_history_query: ChatHistoryQueryConfig = field(default_factory=ChatHistoryQueryConfig)
     word_cloud: WordCloudConfig = field(default_factory=WordCloudConfig)
     user_profile: UserProfileConfig = field(default_factory=UserProfileConfig)
+    chat_summary: ChatSummaryConfig = field(default_factory=ChatSummaryConfig)
     quote: QuoteConfig = field(default_factory=QuoteConfig)
     chat_games: ChatGamesConfig = field(default_factory=ChatGamesConfig)
     magnet_import: MagnetImportConfig = field(default_factory=MagnetImportConfig)
@@ -650,6 +671,7 @@ class AppConfig:
             chat_history_query=chat_history_query_config_from_dict(data.get("chat_history_query", {})),
             word_cloud=_word_cloud_config_from_dict(data.get("word_cloud", {})),
             user_profile=user_profile_config_from_dict(data.get("user_profile", {})),
+            chat_summary=chat_summary_config_from_dict(data.get("chat_summary", {})),
             quote=_quote_config_from_dict(data.get("quote", {})),
             chat_games=_chat_games_config_from_dict(data.get("chat_games", {})),
             magnet_import=magnet_import_config_from_dict(data.get("magnet_import", {})),
@@ -1185,6 +1207,30 @@ def user_profile_config_from_dict(data: Any) -> UserProfileConfig:
         max_tokens=max(512, min(int(data.get("max_tokens") or defaults.max_tokens), 12000)),
         delete_command=bool(data.get("delete_command", defaults.delete_command)),
         style_prompt=str(data.get("style_prompt") or defaults.style_prompt).strip() or defaults.style_prompt,
+    )
+
+
+def chat_summary_config_from_dict(data: Any) -> ChatSummaryConfig:
+    defaults = ChatSummaryConfig()
+    if not isinstance(data, dict):
+        return defaults
+    max_limit = _clamped_int(data.get("max_limit"), defaults.max_limit, 10, 5000)
+    min_limit = _clamped_int(data.get("min_limit"), defaults.min_limit, 3, max_limit)
+    default_limit = _clamped_int(data.get("default_limit"), defaults.default_limit, min_limit, max_limit)
+    min_required = _clamped_int(data.get("min_required_messages"), defaults.min_required_messages, 1, default_limit)
+    raw_timeout = _float_or_default(data.get("timeout_seconds"), defaults.timeout_seconds)
+    timeout_seconds = max(5.0, min(raw_timeout, 600.0)) if raw_timeout == raw_timeout else defaults.timeout_seconds
+    return ChatSummaryConfig(
+        command_prefixes=_list_or_default(data.get("command_prefixes"), defaults.command_prefixes),
+        default_limit=default_limit,
+        min_limit=min_limit,
+        max_limit=max_limit,
+        min_required_messages=min_required,
+        delete_command=bool(data.get("delete_command", defaults.delete_command)),
+        model=str(data.get("model") or "").strip(),
+        timeout_seconds=timeout_seconds,
+        max_tokens=_clamped_int(data.get("max_tokens"), defaults.max_tokens, 512, 32000),
+        system_prompt=str(data.get("system_prompt") or defaults.system_prompt).strip() or defaults.system_prompt,
     )
 
 

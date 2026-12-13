@@ -91,8 +91,8 @@
                 <span id="sidebarTgDot" class="pulse-dot" aria-hidden="true"></span>
                 <span id="sidebarTgState">连接中</span>
               </button>
-              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.6.1，点击查看更新日志" aria-haspopup="dialog">
-                <span id="topbarVersionText">v1.6.1</span>
+              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.7.0，点击查看更新日志" aria-haspopup="dialog">
+                <span id="topbarVersionText">v1.7.0</span>
                 <span id="topbarVersionBadge" class="version-update-badge hidden" aria-hidden="true">新</span>
               </button>
               <div class="service-cluster">
@@ -167,6 +167,9 @@
               <div class="nav-section-title">AI 能力</div>
               <button class="nav-item" data-view="moduleAiReply" data-module-nav="ai_reply" data-tooltip="AI 自动回复">
                 <span class="nav-ico" data-icon="ai_reply"></span><span class="nav-label">AI 自动回复</span><span class="nav-dot" aria-hidden="true"></span>
+              </button>
+              <button class="nav-item" data-view="moduleChatSummary" data-module-nav="chat_summary" data-tooltip="群聊分析">
+                <span class="nav-ico" data-icon="chat_summary"></span><span class="nav-label">群聊分析</span><span class="nav-dot" aria-hidden="true"></span>
               </button>
               <button class="nav-item" data-view="moduleUserProfile" data-module-nav="user_profile" data-tooltip="群友画像">
                 <span class="nav-ico" data-icon="user_profile"></span><span class="nav-label">群友画像</span><span class="nav-dot" aria-hidden="true"></span>
@@ -542,6 +545,103 @@
               </section>
             </aside>
           </form>
+        </section>
+
+        <!-- ==================== MODULE: CHAT SUMMARY ==================== -->
+        <section id="moduleChatSummary" class="view" data-module-view="chat_summary" data-save-btn="saveChatSummaryConfig">
+          <div class="module-banner">
+            <div class="module-banner-meta">
+              <label class="switch module-inline-switch" title="启用或禁用群聊分析">
+                <input type="checkbox" data-module-toggle="chat_summary" aria-label="群聊分析总开关" />
+                <span></span>
+              </label>
+              <div class="banner-tags red-packet-summary">
+                <span id="chatSummaryModuleState" class="tag">模块状态</span>
+                <span class="tag">大上下文分析</span>
+                <span class="tag">总结 / 提问</span>
+                <span class="tag">可独立指定模型</span>
+              </div>
+            </div>
+            <div class="module-actions">
+              <button type="button" class="ghost-btn" data-jump-view="aiServices">AI 服务连接</button>
+              <button id="saveChatSummaryConfig" class="primary" type="button">保存分析配置</button>
+            </div>
+          </div>
+
+          <div class="profile-process" aria-label="群聊分析执行流程">
+            <div class="step-card"><span class="step-num">01</span><div><strong>划定范围</strong><small>条数、时间窗或引用起点</small></div></div>
+            <div class="step-card"><span class="step-num">02</span><div><strong>汇集上下文</strong><small>本地归档优先并补齐引用</small></div></div>
+            <div class="step-card"><span class="step-num">03</span><div><strong>深度分析</strong><small>长文本自动分段提炼汇总</small></div></div>
+            <div class="step-card"><span class="step-num">04</span><div><strong>折叠呈现</strong><small>删原指令后发新消息防刷屏</small></div></div>
+          </div>
+
+          <div class="workspace-layout">
+            <div class="workspace-main">
+              <form id="chatSummarySettingsForm" class="section-stack">
+                <section class="section-card">
+                  <div class="section-head">
+                    <div>
+                      <h3>抓取范围与触发指令</h3>
+                      <p class="hint">设定群聊分析的触发命令前缀、默认及上限读取条数与原指令清理策略。</p>
+                    </div>
+                  </div>
+                  <div class="setting-form form-grid cols-3">
+                    <label class="field span-all"><span>触发命令（每行一个）</span><textarea name="command_prefixes" rows="3" class="mono-input" placeholder="/sum&#10;/zj&#10;总结&#10;分析"></textarea></label>
+                    <label class="field"><span>默认分析条数</span><input name="default_limit" type="number" min="3" max="5000" step="10" /></label>
+                    <label class="field"><span>最小分析条数</span><input name="min_limit" type="number" min="3" max="5000" step="1" /></label>
+                    <label class="field"><span>最大分析条数</span><input name="max_limit" type="number" min="10" max="5000" step="50" /></label>
+                    <label class="field"><span>最少有效消息数</span><input name="min_required_messages" type="number" min="1" max="1000" step="1" /></label>
+                    <label class="field check-field span-2">
+                      <input name="delete_command" type="checkbox" />
+                      <span>执行后删除原触发指令并在群内发送新消息</span>
+                    </label>
+                  </div>
+                </section>
+
+                <section class="section-card">
+                  <div class="section-head">
+                    <div>
+                      <h3>模型与分析提示词</h3>
+                      <p class="hint">复用「AI 服务配置」中的回复接口与密钥；填写独立模型名可为长上下文分析单独指定模型。</p>
+                    </div>
+                  </div>
+                  <div class="setting-form form-grid cols-3">
+                    <label class="field span-all">
+                      <span>独立模型覆写（留空则跟随默认 AI 回复模型）</span>
+                      <input name="model" type="text" class="mono-input" placeholder="留空默认跟随 AI 回复模型，例如 gemini-2.5-pro / gpt-5.4" />
+                    </label>
+                    <label class="field"><span>AI 超时秒数</span><input name="timeout_seconds" type="number" min="5" max="600" step="1" /></label>
+                    <label class="field"><span>最大输出 Tokens</span><input name="max_tokens" type="number" min="512" max="32000" step="128" /></label>
+                    <label class="field span-all">
+                      <span>系统分析提示词</span>
+                      <textarea name="system_prompt" rows="4" placeholder="指导模型如何整理群聊脉络、归纳观点与回答问题……"></textarea>
+                    </label>
+                  </div>
+                </section>
+              </form>
+              <div class="ai-save-panel inline-save">
+                <span id="chatSummarySaveState" class="hint">保存后新的群聊分析指令会实时生效。</span>
+              </div>
+            </div>
+
+            <aside class="workspace-aside">
+              <section class="aside-card">
+                <h4>常用命令</h4>
+                <div class="gif-help command-chips">
+                  <span class="tag copy-cmd" data-copy="/sum">总结默认条数：/sum</span>
+                  <span class="tag copy-cmd" data-copy="/sum 500">总结最近 500 条：/sum 500</span>
+                  <span class="tag copy-cmd" data-copy="/sum 2h">总结近 2 小时：/sum 2h</span>
+                  <span class="tag copy-cmd" data-copy="/sum today">总结今天聊天：/sum today</span>
+                  <span class="tag copy-cmd" data-copy="/sum 刚才大家聊的分歧是什么？">按问题分析：/sum 问题</span>
+                  <span class="tag copy-cmd" data-copy="/sum 300 总结关于这个话题的观点">范围 + 问题：/sum 300 问题</span>
+                </div>
+              </section>
+              <section class="aside-card">
+                <h4>使用提示</h4>
+                <p class="hint">仅在群聊中由本账号发出时触发，中文前缀后需带空格或单独发送以避免误触。回复某条消息后发送 <code>/sum</code> 或 <code>/sum 问题</code>，会自动从被回复消息开始抓取到当前最新记录进行分析。</p>
+              </section>
+            </aside>
+          </div>
         </section>
 
         <!-- ==================== MODULE: USER PROFILE ==================== -->
@@ -2706,7 +2806,7 @@
             <div>
               <div class="changelog-head-row">
                 <h2 id="changelogDialogTitle">版本更新日志</h2>
-                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.6.1</span>
+                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.7.0</span>
                 <span id="changelogUpdateHeaderBadge" class="changelog-update-pill hidden"></span>
               </div>
               <p id="changelogDialogSubtitle">记录 Telebot 各版本的功能更新、问题修复与架构演进</p>

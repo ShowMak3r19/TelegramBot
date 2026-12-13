@@ -21,6 +21,7 @@ def test_default_modules_are_registered() -> None:
         "red_packet",
         "send_red_packet",
         "ai_reply",
+        "chat_summary",
         "ai_image",
         "word_cloud",
         "user_profile",
@@ -54,6 +55,44 @@ def test_user_profile_admin_update_persists_config(tmp_path: Path) -> None:
     persisted = AppConfig.load(config_path)
     assert persisted.modules.user_profile is True
     assert persisted.user_profile.command_prefixes == ["/who"]
+
+
+def test_chat_summary_admin_update_persists_config(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.json"
+    app = TelegramBotApplication(AppConfig(), config_path, project_root=tmp_path)
+
+    updated = app.update_module(
+        "chat_summary",
+        {
+            "enabled": True,
+            "config": {
+                "command_prefixes": ["/sum", "群总结"],
+                "default_limit": 300,
+                "min_limit": 20,
+                "max_limit": 1500,
+                "min_required_messages": 5,
+                "delete_command": False,
+                "model": "gemini-2.5-pro",
+                "timeout_seconds": 240,
+                "max_tokens": 6000,
+                "system_prompt": "简洁提炼群聊核心议题。",
+            },
+        },
+    )
+
+    assert updated is not None
+    assert updated["enabled"] is True
+    assert updated["config"]["default_limit"] == 300
+    assert updated["config"]["model"] == "gemini-2.5-pro"
+    assert updated["config"]["delete_command"] is False
+    persisted = AppConfig.load(config_path)
+    assert persisted.modules.chat_summary is True
+    assert persisted.chat_summary.command_prefixes == ["/sum", "群总结"]
+    assert persisted.chat_summary.model == "gemini-2.5-pro"
+
+    exported = app.export_modules_config(["chat_summary"])
+    assert "chat_summary" in exported["modules"]
+    assert exported["modules"]["chat_summary"]["config"]["model"] == "gemini-2.5-pro"
 
 
 def test_ai_module_toggle_syncs_provider_enabled(tmp_path: Path) -> None:

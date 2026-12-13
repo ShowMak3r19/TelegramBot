@@ -25,6 +25,7 @@ MODULE_TARGETS: dict[str, tuple[str, str, str]] = {
     "send_red_packet": ("moduleSendRedPacket", "发红包", "send_red_packet"),
     "chat_games": ("moduleChatGames", "聊天小游戏", "chat_games"),
     "ai_reply": ("moduleAiReply", "AI 自动回复", "ai_reply"),
+    "chat_summary": ("moduleChatSummary", "群聊分析", "chat_summary"),
     "user_profile": ("moduleUserProfile", "群友画像", "user_profile"),
     "ai_image": ("moduleAiImage", "AI 生图", "ai_image"),
     "ai_decrypt": ("moduleAiDecrypt", "AI 解密", "ai_decrypt"),
@@ -40,7 +41,7 @@ MODULE_TARGETS: dict[str, tuple[str, str, str]] = {
     "nono_avatar_sync": ("moduleNonoAvatarSync", "NONO 头像同步", "nono_avatar_sync"),
 }
 
-_AI_MODULES: frozenset[str] = frozenset({"ai_reply", "user_profile", "ai_decrypt", "ai_image"})
+_AI_MODULES: frozenset[str] = frozenset({"ai_reply", "chat_summary", "user_profile", "ai_decrypt", "ai_image"})
 
 # Sub-module logger suffixes that map to a parent module id
 _LOGGER_MODULE_ALIASES: dict[str, str] = {
@@ -241,6 +242,7 @@ def _default_module_error_copy(module_id: str, source_name: str) -> str:
         "send_red_packet": "发红包结算或回复消息失败，请留意群聊状态",
         "chat_games": "聊天小游戏结算或发送消息失败",
         "ai_reply": "AI 自动回复请求失败，上游模型暂时无法响应",
+        "chat_summary": "群聊分析失败，聊天记录读取或模型调用异常",
         "user_profile": "群友画像分析失败，模型调用或样本处理异常",
         "ai_image": "AI 生图请求失败，生图接口暂时不可用或参数受限",
         "ai_decrypt": "AI 解密答题失败，识图或模型请求异常",
@@ -801,7 +803,7 @@ class NotificationCenter:
         if modules_registry is not None and config is not None:
             reply_users = [
                 mod.card.name
-                for mid in ("ai_reply", "user_profile", "ai_decrypt")
+                for mid in ("ai_reply", "chat_summary", "user_profile", "ai_decrypt")
                 if (mod := modules_registry.get(mid)) is not None and bool(mod.card.enabled)
             ]
             if reply_users and getattr(config, "ai", None) is not None:
