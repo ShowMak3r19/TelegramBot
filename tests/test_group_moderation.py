@@ -964,6 +964,35 @@ def test_group_moderation_non_config_inputs_marked_no_dirty() -> None:
         assert "data-no-dirty" in line, f"{elem_id} must have data-no-dirty"
 
 
+def test_group_moderation_balanced_workspace_layout_and_summary_hub() -> None:
+    html_text = (ROOT / "telegram_bot" / "admin" / "static" / "index.html").read_text(encoding="utf-8")
+    studio_js = (ROOT / "telegram_bot" / "admin" / "static" / "ui_studio.js").read_text(encoding="utf-8")
+
+    # 1) 表单必须使用 section-stack，避免摘要网格被 2 列 setting-form 挤成半宽
+    assert '<form id="groupModerationSettingsForm" class="section-stack">' in html_text
+
+    # 2) 本地模型与在线测试工作台位于主工作区而非拥挤的右侧栏
+    mod_start = html_text.index('id="moduleGroupModeration"')
+    mod_end = html_text.index('id="moduleChatHistoryQuery"', mod_start)
+    mod_slice = html_text[mod_start:mod_end]
+    aside_pos = mod_slice.index('<aside class="workspace-aside">')
+    main_slice = mod_slice[:aside_pos]
+    aside_slice = mod_slice[aside_pos:]
+    assert 'class="group-mod-workbench"' in main_slice
+    assert 'id="groupModerationModelMeta"' in main_slice
+    assert 'id="groupModerationTestText"' in main_slice
+    assert 'id="groupModerationModelMeta"' not in aside_slice
+    assert 'id="groupModerationTestText"' not in aside_slice
+
+    # 3) ui_studio.js 完整映射全部 3 个配置区块且使用 3 列摘要网格
+    hub_start = studio_js.index('if (viewId === "moduleGroupModeration")')
+    hub_end = studio_js.index('if (viewId === "moduleChatHistoryQuery")', hub_start)
+    hub_slice = studio_js[hub_start:hub_end]
+    assert "summary-card-grid cols-3" in hub_slice
+    for idx in (0, 1, 2):
+        assert f"sectionIdx: {idx}" in hub_slice
+
+
 class FakeChatActionEvent:
     def __init__(
         self,

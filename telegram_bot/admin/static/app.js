@@ -814,7 +814,7 @@ function renderDashboardKpis(data) {
     window.uiStudio?.onSettingsUpdated?.(tg.monitored_groups || []);
   }
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.10.0";
+    const versionText = project.version ? `v${project.version}` : "v1.10.1";
     const versionTextEl = document.getElementById("topbarVersionText");
     if (versionTextEl) {
       versionTextEl.textContent = versionText;
@@ -2835,12 +2835,24 @@ async function triggerTestGroupModerationMessage() {
         text && r.join_profile?.is_spam
           ? `｜入群预判：该昵称/用户名入群即可直封（${r.join_profile.reason}）`
           : "";
+      resultEl.classList.remove("is-ok", "is-warn", "is-danger");
+      if (r.decision === "direct_ban" || r.decision === "join_ban") {
+        resultEl.classList.add("is-danger");
+      } else if (r.decision === "warn") {
+        resultEl.classList.add("is-warn");
+      } else {
+        resultEl.classList.add("is-ok");
+      }
       resultEl.textContent = `判定：${r.decision_label}｜综合分 ${pct}%（${detLabel} · ${r.category}${mlNote}）｜命中：${reasonsText}${joinNote}`;
     } else if (resultEl) {
+      resultEl.classList.remove("is-ok", "is-warn", "is-danger");
       resultEl.textContent = `测试失败：${res?.error || "未知错误"}`;
     }
   } catch (error) {
-    if (resultEl) resultEl.textContent = `测试失败：${error.message}`;
+    if (resultEl) {
+      resultEl.classList.remove("is-ok", "is-warn", "is-danger");
+      resultEl.textContent = `测试失败：${error.message}`;
+    }
   } finally {
     if (btn) {
       btn.disabled = false;
@@ -4157,7 +4169,7 @@ function renderTopbarVersionUpdateIndicator() {
 
   const project = state.status?.project || {};
   const update = state.imageUpdate || changelogState.data?.update || null;
-  const versionText = project.version ? `v${project.version}` : "v1.10.0";
+  const versionText = project.version ? `v${project.version}` : "v1.10.1";
   const hasUpdate = Boolean(update?.update_available && update?.latest_tag);
 
   topbarVersion.classList.toggle("has-update", hasUpdate);
@@ -4358,9 +4370,9 @@ function renderChangelogDialog() {
 
   const data = changelogState.data;
   const update = state.imageUpdate || data?.update || null;
-  const fallbackVersion = String(state.status?.project?.version || "1.10.0").replace(/^v/i, "");
+  const fallbackVersion = String(state.status?.project?.version || "1.10.1").replace(/^v/i, "");
   const currentVersion = String(data?.current_version || fallbackVersion).replace(/^v/i, "");
-  const currentTag = currentVersion ? `v${currentVersion}` : "v1.10.0";
+  const currentTag = currentVersion ? `v${currentVersion}` : "v1.10.1";
   if (badgeEl) badgeEl.textContent = `当前 ${currentTag}`;
   if (subtitleEl && data?.intro) subtitleEl.textContent = data.intro;
   if (refreshBtn) {

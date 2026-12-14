@@ -2668,25 +2668,57 @@
       sections.forEach((s) => s.classList.add("modal-card-source"));
       const host = ensureSummaryHost(form, sections[0], "moduleGroupModeration");
       const kickCmds = firstLines(formVal("groupModerationSettingsForm", "kick_command_prefixes"), 2);
-      const unkickCmds = firstLines(formVal("groupModerationSettingsForm", "unkick_command_prefixes"), 2);
+      const unkickCmds = firstLines(formVal("groupModerationSettingsForm", "unkick_command_prefixes"), 1);
+      const unwarnCmds = firstLines(formVal("groupModerationSettingsForm", "unwarn_command_prefixes"), 1);
       const allowedCount = countLines(formVal("groupModerationSettingsForm", "allowed_groups"));
+      const autoMode = formVal("groupModerationSettingsForm", "auto_moderation_mode") || "off";
+      const autoModeMeta = {
+        off: { text: "已关闭", kind: "" },
+        observe: { text: "观察模式", kind: "accent" },
+        warn_only: { text: "仅删+警告", kind: "warn" },
+        enforce: { text: "完整自动封禁", kind: "ok" },
+      }[autoMode] || { text: "已关闭", kind: "" };
+      const warnLimit = Number(formVal("groupModerationSettingsForm", "warn_limit") || 2);
+      const warnDays = Number(formVal("groupModerationSettingsForm", "warn_window_days") || 7);
+      const trustedMin = Number(formVal("groupModerationSettingsForm", "trusted_min_history_messages") || 0);
+      const joinKickOn = Boolean(formVal("groupModerationSettingsForm", "auto_kick_ad_username_on_join"));
+      const activeLayers = [
+        Boolean(formVal("groupModerationSettingsForm", "enable_fingerprint_fast_match")),
+        Boolean(formVal("groupModerationSettingsForm", "enable_local_rules")),
+        Boolean(formVal("groupModerationSettingsForm", "enable_local_ml_model")),
+      ].filter(Boolean).length;
       const delAll = Boolean(formVal("groupModerationSettingsForm", "delete_all_messages"));
       const reportSpam = Boolean(formVal("groupModerationSettingsForm", "report_spam"));
       const delDelay = Number(formVal("groupModerationSettingsForm", "feedback_delete_after_seconds") || 0);
       const captureLimit = Number(formVal("groupModerationSettingsForm", "capture_history_limit") || 100);
+      const cmdChips = [...kickCmds, ...unkickCmds, ...unwarnCmds];
 
       host.innerHTML = `
         <div class="summary-hub-group">
-          <div class="summary-hub-label"><span>群组管理配置</span><small class="hint">点击卡片编辑封禁指令、群组白名单与广告样本归档策略</small></div>
-          <div class="summary-card-grid">
+          <div class="summary-hub-label"><span>群组管理配置</span><small class="hint">点击任意卡片在弹窗中编辑指令、纯本地自动反广告与归档策略</small></div>
+          <div class="summary-card-grid cols-3">
             ${makeSummaryCardHtml({
               icon: "group_moderation",
               title: "指令与生效群组",
-              desc: "自定义删除封禁与解封指令前缀，控制允许触发的群组范围。",
+              desc: "自定义封禁、解封与撤销警告指令前缀，控制模块生效群组范围。",
               pillText: allowedCount ? `${allowedCount} 个指定群` : "沿用监听群组",
               pillKind: "ok",
-              chips: [...kickCmds, ...unkickCmds].length ? [...kickCmds, ...unkickCmds] : ["/kick", "/unkick"],
+              chips: cmdChips.length ? cmdChips : ["/kick", "/unkick", "/unwarn"],
               sectionIdx: 0,
+            })}
+            ${makeSummaryCardHtml({
+              icon: "spark",
+              title: "纯本地自动反广告",
+              desc: "配置观察/警告/完整封禁模式、7 天阶梯阈值、入群广告昵称拦截与本地黑白名单。",
+              pillText: autoModeMeta.text,
+              pillKind: autoModeMeta.kind,
+              chips: [
+                `${warnDays} 天 / 满 ${warnLimit} 次升级`,
+                joinKickOn ? "入群广告昵称直封" : "入群昵称检测关闭",
+                `三层引擎 ${activeLayers}/3`,
+                trustedMin > 0 ? `老群友 ≥${trustedMin} 条免审` : "未设老群友免审",
+              ],
+              sectionIdx: 1,
             })}
             ${makeSummaryCardHtml({
               icon: "archive",
@@ -2699,7 +2731,7 @@
                 delDelay === 0 ? "成功静默删指令" : `提示 ${delDelay}s 自毁`,
                 `抓取上限 ${captureLimit} 条`,
               ],
-              sectionIdx: 1,
+              sectionIdx: 2,
             })}
           </div>
         </div>

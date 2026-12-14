@@ -2507,6 +2507,53 @@ kbd,
   word-break: break-word;
 }
 
+.status-block.is-ok {
+  background: var(--emerald-soft);
+  border-color: var(--emerald-border);
+  color: var(--emerald);
+}
+
+.status-block.is-warn {
+  background: var(--amber-soft);
+  border-color: var(--amber-border);
+  color: var(--amber);
+}
+
+.status-block.is-danger {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.group-mod-workbench {
+  display: flex;
+  flex-direction: column;
+  gap: calc(0.85rem * var(--space-scale));
+}
+
+.group-mod-workbench .section-head > div:first-child {
+  flex: 1 1 18rem;
+  min-width: 0;
+}
+
+.group-mod-test-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin-top: 0.85rem;
+}
+
+.group-mod-test-actions .hint {
+  margin: 0;
+}
+
+.group-mod-test-result {
+  margin-top: 0.75rem;
+  line-height: 1.6;
+}
+
 .module-actions,
 .group-actions,
 .usage-actions,
@@ -4584,6 +4631,7 @@ select option {
   display: flex;
   flex-direction: column;
   gap: calc(1.1rem * var(--space-scale));
+  grid-column: 1 / -1;
 }
 
 .settings-hub-section,
