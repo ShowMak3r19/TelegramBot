@@ -1,6 +1,6 @@
 {
   "project_name": "Telebot",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "admin": {
     "host": "127.0.0.1",
     "port": 8088,
@@ -210,16 +210,15 @@
     "warn_window_days": 7,
     "warn_message_delete_after_seconds": 30,
     "direct_ban_high_confidence": true,
-    "ai_warn_confidence": 0.78,
-    "ai_direct_ban_confidence": 0.94,
+    "warn_score_threshold": 0.55,
+    "direct_ban_score_threshold": 0.85,
     "duplicate_burst_window_seconds": 300,
     "enable_fingerprint_fast_match": true,
-    "ai_enabled": true,
-    "ai_model": "",
-    "ai_timeout_seconds": 15.0,
-    "ai_max_tokens": 300,
-    "ai_few_shot_limit": 15,
-    "ai_group_context": ""
+    "enable_local_rules": true,
+    "enable_local_ml_model": true,
+    "local_model_path": "runtime/data/group_moderation_local_model.json",
+    "custom_blacklist_keywords": [],
+    "custom_whitelist_keywords": []
   },
   "chat_history_query": {
     "stat_command_prefixes": [

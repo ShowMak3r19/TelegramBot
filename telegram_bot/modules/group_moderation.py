@@ -1,37 +1,18 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
+from collections import Counter, deque
 import html
-import json
 import logging
 import re
 import time
-import unicodedata
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from telegram_bot.config import AIConfig, GroupModerationConfig, group_moderation_config_from_dict
+from telegram_bot.config import GroupModerationConfig, group_moderation_config_from_dict
 from telegram_bot.persistence import ChatHistoryStore, GroupModerationStore
-from telegram_bot.shared.ai_messages import (
-    aclose_anthropic,
-    anthropic_create_message,
-    build_openai_chat_messages,
-    collect_anthropic_text_and_sources,
-    collect_chat_completions_text_and_sources,
-    is_anthropic_provider,
-    is_chat_completions_provider,
-    make_async_anthropic_client,
-)
-from telegram_bot.shared.ai_responses import (
-    AsyncOpenAI,
-    acquire_async_openai_client,
-    collect_response_text_and_sources,
-    extract_usage_counts,
-    release_async_openai_client,
-)
 from telegram_bot.shared.contracts import HandlerResult
 from telegram_bot.shared.telegram_io import (
     event_message,
@@ -39,12 +20,18 @@ from telegram_bot.shared.telegram_io import (
     is_edited_event,
     is_outgoing,
     message_text,
-    obj_get,
     safe_delete_message,
     safe_edit_message,
 )
 
 from .base import ModuleCard
+from .group_moderation_local import (
+    LocalSpamBayesModel,
+    count_letters_or_cjk as _count_letters_or_cjk,
+    evaluate_local_rules,
+    normalize_spam_text,
+    spam_text_template,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,95 +43,11 @@ except ImportError:  # pragma: no cover
 
 _URL_RE = re.compile(r"(?:https?://[^\s<>\"'()]+|(?:t\.me|telegram\.me)/[A-Za-z0-9_+/\-?=&#.%]+)", re.I)
 _MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@[A-Za-z][A-Za-z0-9_]{3,31}\b")
-_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff\u00ad\ufe0e\ufe0f]")
-_DIGIT_O_LOOKALIKE_RE = re.compile(r"(?<=\d)[oO]+|[oO]+(?=\d)")
-_COMPACT_KEEP_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]+")
-_DIGIT_RUN_RE = re.compile(r"\d+")
-_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S | re.I)
-_CN_NUM_TRANS = str.maketrans({"仟": "千", "萬": "万", "壹": "1", "贰": "2", "貳": "2", "叁": "3", "參": "3"})
 _CAPTURE_TIMEOUT_SECONDS = 12.0
 _MAX_DELETE_HISTORY_ROUNDS = 10
 _PERM_CACHE_TTL_SECONDS = 300.0
 _ADMIN_CACHE_TTL_SECONDS = 600.0
 _AUTO_MOD_MODES = frozenset({"off", "observe", "warn_only", "enforce"})
-
-_DEFAULT_SPAM_SYSTEM_PROMPT = """你是一位 Telegram 群组反垃圾广告审核员。你的职责是**仅识别**明确的垃圾广告、黑灰产/洗钱/代收/跑分/换汇/卖号、色情包养/约炮、赌博/红单/彩票、以及站外引流推广消息。
-
-判定原则（务必严格遵守）：
-1. **严格控制误伤**：群友的正常聊天、技术讨论（如 Emby、服务器、代理、风控、授权、价格咨询、插件配置、报错求助、闲聊、表情、简短回复）**一律判定为 is_spam=false**，哪怕发言者历史记录很少。
-2. **精准识别对抗变形**：垃圾广告常使用拆字、加标点、谐音、形近字、数字字母替换来规避过滤，例如：`850o`/`6OOO`(=数字0)、`曰争`(=日赚)、`风KOU`(=风口)、`洗米`/`洗资`/`代收`/`收米`/`微支码`(=跑分洗钱)、`大.学.生.包.养`(=色情)、`各/种账/号`(=黑产卖号)、`小灰`/`熬夜搞老外`/`一单1结`(=灰产拉人)、或诱导点头像/私聊/加群的账号昵称与名片。
-3. **结合元信息综合判断**：参考发言者的昵称/用户名（如昵称本身带“点头像”“卡号商”“包养”等广告文案）、链接/提及、历史发言数以及是否有多账号短时间重复发相同内容。
-4. 仅输出一个严格合法的 JSON 对象，不要包含任何额外解释或前后缀：
-{"is_spam": true/false, "confidence": 0.00到1.00之间的小数, "category": "洗钱代收|色情引流|赌博推广|灰产卖号|广告推广|正常发言", "reason": "15字以内简明中文理由"}"""
-
-
-def normalize_spam_text(text: str) -> str:
-    """对广告文案做反混淆归一化（全半角、零宽字符、o/O 仿 0、穿插标点与表情）。"""
-    raw = str(text or "").strip()
-    if not raw:
-        return ""
-    norm = unicodedata.normalize("NFKC", raw)
-    norm = _ZERO_WIDTH_RE.sub("", norm)
-    norm = norm.translate(_CN_NUM_TRANS)
-    # 连续替换两次以覆盖 85oO0 / 3oo0 / 6OOO 等紧邻数字的字母 O
-    for _ in range(2):
-        norm = _DIGIT_O_LOOKALIKE_RE.sub(lambda m: "0" * len(m.group(0)), norm)
-    parts = _COMPACT_KEEP_RE.findall(norm.lower())
-    return "".join(parts)
-
-
-def spam_text_template(normalized: str) -> str:
-    """将归一化文本中的连续数字抽象为 #，用于匹配“日入8500 / 日入6000”等换数字模板广告。"""
-    if not normalized:
-        return ""
-    return _DIGIT_RUN_RE.sub("#", normalized)
-
-
-def _count_letters_or_cjk(value: str) -> int:
-    return sum(1 for ch in value if ("\u4e00" <= ch <= "\u9fff") or ("a" <= ch <= "z"))
-
-
-def _parse_ai_spam_verdict(raw_text: str) -> dict[str, Any] | None:
-    text = str(raw_text or "").strip()
-    if not text:
-        return None
-    candidate = text
-    fence_match = _JSON_FENCE_RE.search(text)
-    if fence_match:
-        candidate = fence_match.group(1).strip()
-    else:
-        start = text.find("{")
-        end = text.rfind("}")
-        if start >= 0 and end > start:
-            candidate = text[start : end + 1]
-    try:
-        parsed = json.loads(candidate)
-    except (TypeError, ValueError):
-        return None
-    if not isinstance(parsed, dict) or "is_spam" not in parsed:
-        return None
-    raw_flag = parsed.get("is_spam")
-    if isinstance(raw_flag, bool):
-        is_spam = raw_flag
-    else:
-        is_spam = str(raw_flag or "").strip().lower() in {"1", "true", "yes"}
-    try:
-        conf = float(parsed.get("confidence", 0.0))
-    except (TypeError, ValueError):
-        conf = 0.0
-    if conf != conf:  # NaN
-        conf = 0.0
-    if conf > 1.0 and conf <= 100.0:
-        conf = conf / 100.0
-    conf = max(0.0, min(1.0, conf))
-    category = str(parsed.get("category") or ("广告推广" if is_spam else "正常发言")).strip()[:40]
-    reason = str(parsed.get("reason") or "").strip()[:120]
-    return {
-        "is_spam": is_spam,
-        "confidence": round(conf, 4),
-        "category": category,
-        "reason": reason,
-    }
 
 
 def _now_str() -> str:
@@ -573,28 +476,25 @@ class GroupModerationModule:
         config: GroupModerationConfig,
         project_root: Path | None = None,
         chat_history: ChatHistoryStore | None = None,
-        ai_config: AIConfig | None = None,
     ) -> None:
         self.card = card
         self.config = config
         self.project_root = project_root
         self.chat_history = chat_history
-        self.ai_config = ai_config
         self._programmatic_message_checker: Callable[[Any], bool] | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
-        self._ai_semaphore = asyncio.Semaphore(3)
         self._target_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._seen_msg_keys: set[tuple[str, int]] = set()
         self._seen_msg_order: deque[tuple[str, int]] = deque()
         # (chat_id, key) -> deque[(ts, target_id)]，用于追踪多号短时间同文案复读刷屏
         self._burst_windows: dict[tuple[str, str], deque[tuple[float, str]]] = {}
-        # 缓存已封禁广告特征（归一化文案、换数字模板、贴纸文档 ID、Few-Shot 参考样本与误判反例）
+        # 缓存已封禁广告特征（归一化文案、换数字模板、贴纸文档 ID 与误判排除集）
         self._fingerprint_cache: dict[str, Any] | None = None
         # 权限缓存：(chat_id, target_id) -> (is_admin_or_creator, ts); chat_id -> (can_moderate, err, ts)
         self._target_admin_cache: dict[tuple[str, str], tuple[bool, float]] = {}
         self._my_perm_cache: dict[str, tuple[bool, str, float]] = {}
-        self.usage_path = self._resolve_path("runtime/data/ai_usage.jsonl")
         self.store = GroupModerationStore(self._resolve_db_path())
+        self.local_model = LocalSpamBayesModel(self._resolve_model_path())
         self._sync_card_state()
 
     def set_programmatic_message_checker(self, checker: Callable[[Any], bool]) -> None:
@@ -612,11 +512,22 @@ class GroupModerationModule:
             return None
         return self._resolve_path(configured)
 
+    def _resolve_model_path(self) -> Path | None:
+        configured = str(self.config.local_model_path or "").strip()
+        if not configured:
+            return None
+        return self._resolve_path(configured)
+
     def _invalidate_fingerprint_cache(self) -> None:
         self._fingerprint_cache = None
 
     async def start(self) -> None:
         self.card.status = "running"
+        if self.config.enable_local_ml_model and not self.local_model.is_ready:
+            try:
+                await asyncio.to_thread(self.retrain_local_model)
+            except Exception:
+                logger.debug("Initial local spam model training skipped", exc_info=True)
         self._sync_card_state()
 
     async def stop(self) -> None:
@@ -633,11 +544,15 @@ class GroupModerationModule:
         if not isinstance(data, dict):
             return
         prev_db = self._resolve_db_path()
+        prev_model = self._resolve_model_path()
         self.config = group_moderation_config_from_dict({**asdict(self.config), **data})
         next_db = self._resolve_db_path()
         if prev_db != next_db:
             self.store.close()
             self.store = GroupModerationStore(next_db)
+        next_model = self._resolve_model_path()
+        if prev_model != next_model:
+            self.local_model = LocalSpamBayesModel(next_model)
         self._invalidate_fingerprint_cache()
         self._sync_card_state()
 
@@ -666,6 +581,7 @@ class GroupModerationModule:
             "last": latest or {},
             "database_path": self.config.database_path,
             "auto_moderation_mode": self.config.auto_moderation_mode,
+            "local_model": self.local_model.metadata(),
         }
 
     def query_actions(
@@ -701,7 +617,7 @@ class GroupModerationModule:
         *,
         reason: str = "",
     ) -> dict[str, Any]:
-        """在后台将自动识别记录标记为误判，同时撤销该条产生的警告并更新指纹/AI 反例缓存。"""
+        """在后台将自动识别记录标记为误判，同时撤销该条产生的警告并更新本地指纹与统计模型。"""
         updated = self.store.mark_action_false_positive(
             action_id,
             revoked_at=_now_str(),
@@ -710,6 +626,7 @@ class GroupModerationModule:
         if updated is None:
             return {"ok": False, "error": "未找到对应的审计记录"}
         self._invalidate_fingerprint_cache()
+        self._schedule_local_retrain()
         self._sync_card_state()
         return {
             "ok": True,
@@ -1080,188 +997,291 @@ class GroupModerationModule:
         self._my_perm_cache[chat_id_str] = (can_mod, err, now_m)
         return can_mod, err
 
-    def _effective_ai_model(self) -> str:
-        if self.config.ai_model.strip():
-            return self.config.ai_model.strip()
-        if self.ai_config is not None:
-            return str(self.ai_config.reply_provider.model or "").strip()
-        return ""
-
-    def _ai_protocol_name(self) -> str:
-        if self.ai_config is None:
-            return "responses"
-        provider_type = self.ai_config.reply_provider.provider_type
-        if is_anthropic_provider(provider_type):
-            return "messages"
-        if is_chat_completions_provider(provider_type):
-            return "chat_completions"
-        return "responses"
-
-    def _record_ai_usage(
-        self,
-        protocol: str,
-        model: str,
-        success: bool,
-        started_at: float,
-        source: Any = None,
-        error: str = "",
-    ) -> None:
-        now = time.time()
-        record = {
-            "ts": now,
-            "iso_time": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)),
-            "day": time.strftime("%Y-%m-%d", time.localtime(now)),
-            "feature": "group_moderation",
-            "provider": protocol,
-            "model": model or "unknown",
-            "success": bool(success),
-            "latency_ms": int(max(0, (time.monotonic() - started_at) * 1000)),
-            **extract_usage_counts(source),
-        }
-        if error:
-            record["error"] = error[:800]
-        try:
-            self.usage_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.usage_path.open("a", encoding="utf-8") as fp:
-                fp.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
-        except OSError:
-            logger.debug("Failed to write group_moderation AI usage stats", exc_info=True)
-
-    def _build_ai_prompts(
+    def _sample_normal_ham_messages(
         self,
         *,
-        chat_title: str,
-        target_info: dict[str, Any],
+        chat_ids: list[str],
+        banned_target_ids: set[str],
+        limit: int = 2500,
+    ) -> list[dict[str, Any]]:
+        """从本地聊天历史采样正常群友发言作为负样本（自动排除已封禁账号与疑似漏网广告）。"""
+        if self.chat_history is None or not chat_ids:
+            return []
+        per_chat = max(200, limit // max(1, len(chat_ids)))
+        ham_rows: list[dict[str, Any]] = []
+        for cid in chat_ids:
+            if not _looks_like_int(cid):
+                continue
+            try:
+                recent = self.chat_history.get_recent_chat_messages(cid, limit=per_chat * 2)
+            except Exception:
+                continue
+            sender_freq = Counter(str(msg.sender_id) for msg in recent if msg.sender_id is not None)
+            # 先取较活跃用户的干净消息，不足再补齐其他非封禁用户的干净消息
+            for require_active in (True, False):
+                for msg in recent:
+                    if len(ham_rows) >= limit:
+                        return ham_rows
+                    text = str(msg.text or "").strip()
+                    if not text:
+                        continue
+                    sid = str(msg.sender_id or "")
+                    if sid and sid in banned_target_ids:
+                        continue
+                    if require_active and sender_freq.get(sid, 0) < 3:
+                        continue
+                    if not require_active and sender_freq.get(sid, 0) >= 3:
+                        continue
+                    # 排除漏网的明显广告，避免污染本地负样本
+                    check = evaluate_local_rules(text)
+                    if check["score"] >= 0.50:
+                        continue
+                    ham_rows.append({"text": text})
+        return ham_rows
+
+    def retrain_local_model(self) -> dict[str, Any]:
+        """基于本地已封禁广告样本、正常聊天历史与误判反例重训纯本地统计模型。"""
+        confirmed = self.store.list_confirmed_spam_messages(limit=5000)
+        fp_texts = self.store.list_false_positive_texts(limit=200)
+        banned_ids = {str(item.get("target_id") or "") for item in confirmed if item.get("target_id")}
+        chat_ids_seen: list[str] = []
+        for cid in [str(item.get("chat_id") or "") for item in confirmed] + [str(g) for g in self.config.allowed_groups]:
+            c = cid.strip()
+            if c and _looks_like_int(c) and c not in chat_ids_seen:
+                chat_ids_seen.append(c)
+        ham_samples = self._sample_normal_ham_messages(
+            chat_ids=chat_ids_seen[:10],
+            banned_target_ids=banned_ids,
+            limit=2500,
+        )
+        meta = self.local_model.train(confirmed, ham_samples, fp_texts)
+        self._invalidate_fingerprint_cache()
+        self._sync_card_state()
+        logger.info(
+            "Local spam model retrained: ready=%s spam=%s ham=%s fp=%s vocab=%s",
+            meta["ready"],
+            meta["spam_docs"],
+            meta["ham_docs"],
+            meta["false_positive_docs"],
+            meta["vocab_size"],
+        )
+        return meta
+
+    def _schedule_local_retrain(self) -> None:
+        if not self.config.enable_local_ml_model:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            try:
+                self.retrain_local_model()
+            except Exception:
+                logger.debug("Sync local model retrain failed", exc_info=True)
+            return
+        task = loop.create_task(asyncio.to_thread(self.retrain_local_model))
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    def _evaluate_local_spam_pipeline(
+        self,
+        *,
         text: str,
-        media_type: str,
+        sender_name: str,
         links: list[str],
         raw_meta: dict[str, Any],
-        history_count: int,
-        burst_accounts: int,
-        cache: dict[str, Any],
-    ) -> tuple[str, str]:
-        system_parts = [_DEFAULT_SPAM_SYSTEM_PROMPT]
-        extra_ctx = str(self.config.ai_group_context or "").strip()
-        if extra_ctx:
-            system_parts.append(f"\n本群补充说明：{extra_ctx}")
-        few_shot_limit = max(0, int(self.config.ai_few_shot_limit))
-        few_shots = (cache.get("few_shot_samples") or [])[:few_shot_limit]
-        if few_shots:
-            lines = "\n".join(f"- {item}" for item in few_shots)
-            system_parts.append(f"\n近期本群人工已确认封禁的真实广告案例（参考特征与伪装手法）：\n{lines}")
-        fp_samples = (cache.get("false_positive_samples") or [])[:8]
-        if fp_samples:
-            fp_lines = "\n".join(f"- {item}" for item in fp_samples)
-            system_parts.append(f"\n管理员曾标记为【正常发言/误判】的反例（类似内容请判为 is_spam=false）：\n{fp_lines}")
+        burst_accounts: int = 1,
+    ) -> dict[str, Any]:
+        """三层纯本地综合评估（指纹快筛 + 反混淆特征规则 + 本地自学习模型），返回完整明细。"""
+        norm = normalize_spam_text(text)
+        tmpl = spam_text_template(norm)
+        cache = self._load_fingerprint_cache()
 
-        user_lines = [
-            f"群组名称：{chat_title or '未知群组'}",
-            f"发送者昵称：{target_info.get('target_name') or '未知'}",
-            f"发送者用户名：{('@' + target_info['target_username']) if target_info.get('target_username') else '无'}",
-            f"账号类型：{target_info.get('target_kind') or 'user'}（本群历史发言数：{history_count} 条）",
-            f"媒体类型：{media_type}",
-        ]
-        if links:
-            user_lines.append(f"提取到的链接/提及：{', '.join(links[:10])}")
-        if raw_meta.get("contact_name") or raw_meta.get("contact_phone"):
-            user_lines.append(
-                f"名片信息：{raw_meta.get('contact_name', '')} {raw_meta.get('contact_phone', '')}".strip()
+        # 优先检查管理员自定义正常词白名单，命中直接放行
+        rule_res = evaluate_local_rules(
+            text,
+            sender_name=sender_name,
+            links=links,
+            raw_meta=raw_meta,
+            custom_blacklist=self.config.custom_blacklist_keywords,
+            custom_whitelist=self.config.custom_whitelist_keywords,
+        )
+        if rule_res["whitelisted"]:
+            return {
+                "is_spam": False,
+                "score": 0.0,
+                "high_confidence": False,
+                "detector": "whitelist",
+                "category": "白名单放行",
+                "reason": rule_res["reasons"][0],
+                "reasons": list(rule_res["reasons"]),
+                "normalized_text": norm,
+                "burst_accounts": burst_accounts,
+                "fingerprint_hit": False,
+                "rule_score": 0.0,
+                "ml_prob": 0.0,
+                "ml_contribution": 0.0,
+                "ml_matched_features": [],
+            }
+
+        # 第一层：已封禁广告文案/模板指纹与贴纸快筛（高确定性直封）
+        if self.config.enable_fingerprint_fast_match:
+            sticker_doc_id = str(raw_meta.get("sticker_document_id") or "").strip()
+            if sticker_doc_id and sticker_doc_id in cache["sticker_doc_ids"]:
+                return {
+                    "is_spam": True,
+                    "score": 0.99,
+                    "high_confidence": True,
+                    "detector": "sticker_fingerprint",
+                    "category": "广告贴纸",
+                    "reason": "命中已封禁广告贴纸特征",
+                    "reasons": ["命中已封禁广告贴纸特征"],
+                    "normalized_text": norm,
+                    "burst_accounts": burst_accounts,
+                    "fingerprint_hit": True,
+                    "rule_score": 0.0,
+                    "ml_prob": 0.0,
+                    "ml_contribution": 0.0,
+                    "ml_matched_features": [],
+                }
+            if norm and norm in cache["exact_norms"]:
+                return {
+                    "is_spam": True,
+                    "score": 0.99,
+                    "high_confidence": True,
+                    "detector": "fingerprint",
+                    "category": "已知广告文案",
+                    "reason": "命中已封禁广告文案指纹",
+                    "reasons": ["命中已封禁广告文案指纹"],
+                    "normalized_text": norm,
+                    "burst_accounts": burst_accounts,
+                    "fingerprint_hit": True,
+                    "rule_score": rule_res["score"] if self.config.enable_local_rules else 0.0,
+                    "ml_prob": 0.0,
+                    "ml_contribution": 0.0,
+                    "ml_matched_features": [],
+                }
+            if tmpl and "#" in tmpl and tmpl in cache["templates"]:
+                return {
+                    "is_spam": True,
+                    "score": 0.98,
+                    "high_confidence": True,
+                    "detector": "fingerprint",
+                    "category": "已知广告模板",
+                    "reason": "命中已封禁广告数字变体模板",
+                    "reasons": ["命中已封禁广告数字变体模板"],
+                    "normalized_text": norm,
+                    "burst_accounts": burst_accounts,
+                    "fingerprint_hit": True,
+                    "rule_score": rule_res["score"] if self.config.enable_local_rules else 0.0,
+                    "ml_prob": 0.0,
+                    "ml_contribution": 0.0,
+                    "ml_matched_features": [],
+                }
+
+        # 第二层：纯本地反混淆特征与黑灰产意图规则打分
+        if self.config.enable_local_rules:
+            rule_score = float(rule_res["score"])
+            reasons = list(rule_res["reasons"])
+            category = str(rule_res["category"] or "广告推广")
+            blacklisted = bool(rule_res["blacklisted"])
+        else:
+            rule_score = 0.0
+            reasons = []
+            category = "广告推广"
+            blacklisted = False
+
+        # 第三层：纯本地字符 N-gram 朴素贝叶斯自学习模型
+        ml_prob = 0.0
+        ml_contribution = 0.0
+        ml_feats: list[str] = []
+        if self.config.enable_local_ml_model and self.local_model.is_ready and text.strip():
+            ml_res = self.local_model.predict(
+                text,
+                sender_name=sender_name,
+                has_links=bool(links),
             )
-        if burst_accounts >= 2:
-            user_lines.append(f"群控提示：近几分钟内已有 {burst_accounts} 个不同新账号连续发送几乎相同的该条内容")
-        user_lines.append(f"消息正文：\n{text[:1500]}")
-        return "\n".join(system_parts), "\n".join(user_lines)
+            ml_prob = float(ml_res["prob"])
+            ml_contribution = float(ml_res["contribution"])
+            ml_feats = list(ml_res["matched_features"])
+            if ml_contribution > 0:
+                reasons.append(f"本地模型风险分 {round(ml_prob * 100)}%")
 
-    async def _request_ai_text(self, system_prompt: str, user_prompt: str) -> str:
-        if self.ai_config is None:
-            return ""
-        provider = self.ai_config.reply_provider
-        model = self._effective_ai_model()
-        if not provider.api_key or not model:
-            return ""
-        timeout_seconds = max(5.0, float(self.config.ai_timeout_seconds))
-        max_tokens = max(64, int(self.config.ai_max_tokens))
-        protocol = self._ai_protocol_name()
-        started_at = time.monotonic()
-        response: Any = None
-        try:
-            async with self._ai_semaphore:
-                if is_anthropic_provider(provider.provider_type):
-                    client = make_async_anthropic_client(provider.api_key, provider.base_url, timeout_seconds)
-                    try:
-                        response = await asyncio.wait_for(
-                            anthropic_create_message(
-                                client,
-                                {
-                                    "model": model,
-                                    "max_tokens": max_tokens,
-                                    "system": system_prompt,
-                                    "messages": [{"role": "user", "content": user_prompt}],
-                                },
-                            ),
-                            timeout=timeout_seconds,
-                        )
-                    finally:
-                        await aclose_anthropic(client)
-                    answer, _ = collect_anthropic_text_and_sources(response)
-                elif is_chat_completions_provider(provider.provider_type):
-                    if AsyncOpenAI is None:
-                        return ""
-                    client, http_client, pooled = acquire_async_openai_client(
-                        AsyncOpenAI,
-                        api_key=provider.api_key,
-                        base_url=provider.base_url,
-                        timeout=timeout_seconds,
-                    )
-                    try:
-                        response = await asyncio.wait_for(
-                            client.chat.completions.create(
-                                model=model,
-                                messages=build_openai_chat_messages(
-                                    user_prompt,
-                                    [],
-                                    "",
-                                    system_prompt=system_prompt,
-                                ),
-                                max_tokens=max_tokens,
-                                temperature=0.0,
-                            ),
-                            timeout=timeout_seconds,
-                        )
-                    finally:
-                        await release_async_openai_client(client, http_client, pooled=pooled)
-                    answer, _ = collect_chat_completions_text_and_sources(response)
-                else:
-                    if AsyncOpenAI is None:
-                        return ""
-                    client, http_client, pooled = acquire_async_openai_client(
-                        AsyncOpenAI,
-                        api_key=provider.api_key,
-                        base_url=provider.base_url,
-                        timeout=timeout_seconds,
-                    )
-                    try:
-                        response = await asyncio.wait_for(
-                            client.responses.create(
-                                model=model,
-                                input=[
-                                    {"role": "system", "content": system_prompt},
-                                    {"role": "user", "content": user_prompt},
-                                ],
-                                store=False,
-                                max_output_tokens=max_tokens,
-                            ),
-                            timeout=timeout_seconds,
-                        )
-                    finally:
-                        await release_async_openai_client(client, http_client, pooled=pooled)
-                    answer, _ = collect_response_text_and_sources(response)
-            self._record_ai_usage(protocol, model, True, started_at, response)
-            return str(answer or "").strip()
-        except Exception as exc:
-            self._record_ai_usage(protocol, model, False, started_at, response, str(exc))
-            logger.warning("Group moderation AI check failed (fail-open): %s", exc)
-            return ""
+        # 多号同文案群控复读加权（需同时存在一定可疑特征，或 >=3 个不同新号短时间复读长文本，防止误伤普通复读）
+        burst_boost = 0.0
+        if burst_accounts >= 2:
+            if rule_score >= 0.30 or ml_prob >= 0.65:
+                burst_boost = 0.45
+                reasons.append(f"多号同文案复读({burst_accounts}个账号)")
+            elif burst_accounts >= 3 and len(norm) >= 6 and _count_letters_or_cjk(norm) >= 4:
+                burst_boost = 0.58
+                reasons.append(f"多号密集同文案刷屏({burst_accounts}个账号)")
+
+        total_score = round(min(1.0, rule_score + ml_contribution + burst_boost), 4)
+        warn_th = float(self.config.warn_score_threshold)
+        direct_th = float(self.config.direct_ban_score_threshold)
+        is_spam = total_score >= warn_th
+        high_conf = is_spam and (
+            blacklisted
+            or total_score >= direct_th
+            or (burst_boost > 0 and burst_accounts >= 2)
+        )
+
+        if blacklisted:
+            detector = "custom_rule"
+        elif burst_boost > 0:
+            detector = "local_burst"
+        elif rule_score > 0 and ml_contribution > 0:
+            detector = "local_hybrid"
+        elif ml_contribution > 0:
+            detector = "local_ml"
+        else:
+            detector = "local_rule"
+
+        return {
+            "is_spam": is_spam,
+            "score": total_score,
+            "high_confidence": high_conf,
+            "detector": detector,
+            "category": category,
+            "reason": "；".join(reasons[:4]) if reasons else "未命中广告特征",
+            "reasons": reasons,
+            "normalized_text": norm,
+            "burst_accounts": burst_accounts,
+            "fingerprint_hit": False,
+            "rule_score": round(rule_score, 4),
+            "ml_prob": round(ml_prob, 4),
+            "ml_contribution": round(ml_contribution, 4),
+            "ml_matched_features": ml_feats,
+        }
+
+    def evaluate_test_message(self, text: str, *, sender_name: str = "") -> dict[str, Any]:
+        """供管理后台「本地识别在线测试」实时预览任意文本的得分、命中特征与拟执行动作。"""
+        raw = str(text or "").strip()
+        links, raw_meta = _extract_links_and_meta(None, raw)
+        res = self._evaluate_local_spam_pipeline(
+            text=raw,
+            sender_name=str(sender_name or "").strip(),
+            links=links,
+            raw_meta=raw_meta,
+            burst_accounts=1,
+        )
+        if not res["is_spam"]:
+            decision = "pass"
+            decision_label = "放行（正常发言）"
+        elif res["high_confidence"] and self.config.direct_ban_high_confidence:
+            decision = "direct_ban"
+            decision_label = "高确定性直封（完整模式下直接封禁并删全历史）"
+        else:
+            decision = "warn"
+            decision_label = f"删消息并警告（{self.config.warn_window_days} 天内满 {self.config.warn_limit} 次后再发封禁）"
+        return {
+            **res,
+            "decision": decision,
+            "decision_label": decision_label,
+            "warn_score_threshold": self.config.warn_score_threshold,
+            "direct_ban_score_threshold": self.config.direct_ban_score_threshold,
+            "local_model": self.local_model.metadata(),
+        }
 
     async def _classify_incoming_spam(
         self,
@@ -1275,49 +1295,9 @@ class GroupModerationModule:
         raw_meta: dict[str, Any],
         history_count: int,
     ) -> dict[str, Any] | None:
-        """组合指纹快筛、多号复读窗口与 AI 语义判定，返回命中结果或 None（放行）。"""
+        """纯本地三层识别（指纹快筛 + 反混淆意图规则 + 本地自学习模型 + 多号复读），零外部 AI 调用。"""
         norm = normalize_spam_text(text)
         tmpl = spam_text_template(norm)
-        cache = self._load_fingerprint_cache()
-
-        # 1) 已知广告特征指纹快筛（零延迟、零 Token）
-        if self.config.enable_fingerprint_fast_match:
-            sticker_doc_id = str(raw_meta.get("sticker_document_id") or "").strip()
-            if sticker_doc_id and sticker_doc_id in cache["sticker_doc_ids"]:
-                return {
-                    "is_spam": True,
-                    "confidence": 0.99,
-                    "high_confidence": True,
-                    "detector": "sticker_fingerprint",
-                    "category": "广告贴纸",
-                    "reason": "命中已封禁广告贴纸特征",
-                    "normalized_text": norm,
-                    "burst_accounts": 1,
-                }
-            if norm and norm in cache["exact_norms"]:
-                return {
-                    "is_spam": True,
-                    "confidence": 0.99,
-                    "high_confidence": True,
-                    "detector": "fingerprint",
-                    "category": "已知广告文案",
-                    "reason": "命中已封禁广告文案指纹",
-                    "normalized_text": norm,
-                    "burst_accounts": 1,
-                }
-            if tmpl and "#" in tmpl and tmpl in cache["templates"]:
-                return {
-                    "is_spam": True,
-                    "confidence": 0.98,
-                    "high_confidence": True,
-                    "detector": "fingerprint",
-                    "category": "已知广告模板",
-                    "reason": "命中已封禁广告数字变体模板",
-                    "normalized_text": norm,
-                    "burst_accounts": 1,
-                }
-
-        # 2) 多号短时间同文案复读统计（仅作为增强信号传给 AI，避免正常群友刷 "+1"/"谢谢" 误封）
         burst_key = tmpl if (tmpl and "#" in tmpl) else norm
         burst_accounts = self._record_and_count_burst(
             chat_id_str,
@@ -1325,47 +1305,30 @@ class GroupModerationModule:
             str(target_info.get("target_id") or ""),
             time.time(),
         )
-
-        # 过短纯普通文本且无链接/名片时不调用 AI（如 "1" / "好" / "嗨" / "ok"）
         has_contact_info = bool(raw_meta.get("contact_phone") or raw_meta.get("contact_name"))
-        if not has_contact_info and not links and len(norm) <= 2:
+        has_sticker_id = bool(raw_meta.get("sticker_document_id"))
+        if not text and not has_contact_info and not has_sticker_id:
             return None
-        if not text and not has_contact_info:
+        if not has_contact_info and not has_sticker_id and not links and len(norm) <= 2:
             return None
 
-        # 3) AI 语义判定（抗拆字、谐音、黑灰产暗语，结合群聊主题与误判反例）
-        if not self.config.ai_enabled or self.ai_config is None:
-            return None
-        system_prompt, user_prompt = self._build_ai_prompts(
-            chat_title=chat_title,
-            target_info=target_info,
-            text=text or f"[名片：{raw_meta.get('contact_name', '')} {raw_meta.get('contact_phone', '')}]",
-            media_type=media_type,
+        evaluated = self._evaluate_local_spam_pipeline(
+            text=text,
+            sender_name=str(target_info.get("target_name") or ""),
             links=links,
             raw_meta=raw_meta,
-            history_count=history_count,
             burst_accounts=burst_accounts,
-            cache=cache,
         )
-        raw_answer = await self._request_ai_text(system_prompt, user_prompt)
-        verdict = _parse_ai_spam_verdict(raw_answer)
-        if verdict is None or not verdict["is_spam"]:
+        if not evaluated["is_spam"]:
             return None
-
-        confidence = float(verdict["confidence"])
-        if confidence < float(self.config.ai_warn_confidence):
-            return None
-        high_conf = (confidence >= float(self.config.ai_direct_ban_confidence)) or (burst_accounts >= 2)
-        detector = "ai_burst" if burst_accounts >= 2 else "ai"
-        reason = verdict["reason"] or ("多号重复发送违规广告" if burst_accounts >= 2 else "AI 判定为违规广告")
         return {
             "is_spam": True,
-            "confidence": confidence,
-            "high_confidence": high_conf,
-            "detector": detector,
-            "category": verdict["category"] or "广告推广",
-            "reason": reason,
-            "normalized_text": norm,
+            "confidence": float(evaluated["score"]),
+            "high_confidence": bool(evaluated["high_confidence"]),
+            "detector": str(evaluated["detector"]),
+            "category": str(evaluated["category"]),
+            "reason": str(evaluated["reason"]),
+            "normalized_text": str(evaluated["normalized_text"]),
             "burst_accounts": burst_accounts,
         }
 
@@ -1876,6 +1839,7 @@ class GroupModerationModule:
             captured_messages,
         )
         self._invalidate_fingerprint_cache()
+        self._schedule_local_retrain()
         self._sync_card_state()
 
         # 满警告升级封禁时在群里发简短自动撤回提示；高确定性广告号直接静默封清避免群控冲群时刷屏
@@ -2618,6 +2582,7 @@ class GroupModerationModule:
             captured_messages,
         )
         self._invalidate_fingerprint_cache()
+        self._schedule_local_retrain()
         self._sync_card_state()
 
         label = _format_target_label(target_info)
@@ -2848,6 +2813,7 @@ class GroupModerationModule:
             }
         )
         self._invalidate_fingerprint_cache()
+        self._schedule_local_retrain()
         self._sync_card_state()
         logger.info("Group moderation unkick succeeded: action_id=%s chat_id=%s target_id=%s", action_id, chat_id_str, target_id)
         return {"ok": True, "action_id": action_id, "target": target_info}

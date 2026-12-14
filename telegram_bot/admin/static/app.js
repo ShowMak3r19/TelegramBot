@@ -814,7 +814,7 @@ function renderDashboardKpis(data) {
     window.uiStudio?.onSettingsUpdated?.(tg.monitored_groups || []);
   }
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.8.0";
+    const versionText = project.version ? `v${project.version}` : "v1.9.0";
     const versionTextEl = document.getElementById("topbarVersionText");
     if (versionTextEl) {
       versionTextEl.textContent = versionText;
@@ -2094,8 +2094,13 @@ const GROUP_MOD_DETECTOR_LABELS = {
   manual: "人工指令",
   fingerprint: "广告指纹",
   sticker_fingerprint: "贴纸指纹",
-  ai: "AI 语义",
-  ai_burst: "AI + 多号复读",
+  custom_rule: "自定义黑名单",
+  local_rule: "本地规则",
+  local_ml: "本地模型",
+  local_hybrid: "规则+本地模型",
+  local_burst: "本地+多号复读",
+  ai: "历史AI记录",
+  ai_burst: "历史AI复读",
 };
 
 function formatGroupModerationTarget(item) {
@@ -2146,16 +2151,17 @@ function fillGroupModerationSettings(module, notice = "") {
   if (form.elements.enable_fingerprint_fast_match) {
     form.elements.enable_fingerprint_fast_match.checked = config.enable_fingerprint_fast_match !== false;
   }
-  if (form.elements.ai_enabled) {
-    form.elements.ai_enabled.checked = config.ai_enabled !== false;
+  if (form.elements.enable_local_rules) {
+    form.elements.enable_local_rules.checked = config.enable_local_rules !== false;
   }
-  setFormValue(form, "ai_warn_confidence", config.ai_warn_confidence ?? 0.78);
-  setFormValue(form, "ai_direct_ban_confidence", config.ai_direct_ban_confidence ?? 0.94);
+  if (form.elements.enable_local_ml_model) {
+    form.elements.enable_local_ml_model.checked = config.enable_local_ml_model !== false;
+  }
+  setFormValue(form, "warn_score_threshold", config.warn_score_threshold ?? 0.55);
+  setFormValue(form, "direct_ban_score_threshold", config.direct_ban_score_threshold ?? 0.85);
   setFormValue(form, "duplicate_burst_window_seconds", config.duplicate_burst_window_seconds ?? 300);
-  setFormValue(form, "ai_model", config.ai_model || "");
-  setFormValue(form, "ai_timeout_seconds", config.ai_timeout_seconds ?? 15);
-  setFormValue(form, "ai_few_shot_limit", config.ai_few_shot_limit ?? 15);
-  setFormValue(form, "ai_group_context", config.ai_group_context || "");
+  setFormLines(form, "custom_blacklist_keywords", config.custom_blacklist_keywords || []);
+  setFormLines(form, "custom_whitelist_keywords", config.custom_whitelist_keywords || []);
   setFormLines(form, "exempt_users", config.exempt_users || []);
 
   const stateEl = document.getElementById("groupModerationModuleState");
@@ -2207,17 +2213,29 @@ function fillGroupModerationSettings(module, notice = "") {
     }
   }
 
+  const modelMetaEl = document.getElementById("groupModerationModelMeta");
+  if (modelMetaEl) {
+    const lm = module.metrics?.local_model || {};
+    if (lm.ready) {
+      const fpNote = Number(lm.false_positive_docs || 0) > 0 ? ` · 误判反例 ${lm.false_positive_docs} 条` : "";
+      const capPct = Math.round(Number(lm.maturity_cap || 0) * 100);
+      modelMetaEl.textContent = `已就绪 · 去重广告 ${Number(lm.spam_docs || 0)} 条 / 正常发言 ${Number(lm.ham_docs || 0)} 条${fpNote} · 特征 ${Number(lm.vocab_size || 0)} 项（模型上限权重 ${capPct}%）${lm.trained_at ? ` · 训练于 ${lm.trained_at}` : ""}`;
+    } else {
+      modelMetaEl.textContent = `未就绪（需至少 5 条去重广告样本与 10 条正常聊天历史，当前 ${Number(lm.spam_docs || 0)} / ${Number(lm.ham_docs || 0)}）；可点击下方按钮立即重训。`;
+    }
+  }
+
   const saveState = document.getElementById("groupModerationSaveState");
   if (saveState) {
-    saveState.textContent = notice || "保存后新的群组管理指令与自动反广告策略会实时生效。";
+    saveState.textContent = notice || "保存后新的群组管理指令与纯本地反广告策略会实时生效。";
   }
   window.uiStudio?.refreshSummaryHub?.("moduleGroupModeration");
 }
 
 function collectGroupModerationSettings() {
   const form = document.getElementById("groupModerationSettingsForm");
-  const warnConf = Math.max(0.5, Math.min(0.99, Number(form.elements.ai_warn_confidence?.value ?? 0.78)));
-  const directConf = Math.max(warnConf, Math.min(1.0, Number(form.elements.ai_direct_ban_confidence?.value ?? 0.94)));
+  const warnTh = Math.max(0.3, Math.min(0.95, Number(form.elements.warn_score_threshold?.value ?? 0.55)));
+  const directTh = Math.max(warnTh, Math.min(1.0, Number(form.elements.direct_ban_score_threshold?.value ?? 0.85)));
   return {
     kick_command_prefixes: splitRows(form.elements.kick_command_prefixes.value),
     unkick_command_prefixes: splitRows(form.elements.unkick_command_prefixes.value),
@@ -2235,14 +2253,13 @@ function collectGroupModerationSettings() {
     warn_message_delete_after_seconds: Math.max(0, Math.min(600, Number(form.elements.warn_message_delete_after_seconds?.value ?? 30))),
     direct_ban_high_confidence: Boolean(form.elements.direct_ban_high_confidence?.checked),
     enable_fingerprint_fast_match: Boolean(form.elements.enable_fingerprint_fast_match?.checked),
-    ai_enabled: Boolean(form.elements.ai_enabled?.checked),
-    ai_warn_confidence: Number(warnConf.toFixed(2)),
-    ai_direct_ban_confidence: Number(directConf.toFixed(2)),
+    enable_local_rules: Boolean(form.elements.enable_local_rules?.checked),
+    enable_local_ml_model: Boolean(form.elements.enable_local_ml_model?.checked),
+    warn_score_threshold: Number(warnTh.toFixed(2)),
+    direct_ban_score_threshold: Number(directTh.toFixed(2)),
     duplicate_burst_window_seconds: Math.max(0, Math.min(3600, Number(form.elements.duplicate_burst_window_seconds?.value ?? 300))),
-    ai_model: String(form.elements.ai_model?.value || "").trim(),
-    ai_timeout_seconds: Math.max(5, Math.min(120, Number(form.elements.ai_timeout_seconds?.value ?? 15))),
-    ai_few_shot_limit: Math.max(0, Math.min(50, Number(form.elements.ai_few_shot_limit?.value ?? 15))),
-    ai_group_context: String(form.elements.ai_group_context?.value || "").trim(),
+    custom_blacklist_keywords: splitLines(form.elements.custom_blacklist_keywords?.value || ""),
+    custom_whitelist_keywords: splitLines(form.elements.custom_whitelist_keywords?.value || ""),
     exempt_users: splitLines(form.elements.exempt_users?.value || ""),
   };
 }
@@ -2744,8 +2761,80 @@ function closeGroupModerationAuditDialog() {
   return true;
 }
 
+async function triggerRetrainGroupModerationModel() {
+  const btn = document.getElementById("groupModerationRetrainBtn");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "重训中…";
+  }
+  try {
+    const res = await postJson("/api/modules/group_moderation/retrain", {});
+    if (res?.module) applyGroupModerationSnapshot(res.module);
+    if (res?.ok) {
+      const lm = res.local_model || {};
+      showToast(
+        lm.ready
+          ? `本地模型重训完成：${lm.spam_docs || 0} 条广告 / ${lm.ham_docs || 0} 条正常发言`
+          : "已完成扫描，但样本量暂不足以激活本地模型",
+        "success",
+      );
+    } else {
+      showToast(`重训失败：${res?.error || "未知错误"}`, "error");
+    }
+  } catch (error) {
+    showToast(`重训失败：${error.message}`, "error");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "一键重训本地模型";
+    }
+  }
+}
+
+async function triggerTestGroupModerationMessage() {
+  const textEl = document.getElementById("groupModerationTestText");
+  const senderEl = document.getElementById("groupModerationTestSender");
+  const resultEl = document.getElementById("groupModerationTestResult");
+  const btn = document.getElementById("groupModerationTestBtn");
+  const text = String(textEl?.value || "").trim();
+  const senderName = String(senderEl?.value || "").trim();
+  if (!text) {
+    showToast("请先输入测试消息内容", "info");
+    return;
+  }
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "识别中…";
+  }
+  try {
+    const res = await postJson("/api/modules/group_moderation/test_message", {
+      text,
+      sender_name: senderName,
+    });
+    if (res?.ok && res.result && resultEl) {
+      const r = res.result;
+      const pct = Math.round(Number(r.score || 0) * 100);
+      const detLabel = GROUP_MOD_DETECTOR_LABELS[r.detector] || r.detector || "本地引擎";
+      const mlNote = r.ml_prob > 0 ? ` · 模型概率 ${Math.round(r.ml_prob * 100)}% (+${Math.round(r.ml_contribution * 100)}%)` : "";
+      const reasonsText = Array.isArray(r.reasons) && r.reasons.length ? r.reasons.join("；") : "无异常特征";
+      resultEl.textContent = `判定：${r.decision_label}｜综合分 ${pct}%（${detLabel} · ${r.category}${mlNote}）｜命中：${reasonsText}`;
+    } else if (resultEl) {
+      resultEl.textContent = `测试失败：${res?.error || "未知错误"}`;
+    }
+  } catch (error) {
+    if (resultEl) resultEl.textContent = `测试失败：${error.message}`;
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "立即测试识别";
+    }
+  }
+}
+
 document.getElementById("groupModerationAuditBtn")?.addEventListener("click", openGroupModerationAuditDialog);
 document.getElementById("groupModerationAsideAuditBtn")?.addEventListener("click", openGroupModerationAuditDialog);
+document.getElementById("groupModerationRetrainBtn")?.addEventListener("click", triggerRetrainGroupModerationModel);
+document.getElementById("groupModerationTestBtn")?.addEventListener("click", triggerTestGroupModerationMessage);
 document.getElementById("groupModerationExportBtn")?.addEventListener("click", downloadGroupModerationSamples);
 document.getElementById("groupModerationDialogExport")?.addEventListener("click", downloadGroupModerationSamples);
 document.querySelectorAll("[data-close-group-moderation-audit]").forEach((el) => {
@@ -3976,7 +4065,7 @@ function renderTopbarVersionUpdateIndicator() {
 
   const project = state.status?.project || {};
   const update = state.imageUpdate || changelogState.data?.update || null;
-  const versionText = project.version ? `v${project.version}` : "v1.8.0";
+  const versionText = project.version ? `v${project.version}` : "v1.9.0";
   const hasUpdate = Boolean(update?.update_available && update?.latest_tag);
 
   topbarVersion.classList.toggle("has-update", hasUpdate);
@@ -4177,9 +4266,9 @@ function renderChangelogDialog() {
 
   const data = changelogState.data;
   const update = state.imageUpdate || data?.update || null;
-  const fallbackVersion = String(state.status?.project?.version || "1.8.0").replace(/^v/i, "");
+  const fallbackVersion = String(state.status?.project?.version || "1.9.0").replace(/^v/i, "");
   const currentVersion = String(data?.current_version || fallbackVersion).replace(/^v/i, "");
-  const currentTag = currentVersion ? `v${currentVersion}` : "v1.8.0";
+  const currentTag = currentVersion ? `v${currentVersion}` : "v1.9.0";
   if (badgeEl) badgeEl.textContent = `当前 ${currentTag}`;
   if (subtitleEl && data?.intro) subtitleEl.textContent = data.intro;
   if (refreshBtn) {

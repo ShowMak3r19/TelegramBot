@@ -255,7 +255,7 @@ class GroupModerationConfig:
     # 封禁前抓取该被封账号在当前群的近期发言条数上限（与本地归档合并去重）。
     capture_history_limit: int = 100
     database_path: str = "runtime/data/group_moderation.sqlite3"
-    # 自动反广告运行模式：off（关闭）| observe（观察仅记录）| warn_only（仅删消息并发警告）| enforce（完整阶梯+自动封禁）
+    # 自动反广告运行模式（100% 纯本地自动识别，不调用外部 AI）：off | observe | warn_only | enforce
     auto_moderation_mode: str = "off"
     # 老群友免审阈值：本群历史发言条数达到该值时跳过自动审核（0 表示不按发言数免审）
     trusted_min_history_messages: int = 10
@@ -269,24 +269,22 @@ class GroupModerationConfig:
     warn_message_delete_after_seconds: int = 30
     # 是否允许高确定性广告直接封禁（跳过警告阶梯）
     direct_ban_high_confidence: bool = True
-    # 触发删除并警告的 AI 最低置信度（0.50~0.99）
-    ai_warn_confidence: float = 0.78
-    # 触发高确定性直接封禁的 AI 最低置信度（0.80~1.00）
-    ai_direct_ban_confidence: float = 0.94
+    # 触发删除并警告的本地风险分阈值（0.30~0.95）
+    warn_score_threshold: float = 0.55
+    # 触发高确定性直接封禁的本地风险分阈值（0.60~1.00）
+    direct_ban_score_threshold: float = 0.85
     # 多号同文案群控刷屏判定窗口秒数（0 表示关闭）
     duplicate_burst_window_seconds: int = 300
-    # 是否启用已封禁广告文本指纹与贴纸快筛
+    # 三层本地识别开关：指纹与贴纸快筛 / 反混淆与黑灰产意图规则 / 本地自学习统计模型
     enable_fingerprint_fast_match: bool = True
-    # 是否启用 AI 语义判定（复用系统「AI 服务 → 回复服务」连接与密钥）
-    ai_enabled: bool = True
-    # 可选：单独指定反广告审核模型（留空则沿用默认回复模型）
-    ai_model: str = ""
-    ai_timeout_seconds: float = 15.0
-    ai_max_tokens: int = 300
-    # 注入 AI 参考提示词的近期已封禁样本条数上限
-    ai_few_shot_limit: int = 15
-    # 可选：补充群聊主题背景，帮助 AI 区分正常术语与黑灰产广告
-    ai_group_context: str = ""
+    enable_local_rules: bool = True
+    enable_local_ml_model: bool = True
+    # 本地自学习模型持久化路径
+    local_model_path: str = "runtime/data/group_moderation_local_model.json"
+    # 自定义本地黑名单词条（支持普通文本或 re:正则表达式）
+    custom_blacklist_keywords: list[str] = field(default_factory=list)
+    # 自定义本地白名单词条（命中直接放行，保护群内正常术语）
+    custom_whitelist_keywords: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -1009,15 +1007,18 @@ def group_moderation_config_from_dict(data: Any) -> GroupModerationConfig:
     allowed_groups = _clean_string_list(raw_allowed) if isinstance(raw_allowed, list) else list(defaults.allowed_groups)
     raw_exempt = data.get("exempt_users")
     exempt_users = _clean_string_list(raw_exempt) if isinstance(raw_exempt, list) else list(defaults.exempt_users)
+    raw_bl = data.get("custom_blacklist_keywords")
+    custom_bl = _clean_string_list(raw_bl) if isinstance(raw_bl, list) else list(defaults.custom_blacklist_keywords)
+    raw_wl = data.get("custom_whitelist_keywords")
+    custom_wl = _clean_string_list(raw_wl) if isinstance(raw_wl, list) else list(defaults.custom_whitelist_keywords)
     mode = str(data.get("auto_moderation_mode") or defaults.auto_moderation_mode).strip().lower()
     if mode not in {"off", "observe", "warn_only", "enforce"}:
         mode = defaults.auto_moderation_mode
-    warn_conf = max(0.5, min(0.99, _float_or_default(data.get("ai_warn_confidence"), defaults.ai_warn_confidence)))
-    direct_conf = max(
-        warn_conf,
-        min(1.0, _float_or_default(data.get("ai_direct_ban_confidence"), defaults.ai_direct_ban_confidence)),
+    warn_score = max(0.30, min(0.95, _float_or_default(data.get("warn_score_threshold"), defaults.warn_score_threshold)))
+    direct_score = max(
+        warn_score,
+        min(1.0, _float_or_default(data.get("direct_ban_score_threshold"), defaults.direct_ban_score_threshold)),
     )
-    ai_timeout = max(5.0, min(120.0, _float_or_default(data.get("ai_timeout_seconds"), defaults.ai_timeout_seconds)))
     return GroupModerationConfig(
         kick_command_prefixes=_list_or_default(data.get("kick_command_prefixes"), defaults.kick_command_prefixes),
         unkick_command_prefixes=_list_or_default(data.get("unkick_command_prefixes"), defaults.unkick_command_prefixes),
@@ -1058,8 +1059,8 @@ def group_moderation_config_from_dict(data: Any) -> GroupModerationConfig:
         direct_ban_high_confidence=bool(
             data.get("direct_ban_high_confidence", defaults.direct_ban_high_confidence)
         ),
-        ai_warn_confidence=round(warn_conf, 2),
-        ai_direct_ban_confidence=round(direct_conf, 2),
+        warn_score_threshold=round(warn_score, 2),
+        direct_ban_score_threshold=round(direct_score, 2),
         duplicate_burst_window_seconds=_clamped_int(
             data.get("duplicate_burst_window_seconds"),
             defaults.duplicate_burst_window_seconds,
@@ -1069,12 +1070,12 @@ def group_moderation_config_from_dict(data: Any) -> GroupModerationConfig:
         enable_fingerprint_fast_match=bool(
             data.get("enable_fingerprint_fast_match", defaults.enable_fingerprint_fast_match)
         ),
-        ai_enabled=bool(data.get("ai_enabled", defaults.ai_enabled)),
-        ai_model=str(data.get("ai_model") or "").strip(),
-        ai_timeout_seconds=round(ai_timeout, 1),
-        ai_max_tokens=_clamped_int(data.get("ai_max_tokens"), defaults.ai_max_tokens, 64, 2000),
-        ai_few_shot_limit=_clamped_int(data.get("ai_few_shot_limit"), defaults.ai_few_shot_limit, 0, 50),
-        ai_group_context=str(data.get("ai_group_context") or "").strip()[:1000],
+        enable_local_rules=bool(data.get("enable_local_rules", defaults.enable_local_rules)),
+        enable_local_ml_model=bool(data.get("enable_local_ml_model", defaults.enable_local_ml_model)),
+        local_model_path=str(data.get("local_model_path") or defaults.local_model_path).strip()
+        or defaults.local_model_path,
+        custom_blacklist_keywords=custom_bl,
+        custom_whitelist_keywords=custom_wl,
     )
 
 

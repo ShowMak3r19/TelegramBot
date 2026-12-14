@@ -720,6 +720,25 @@ class AdminServer:
                             },
                             status,
                         )
+                    elif parsed.path == "/api/modules/group_moderation/retrain":
+                        result = app.retrain_group_moderation_local_model()
+                        module = app.modules.get("group_moderation")
+                        status = HTTPStatus.OK if result.get("ok") else HTTPStatus.CONFLICT
+                        self._json(
+                            {
+                                **result,
+                                "module": module.card.__dict__ if module else None,
+                            },
+                            status,
+                        )
+                    elif parsed.path == "/api/modules/group_moderation/test_message":
+                        body = self._body_json()
+                        result = app.test_group_moderation_message(
+                            text=str(body.get("text") or ""),
+                            sender_name=str(body.get("sender_name") or ""),
+                        )
+                        status = HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST
+                        self._json(result, status)
                     elif parsed.path == "/api/ui/wallpaper":
                         body = self._body_json(max_bytes=MAX_WALLPAPER_BODY_BYTES)
                         _prefs_path, wallpapers_dir = resolve_ui_paths(app)

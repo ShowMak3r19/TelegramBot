@@ -733,6 +733,22 @@ class TelegramBotApplication:
             reason=reason,
         )
 
+    def retrain_group_moderation_local_model(self) -> dict[str, Any]:
+        module = self.modules.get("group_moderation")
+        if module is None or not hasattr(module, "retrain_local_model"):
+            return {"ok": False, "error": "群组管理模块不可用"}
+        meta = module.retrain_local_model()
+        return {"ok": True, "local_model": meta}
+
+    def test_group_moderation_message(self, *, text: str, sender_name: str = "") -> dict[str, Any]:
+        module = self.modules.get("group_moderation")
+        if module is None or not hasattr(module, "evaluate_test_message"):
+            return {"ok": False, "error": "群组管理模块不可用"}
+        cleaned = str(text or "").strip()
+        if not cleaned:
+            return {"ok": False, "error": "请输入需要测试的消息内容"}
+        return {"ok": True, "result": module.evaluate_test_message(cleaned, sender_name=sender_name)}
+
     def query_magnet_channel_history(
         self,
         *,
