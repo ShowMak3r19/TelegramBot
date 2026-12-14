@@ -292,7 +292,7 @@ def create_default_registry(
             ModuleCard(
                 id="group_moderation",
                 name="群组管理",
-                description="回复广告消息发送 /kick 一键删除历史消息并封禁，支持 /unkick 解封与广告发言样本归档。",
+                description="支持 /kick、/unkick、/unwarn 手动群管，以及基于指纹快筛与 AI 语义判定的自动反广告（观察 / 仅警告 / 7 天阶梯自动封禁）。",
                 category="automation",
                 enabled=config.modules.group_moderation,
                 config=asdict(config.group_moderation),
@@ -300,6 +300,7 @@ def create_default_registry(
             config.group_moderation,
             project_root,
             chat_history,
+            config.ai,
         )
     )
     registry.register(

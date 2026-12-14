@@ -634,8 +634,13 @@ class TelegramBotApplication:
                 "counts": {
                     "all": 0,
                     "kick": 0,
+                    "auto_ban": 0,
+                    "auto_warn": 0,
+                    "auto_observe": 0,
+                    "unwarn": 0,
                     "unkick": 0,
                     "failed": 0,
+                    "false_positive": 0,
                     "spam_messages": 0,
                     "unique_banned_targets": 0,
                 },
@@ -696,6 +701,37 @@ class TelegramBotApplication:
             self.loop,
         )
         return future.result(timeout=30)
+
+    def mark_group_moderation_false_positive(self, action_id: int, *, reason: str = "") -> dict[str, Any]:
+        module = self.modules.get("group_moderation")
+        if module is None or not hasattr(module, "mark_action_false_positive"):
+            return {"ok": False, "error": "群组管理模块不可用"}
+        return module.mark_action_false_positive(action_id, reason=reason)
+
+    def revoke_group_moderation_warnings(
+        self,
+        *,
+        chat_id: str,
+        target_id: str,
+        target_name: str = "",
+        target_username: str = "",
+        target_kind: str = "user",
+        chat_title: str = "",
+        reason: str = "",
+    ) -> dict[str, Any]:
+        module = self.modules.get("group_moderation")
+        if module is None or not hasattr(module, "revoke_target_warnings"):
+            return {"ok": False, "error": "群组管理模块不可用"}
+        return module.revoke_target_warnings(
+            chat_id=chat_id,
+            target_id=target_id,
+            target_name=target_name,
+            target_username=target_username,
+            target_kind=target_kind,
+            chat_title=chat_title,
+            source="admin_ui",
+            reason=reason,
+        )
 
     def query_magnet_channel_history(
         self,

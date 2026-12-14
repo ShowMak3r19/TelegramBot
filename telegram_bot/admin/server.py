@@ -680,6 +680,46 @@ class AdminServer:
                             },
                             status,
                         )
+                    elif parsed.path == "/api/modules/group_moderation/false_positive":
+                        body = self._body_json()
+                        try:
+                            action_id = int(body.get("action_id") or 0)
+                        except (TypeError, ValueError):
+                            self._json({"ok": False, "error": "invalid action_id"}, HTTPStatus.BAD_REQUEST)
+                            return
+                        result = app.mark_group_moderation_false_positive(
+                            action_id,
+                            reason=str(body.get("reason") or "").strip(),
+                        )
+                        module = app.modules.get("group_moderation")
+                        status = HTTPStatus.OK if result.get("ok") else HTTPStatus.NOT_FOUND
+                        self._json(
+                            {
+                                **result,
+                                "module": module.card.__dict__ if module else None,
+                            },
+                            status,
+                        )
+                    elif parsed.path == "/api/modules/group_moderation/unwarn":
+                        body = self._body_json()
+                        result = app.revoke_group_moderation_warnings(
+                            chat_id=str(body.get("chat_id") or "").strip(),
+                            target_id=str(body.get("target_id") or "").strip(),
+                            target_name=str(body.get("target_name") or "").strip(),
+                            target_username=str(body.get("target_username") or "").strip(),
+                            target_kind=str(body.get("target_kind") or "user").strip(),
+                            chat_title=str(body.get("chat_title") or "").strip(),
+                            reason=str(body.get("reason") or "").strip(),
+                        )
+                        module = app.modules.get("group_moderation")
+                        status = HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST
+                        self._json(
+                            {
+                                **result,
+                                "module": module.card.__dict__ if module else None,
+                            },
+                            status,
+                        )
                     elif parsed.path == "/api/ui/wallpaper":
                         body = self._body_json(max_bytes=MAX_WALLPAPER_BODY_BYTES)
                         _prefs_path, wallpapers_dir = resolve_ui_paths(app)

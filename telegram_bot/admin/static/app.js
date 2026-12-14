@@ -814,7 +814,7 @@ function renderDashboardKpis(data) {
     window.uiStudio?.onSettingsUpdated?.(tg.monitored_groups || []);
   }
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.7.0";
+    const versionText = project.version ? `v${project.version}` : "v1.8.0";
     const versionTextEl = document.getElementById("topbarVersionText");
     if (versionTextEl) {
       versionTextEl.textContent = versionText;
@@ -2080,6 +2080,22 @@ const groupModerationAuditState = {
   expanded: new Map(),
   loadingDetail: new Set(),
   unkickingIds: new Set(),
+  markingFpIds: new Set(),
+};
+
+const GROUP_MOD_MODE_META = {
+  off: { label: "自动反广告：已关闭", cls: "" },
+  observe: { label: "自动反广告：观察模式", cls: "warn" },
+  warn_only: { label: "自动反广告：仅删+警告", cls: "warn" },
+  enforce: { label: "自动反广告：阶梯自动封禁", cls: "enabled" },
+};
+
+const GROUP_MOD_DETECTOR_LABELS = {
+  manual: "人工指令",
+  fingerprint: "广告指纹",
+  sticker_fingerprint: "贴纸指纹",
+  ai: "AI 语义",
+  ai_burst: "AI + 多号复读",
 };
 
 function formatGroupModerationTarget(item) {
@@ -2108,6 +2124,7 @@ function fillGroupModerationSettings(module, notice = "") {
   if (!form) return;
   setFormValue(form, "kick_command_prefixes", (config.kick_command_prefixes || ["/kick"]).join("\n"));
   setFormValue(form, "unkick_command_prefixes", (config.unkick_command_prefixes || ["/unkick"]).join("\n"));
+  setFormValue(form, "unwarn_command_prefixes", (config.unwarn_command_prefixes || ["/unwarn"]).join("\n"));
   setFormLines(form, "allowed_groups", config.allowed_groups || []);
   form.elements.delete_all_messages.checked = config.delete_all_messages !== false;
   form.elements.report_spam.checked = Boolean(config.report_spam);
@@ -2115,50 +2132,118 @@ function fillGroupModerationSettings(module, notice = "") {
   setFormValue(form, "feedback_delete_after_seconds", config.feedback_delete_after_seconds ?? 3);
   setFormValue(form, "capture_history_limit", config.capture_history_limit ?? 100);
 
+  const autoMode = ["off", "observe", "warn_only", "enforce"].includes(config.auto_moderation_mode)
+    ? config.auto_moderation_mode
+    : "off";
+  setFormValue(form, "auto_moderation_mode", autoMode);
+  setFormValue(form, "trusted_min_history_messages", config.trusted_min_history_messages ?? 10);
+  setFormValue(form, "warn_limit", config.warn_limit ?? 2);
+  setFormValue(form, "warn_window_days", config.warn_window_days ?? 7);
+  setFormValue(form, "warn_message_delete_after_seconds", config.warn_message_delete_after_seconds ?? 30);
+  if (form.elements.direct_ban_high_confidence) {
+    form.elements.direct_ban_high_confidence.checked = config.direct_ban_high_confidence !== false;
+  }
+  if (form.elements.enable_fingerprint_fast_match) {
+    form.elements.enable_fingerprint_fast_match.checked = config.enable_fingerprint_fast_match !== false;
+  }
+  if (form.elements.ai_enabled) {
+    form.elements.ai_enabled.checked = config.ai_enabled !== false;
+  }
+  setFormValue(form, "ai_warn_confidence", config.ai_warn_confidence ?? 0.78);
+  setFormValue(form, "ai_direct_ban_confidence", config.ai_direct_ban_confidence ?? 0.94);
+  setFormValue(form, "duplicate_burst_window_seconds", config.duplicate_burst_window_seconds ?? 300);
+  setFormValue(form, "ai_model", config.ai_model || "");
+  setFormValue(form, "ai_timeout_seconds", config.ai_timeout_seconds ?? 15);
+  setFormValue(form, "ai_few_shot_limit", config.ai_few_shot_limit ?? 15);
+  setFormValue(form, "ai_group_context", config.ai_group_context || "");
+  setFormLines(form, "exempt_users", config.exempt_users || []);
+
   const stateEl = document.getElementById("groupModerationModuleState");
   if (stateEl) {
     stateEl.textContent = module.enabled ? "模块已启用" : "模块未启用";
     stateEl.className = `tag ${module.enabled ? "enabled" : "disabled"}`;
   }
 
+  const autoModeEl = document.getElementById("groupModerationAutoMode");
+  if (autoModeEl) {
+    const meta = GROUP_MOD_MODE_META[autoMode] || GROUP_MOD_MODE_META.off;
+    autoModeEl.textContent = meta.label;
+    autoModeEl.className = `tag ${meta.cls}`.trim();
+  }
+
   const counts = module.metrics?.counts || {};
   const countsEl = document.getElementById("groupModerationCounts");
   if (countsEl) {
-    countsEl.textContent = `封禁 ${Number(counts.kick || 0)} · 解封 ${Number(counts.unkick || 0)} · 样本 ${Number(counts.spam_messages || 0)} 条`;
+    const parts = [
+      `封禁 ${Number(counts.kick || 0)}`,
+      `警告 ${Number(counts.auto_warn || 0)}`,
+    ];
+    if (Number(counts.auto_observe || 0) > 0) {
+      parts.push(`观察 ${Number(counts.auto_observe || 0)}`);
+    }
+    parts.push(`样本 ${Number(counts.spam_messages || 0)} 条`);
+    countsEl.textContent = parts.join(" · ");
   }
 
   const last = module.metrics?.last || {};
   const lastEl = document.getElementById("groupModerationLast");
   if (lastEl) {
     if (last && last.id) {
-      const actionLabel = last.status === "failed" ? "失败" : last.action === "unkick" ? "已解封" : "已封禁";
+      const actionMap = {
+        kick: "手动封禁",
+        auto_ban: "自动封禁",
+        auto_warn: "自动警告",
+        auto_observe: "观察命中",
+        unwarn: "撤销警告",
+        unkick: "已解封",
+      };
+      const actionLabel = last.status === "failed" ? "失败" : (actionMap[last.action] || "已记录");
       const chatLabel = last.chat_title || last.chat_id || "未知群组";
       const targetLabel = formatGroupModerationTarget(last);
       const sampleLabel = Number(last.captured_message_count || 0) > 0 ? ` · 归档 ${last.captured_message_count} 条发言` : "";
       lastEl.textContent = `${last.created_at || ""} · [${actionLabel}] ${chatLabel} → ${targetLabel}${sampleLabel}${last.detail ? `（${last.detail}）` : ""}`;
     } else {
-      lastEl.textContent = "暂无封禁或解封记录";
+      lastEl.textContent = "暂无封禁、警告或观察记录";
     }
   }
 
   const saveState = document.getElementById("groupModerationSaveState");
   if (saveState) {
-    saveState.textContent = notice || "保存后新的群组管理指令会实时使用新配置。";
+    saveState.textContent = notice || "保存后新的群组管理指令与自动反广告策略会实时生效。";
   }
   window.uiStudio?.refreshSummaryHub?.("moduleGroupModeration");
 }
 
 function collectGroupModerationSettings() {
   const form = document.getElementById("groupModerationSettingsForm");
+  const warnConf = Math.max(0.5, Math.min(0.99, Number(form.elements.ai_warn_confidence?.value ?? 0.78)));
+  const directConf = Math.max(warnConf, Math.min(1.0, Number(form.elements.ai_direct_ban_confidence?.value ?? 0.94)));
   return {
     kick_command_prefixes: splitRows(form.elements.kick_command_prefixes.value),
     unkick_command_prefixes: splitRows(form.elements.unkick_command_prefixes.value),
+    unwarn_command_prefixes: splitRows(form.elements.unwarn_command_prefixes?.value || "/unwarn"),
     allowed_groups: splitLines(form.elements.allowed_groups.value),
     delete_all_messages: form.elements.delete_all_messages.checked,
     report_spam: form.elements.report_spam.checked,
     delete_command: form.elements.delete_command.checked,
     feedback_delete_after_seconds: Math.max(0, Math.min(60, Number(form.elements.feedback_delete_after_seconds.value || 0))),
     capture_history_limit: Math.max(1, Math.min(500, Number(form.elements.capture_history_limit.value || 100))),
+    auto_moderation_mode: String(form.elements.auto_moderation_mode?.value || "off").trim(),
+    trusted_min_history_messages: Math.max(0, Math.min(10000, Number(form.elements.trusted_min_history_messages?.value ?? 10))),
+    warn_limit: Math.max(1, Math.min(20, Number(form.elements.warn_limit?.value ?? 2))),
+    warn_window_days: Math.max(1, Math.min(365, Number(form.elements.warn_window_days?.value ?? 7))),
+    warn_message_delete_after_seconds: Math.max(0, Math.min(600, Number(form.elements.warn_message_delete_after_seconds?.value ?? 30))),
+    direct_ban_high_confidence: Boolean(form.elements.direct_ban_high_confidence?.checked),
+    enable_fingerprint_fast_match: Boolean(form.elements.enable_fingerprint_fast_match?.checked),
+    ai_enabled: Boolean(form.elements.ai_enabled?.checked),
+    ai_warn_confidence: Number(warnConf.toFixed(2)),
+    ai_direct_ban_confidence: Number(directConf.toFixed(2)),
+    duplicate_burst_window_seconds: Math.max(0, Math.min(3600, Number(form.elements.duplicate_burst_window_seconds?.value ?? 300))),
+    ai_model: String(form.elements.ai_model?.value || "").trim(),
+    ai_timeout_seconds: Math.max(5, Math.min(120, Number(form.elements.ai_timeout_seconds?.value ?? 15))),
+    ai_few_shot_limit: Math.max(0, Math.min(50, Number(form.elements.ai_few_shot_limit?.value ?? 15))),
+    ai_group_context: String(form.elements.ai_group_context?.value || "").trim(),
+    exempt_users: splitLines(form.elements.exempt_users?.value || ""),
   };
 }
 
@@ -2324,8 +2409,24 @@ function renderGroupModerationMessagesDrawer(actionId) {
         ? `<span class="tag">转发${msg.forward_from ? ` · ${escapeHtml(msg.forward_from)}` : ""}</span>`
         : "";
       const triggerTag = msg.is_trigger ? `<span class="tag warn">触发消息</span>` : "";
-      const sourceLabel = msg.raw_meta?.source === "local_chat_history" ? "本地归档补全" : msg.raw_meta?.source === "trigger" ? "被回复消息" : "群聊抓取";
-      const content = String(msg.text || "").trim() || (msg.has_media ? `[仅媒体：${msg.media_type || "media"}]` : "[空文本]");
+      const sourceLabel =
+        msg.raw_meta?.source === "local_chat_history"
+          ? "本地归档补全"
+          : msg.raw_meta?.source === "trigger"
+            ? "被回复消息"
+            : msg.raw_meta?.source === "auto_trigger"
+              ? "自动识别触发"
+              : "群聊抓取";
+      const extraMediaParts = [];
+      if (msg.raw_meta?.sticker_set_short_name) extraMediaParts.push(`贴纸包:${msg.raw_meta.sticker_set_short_name}`);
+      if (msg.raw_meta?.sticker_emoji) extraMediaParts.push(`表情:${msg.raw_meta.sticker_emoji}`);
+      if (msg.raw_meta?.contact_name || msg.raw_meta?.contact_phone) {
+        extraMediaParts.push(`名片:${[msg.raw_meta.contact_name, msg.raw_meta.contact_phone].filter(Boolean).join(" ")}`);
+      }
+      const fallbackMedia = msg.has_media
+        ? `[仅媒体：${msg.media_type || "media"}${extraMediaParts.length ? ` · ${extraMediaParts.join(" / ")}` : ""}]`
+        : "[空文本]";
+      const content = String(msg.text || "").trim() || fallbackMedia;
       return `
         <div class="mod-msg-row">
           <div class="mod-msg-meta">
@@ -2359,8 +2460,11 @@ function renderGroupModerationAuditList() {
 
   metaEl.innerHTML = `
     <span class="tag">总记录 ${totalCount} 条</span>
-    <span class="tag enabled">已封禁 ${Number(counts.kick || 0)}</span>
+    <span class="tag enabled">已封禁 ${Number(counts.kick || 0)}${Number(counts.auto_ban || 0) ? ` (自动 ${Number(counts.auto_ban || 0)})` : ""}</span>
+    <span class="tag warn">警告 ${Number(counts.auto_warn || 0)}</span>
+    ${Number(counts.auto_observe || 0) ? `<span class="tag">观察 ${Number(counts.auto_observe || 0)}</span>` : ""}
     <span class="tag">已解封 ${Number(counts.unkick || 0)}</span>
+    ${Number(counts.false_positive || 0) ? `<span class="tag">误判 ${Number(counts.false_positive || 0)}</span>` : ""}
     ${Number(counts.failed || 0) ? `<span class="tag disabled">失败 ${Number(counts.failed || 0)}</span>` : ""}
     <span class="tag">独立封禁账号 ${Number(counts.unique_banned_targets || 0)} 个</span>
     <span class="tag enabled">已归档广告发言 ${Number(counts.spam_messages || 0)} 条</span>
@@ -2386,17 +2490,39 @@ function renderGroupModerationAuditList() {
     .map((item) => {
       const actionId = Number(item.id || 0);
       const isFailed = item.status === "failed";
-      const isKick = item.action === "kick";
-      const badgeClass = isFailed ? "disabled" : isKick ? "warn" : "enabled";
-      const badgeText = isFailed ? "执行失败" : isKick ? "删除并封禁" : "已解封";
-      const sourceText = item.source === "admin_ui" ? "管理后台" : "群内指令";
+      const isBan = item.action === "kick" || item.action === "auto_ban";
+      const isAutoAction = item.action === "auto_ban" || item.action === "auto_warn" || item.action === "auto_observe";
+      const isFp = Boolean(item.false_positive);
+      const badgeMap = {
+        kick: { cls: "warn", text: "删除并封禁" },
+        auto_ban: { cls: "warn", text: "自动封禁" },
+        auto_warn: { cls: "warn", text: "删消息并警告" },
+        auto_observe: { cls: "", text: "观察命中" },
+        unwarn: { cls: "enabled", text: "撤销警告" },
+        unkick: { cls: "enabled", text: "已解封" },
+      };
+      const badgeMeta = isFailed ? { cls: "disabled", text: "执行失败" } : (badgeMap[item.action] || { cls: "", text: item.action || "记录" });
+      const sourceText =
+        item.source === "admin_ui"
+          ? "管理后台"
+          : item.source === "auto_moderation"
+            ? "自动反广告"
+            : "群内指令";
       const targetLabel = formatGroupModerationTarget(item);
       const chatLabel = item.chat_title || item.chat_id || "未知群组";
       const msgCount = Number(item.captured_message_count || 0);
       const isExpanded = groupModerationAuditState.expanded.has(actionId) || groupModerationAuditState.loadingDetail.has(actionId);
       const unkicking = groupModerationAuditState.unkickingIds.has(actionId);
+      const markingFp = groupModerationAuditState.markingFpIds.has(actionId);
       const triggerPreview = String(item.trigger_text || "").trim();
       const flags = [];
+      if (isFp) flags.push("已标误判");
+      if (item.category) flags.push(item.category);
+      if (item.detector) {
+        const detLabel = GROUP_MOD_DETECTOR_LABELS[item.detector] || item.detector;
+        const confPct = Number(item.confidence || 0) > 0 ? ` · ${Math.round(Number(item.confidence) * 100)}%` : "";
+        flags.push(`${detLabel}${confPct}`);
+      }
       if (item.target_is_bot) flags.push("Bot");
       if (item.target_is_scam) flags.push("Scam");
       if (item.target_is_fake) flags.push("Fake");
@@ -2408,7 +2534,7 @@ function renderGroupModerationAuditList() {
         <article class="magnet-history-item mod-audit-item" data-mod-action-id="${actionId}">
           <div class="mod-audit-head">
             <div class="mod-audit-title-wrap">
-              <span class="tag ${badgeClass}">${badgeText}</span>
+              <span class="tag ${badgeMeta.cls}">${badgeMeta.text}</span>
               <span class="mod-audit-target">${escapeHtml(targetLabel)}</span>
               ${item.target_id ? `<span class="tag">ID: ${escapeHtml(item.target_id)}</span>` : ""}
               ${flags.map((f) => `<span class="tag">${escapeHtml(f)}</span>`).join("")}
@@ -2424,12 +2550,17 @@ function renderGroupModerationAuditList() {
                 : ""
             }
             ${
-              isKick && !isFailed && item.chat_id && item.target_id
+              isBan && !isFailed && item.chat_id && item.target_id
                 ? `<button type="button" class="ghost-btn compact-btn" data-mod-unkick="${actionId}"${unkicking ? " disabled" : ""}>${unkicking ? "解封中…" : "一键解封"}</button>`
                 : ""
             }
             ${
-              item.target_id
+              isAutoAction && !isFailed && !isFp
+                ? `<button type="button" class="ghost-btn compact-btn" data-mod-mark-fp="${actionId}"${markingFp ? " disabled" : ""}>${markingFp ? "处理中…" : item.action === "auto_warn" ? "撤销警告 / 标误判" : "标为误判"}</button>`
+                : ""
+            }
+            ${
+              item.target_id && isBan
                 ? `<button type="button" class="ghost-btn compact-btn" data-mod-copy-unkick="${escapeHtml(item.target_id)}">复制 /unkick</button>`
                 : ""
             }
@@ -2542,6 +2673,40 @@ async function triggerAdminUnkick(actionId) {
   }
 }
 
+async function triggerAdminMarkFalsePositive(actionId) {
+  const items = Array.isArray(groupModerationAuditState.data?.items) ? groupModerationAuditState.data.items : [];
+  const record = items.find((item) => Number(item.id) === Number(actionId));
+  if (!record || groupModerationAuditState.markingFpIds.has(actionId)) return;
+  const label = formatGroupModerationTarget(record);
+  const promptText =
+    record.action === "auto_warn"
+      ? `确定将 ${label} 的这次自动警告标为误判并撤销该次警告吗？系统将同时把这条发言加入正常反例。`
+      : `确定将 ${label} 的这条识别记录标为误判吗？系统将把这条发言加入正常反例并排除指纹匹配。`;
+  if (!window.confirm(promptText)) return;
+
+  groupModerationAuditState.markingFpIds.add(actionId);
+  renderGroupModerationAuditList();
+  try {
+    const res = await postJson("/api/modules/group_moderation/false_positive", {
+      action_id: actionId,
+      reason: "后台标记误判",
+    });
+    if (res?.module) applyGroupModerationSnapshot(res.module);
+    if (res?.ok) {
+      const revoked = Number(res.revoked_warnings || 0);
+      showToast(revoked > 0 ? `已标为误判并撤销 ${revoked} 条警告` : "已标为误判并更新反例", "success");
+      await fetchGroupModerationAuditPage({ silent: true, scrollTop: false });
+    } else {
+      showToast(`标记失败：${res?.error || "未知错误"}`, "error");
+    }
+  } catch (error) {
+    showToast(`标记失败：${error.message}`, "error");
+  } finally {
+    groupModerationAuditState.markingFpIds.delete(actionId);
+    renderGroupModerationAuditList();
+  }
+}
+
 function openGroupModerationAuditDialog() {
   const dialog = document.getElementById("groupModerationAuditDialog");
   if (!dialog) return;
@@ -2633,6 +2798,12 @@ document.getElementById("groupModerationAuditList")?.addEventListener("click", (
   if (unkickBtn) {
     const actionId = Number(unkickBtn.dataset.modUnkick || 0);
     if (actionId > 0) void triggerAdminUnkick(actionId);
+    return;
+  }
+  const fpBtn = event.target.closest("[data-mod-mark-fp]");
+  if (fpBtn) {
+    const actionId = Number(fpBtn.dataset.modMarkFp || 0);
+    if (actionId > 0) void triggerAdminMarkFalsePositive(actionId);
     return;
   }
   const copyBtn = event.target.closest("[data-mod-copy-unkick]");
@@ -3805,7 +3976,7 @@ function renderTopbarVersionUpdateIndicator() {
 
   const project = state.status?.project || {};
   const update = state.imageUpdate || changelogState.data?.update || null;
-  const versionText = project.version ? `v${project.version}` : "v1.7.0";
+  const versionText = project.version ? `v${project.version}` : "v1.8.0";
   const hasUpdate = Boolean(update?.update_available && update?.latest_tag);
 
   topbarVersion.classList.toggle("has-update", hasUpdate);
@@ -4006,9 +4177,9 @@ function renderChangelogDialog() {
 
   const data = changelogState.data;
   const update = state.imageUpdate || data?.update || null;
-  const fallbackVersion = String(state.status?.project?.version || "1.7.0").replace(/^v/i, "");
+  const fallbackVersion = String(state.status?.project?.version || "1.8.0").replace(/^v/i, "");
   const currentVersion = String(data?.current_version || fallbackVersion).replace(/^v/i, "");
-  const currentTag = currentVersion ? `v${currentVersion}` : "v1.7.0";
+  const currentTag = currentVersion ? `v${currentVersion}` : "v1.8.0";
   if (badgeEl) badgeEl.textContent = `当前 ${currentTag}`;
   if (subtitleEl && data?.intro) subtitleEl.textContent = data.intro;
   if (refreshBtn) {

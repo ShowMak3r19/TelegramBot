@@ -244,6 +244,7 @@ class AutoForwardConfig:
 class GroupModerationConfig:
     kick_command_prefixes: list[str] = field(default_factory=lambda: ["/kick"])
     unkick_command_prefixes: list[str] = field(default_factory=lambda: ["/unkick"])
+    unwarn_command_prefixes: list[str] = field(default_factory=lambda: ["/unwarn"])
     # 留空时沿用全局监听群组；填写群 ID 或 @用户名 后仅在白名单内生效。
     allowed_groups: list[str] = field(default_factory=list)
     delete_all_messages: bool = True
@@ -254,6 +255,38 @@ class GroupModerationConfig:
     # 封禁前抓取该被封账号在当前群的近期发言条数上限（与本地归档合并去重）。
     capture_history_limit: int = 100
     database_path: str = "runtime/data/group_moderation.sqlite3"
+    # 自动反广告运行模式：off（关闭）| observe（观察仅记录）| warn_only（仅删消息并发警告）| enforce（完整阶梯+自动封禁）
+    auto_moderation_mode: str = "off"
+    # 老群友免审阈值：本群历史发言条数达到该值时跳过自动审核（0 表示不按发言数免审）
+    trusted_min_history_messages: int = 10
+    # 额外免审白名单账号（用户 ID 或 @用户名）
+    exempt_users: list[str] = field(default_factory=list)
+    # 滚动窗口内警告次数上限：达到该次数后再发违规广告即自动封禁并删全历史
+    warn_limit: int = 2
+    # 警告累计滚动窗口天数（默认 7 天）
+    warn_window_days: int = 7
+    # 群内自动警告提示的自毁秒数（0 表示不自动撤回）
+    warn_message_delete_after_seconds: int = 30
+    # 是否允许高确定性广告直接封禁（跳过警告阶梯）
+    direct_ban_high_confidence: bool = True
+    # 触发删除并警告的 AI 最低置信度（0.50~0.99）
+    ai_warn_confidence: float = 0.78
+    # 触发高确定性直接封禁的 AI 最低置信度（0.80~1.00）
+    ai_direct_ban_confidence: float = 0.94
+    # 多号同文案群控刷屏判定窗口秒数（0 表示关闭）
+    duplicate_burst_window_seconds: int = 300
+    # 是否启用已封禁广告文本指纹与贴纸快筛
+    enable_fingerprint_fast_match: bool = True
+    # 是否启用 AI 语义判定（复用系统「AI 服务 → 回复服务」连接与密钥）
+    ai_enabled: bool = True
+    # 可选：单独指定反广告审核模型（留空则沿用默认回复模型）
+    ai_model: str = ""
+    ai_timeout_seconds: float = 15.0
+    ai_max_tokens: int = 300
+    # 注入 AI 参考提示词的近期已封禁样本条数上限
+    ai_few_shot_limit: int = 15
+    # 可选：补充群聊主题背景，帮助 AI 区分正常术语与黑灰产广告
+    ai_group_context: str = ""
 
 
 @dataclass
@@ -974,9 +1007,21 @@ def group_moderation_config_from_dict(data: Any) -> GroupModerationConfig:
         return defaults
     raw_allowed = data.get("allowed_groups")
     allowed_groups = _clean_string_list(raw_allowed) if isinstance(raw_allowed, list) else list(defaults.allowed_groups)
+    raw_exempt = data.get("exempt_users")
+    exempt_users = _clean_string_list(raw_exempt) if isinstance(raw_exempt, list) else list(defaults.exempt_users)
+    mode = str(data.get("auto_moderation_mode") or defaults.auto_moderation_mode).strip().lower()
+    if mode not in {"off", "observe", "warn_only", "enforce"}:
+        mode = defaults.auto_moderation_mode
+    warn_conf = max(0.5, min(0.99, _float_or_default(data.get("ai_warn_confidence"), defaults.ai_warn_confidence)))
+    direct_conf = max(
+        warn_conf,
+        min(1.0, _float_or_default(data.get("ai_direct_ban_confidence"), defaults.ai_direct_ban_confidence)),
+    )
+    ai_timeout = max(5.0, min(120.0, _float_or_default(data.get("ai_timeout_seconds"), defaults.ai_timeout_seconds)))
     return GroupModerationConfig(
         kick_command_prefixes=_list_or_default(data.get("kick_command_prefixes"), defaults.kick_command_prefixes),
         unkick_command_prefixes=_list_or_default(data.get("unkick_command_prefixes"), defaults.unkick_command_prefixes),
+        unwarn_command_prefixes=_list_or_default(data.get("unwarn_command_prefixes"), defaults.unwarn_command_prefixes),
         allowed_groups=allowed_groups,
         delete_all_messages=bool(data.get("delete_all_messages", defaults.delete_all_messages)),
         report_spam=bool(data.get("report_spam", defaults.report_spam)),
@@ -994,6 +1039,42 @@ def group_moderation_config_from_dict(data: Any) -> GroupModerationConfig:
             500,
         ),
         database_path=str(data.get("database_path") or defaults.database_path).strip() or defaults.database_path,
+        auto_moderation_mode=mode,
+        trusted_min_history_messages=_clamped_int(
+            data.get("trusted_min_history_messages"),
+            defaults.trusted_min_history_messages,
+            0,
+            10000,
+        ),
+        exempt_users=exempt_users,
+        warn_limit=_clamped_int(data.get("warn_limit"), defaults.warn_limit, 1, 20),
+        warn_window_days=_clamped_int(data.get("warn_window_days"), defaults.warn_window_days, 1, 365),
+        warn_message_delete_after_seconds=_clamped_int(
+            data.get("warn_message_delete_after_seconds"),
+            defaults.warn_message_delete_after_seconds,
+            0,
+            600,
+        ),
+        direct_ban_high_confidence=bool(
+            data.get("direct_ban_high_confidence", defaults.direct_ban_high_confidence)
+        ),
+        ai_warn_confidence=round(warn_conf, 2),
+        ai_direct_ban_confidence=round(direct_conf, 2),
+        duplicate_burst_window_seconds=_clamped_int(
+            data.get("duplicate_burst_window_seconds"),
+            defaults.duplicate_burst_window_seconds,
+            0,
+            3600,
+        ),
+        enable_fingerprint_fast_match=bool(
+            data.get("enable_fingerprint_fast_match", defaults.enable_fingerprint_fast_match)
+        ),
+        ai_enabled=bool(data.get("ai_enabled", defaults.ai_enabled)),
+        ai_model=str(data.get("ai_model") or "").strip(),
+        ai_timeout_seconds=round(ai_timeout, 1),
+        ai_max_tokens=_clamped_int(data.get("ai_max_tokens"), defaults.ai_max_tokens, 64, 2000),
+        ai_few_shot_limit=_clamped_int(data.get("ai_few_shot_limit"), defaults.ai_few_shot_limit, 0, 50),
+        ai_group_context=str(data.get("ai_group_context") or "").strip()[:1000],
     )
 
 

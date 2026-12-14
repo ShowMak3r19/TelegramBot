@@ -16,11 +16,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from telegram_bot.app import TelegramBotApplication
-from telegram_bot.config import AppConfig, ChatHistoryConfig, GroupModerationConfig
+from telegram_bot.config import AIConfig, AIProviderConfig, AppConfig, ChatHistoryConfig, GroupModerationConfig
 from telegram_bot.modules.base import ModuleCard
 from telegram_bot.modules.group_moderation import (
     GroupModerationModule,
+    normalize_spam_text,
     parse_moderation_command,
+    spam_text_template,
 )
 from telegram_bot.persistence import ChatHistoryStore
 
@@ -45,6 +47,8 @@ class FakeMessage:
         fwd_from: Any = None,
         buttons: Any = None,
         grouped_id: int | None = None,
+        sticker: Any = None,
+        contact: Any = None,
     ) -> None:
         self.id = msg_id
         self.chat_id = chat_id
@@ -65,6 +69,8 @@ class FakeMessage:
         self.fwd_from = fwd_from
         self.buttons = buttons
         self.grouped_id = grouped_id
+        self.sticker = sticker
+        self.contact = contact
         self.edits: list[str] = []
         self.deleted = False
 
@@ -161,16 +167,27 @@ class FakeTelegramClient:
     async def delete_participant_history(self, chat: Any, participant: Any) -> None:
         self.ops.append(("delete_participant_history", {"participant": getattr(participant, "id", participant)}))
 
+    async def send_message(self, chat: Any, text: str, parse_mode: str | None = None) -> FakeMessage:
+        self.ops.append(("send_message", {"text": text, "parse_mode": parse_mode}))
+        return FakeMessage(msg_id=9000 + len(self.ops), chat_id=getattr(chat, "id", 0), text=text, out=True, chat=chat)
 
-def _make_module(tmp_path: Path, *, chat_history: ChatHistoryStore | None = None, **overrides: Any) -> GroupModerationModule:
+
+def _make_module(
+    tmp_path: Path,
+    *,
+    chat_history: ChatHistoryStore | None = None,
+    ai_config: AIConfig | None = None,
+    **overrides: Any,
+) -> GroupModerationModule:
     defaults: dict[str, Any] = {
         "database_path": str(tmp_path / "group_moderation.sqlite3"),
         "feedback_delete_after_seconds": 0,
+        "warn_message_delete_after_seconds": 0,
     }
     defaults.update(overrides)
     cfg = GroupModerationConfig(**defaults)
     card = ModuleCard(id="group_moderation", name="群组管理", description="", category="automation", enabled=True)
-    return GroupModerationModule(card, cfg, project_root=tmp_path, chat_history=chat_history)
+    return GroupModerationModule(card, cfg, project_root=tmp_path, chat_history=chat_history, ai_config=ai_config)
 
 
 def test_parse_moderation_command_strict_matching() -> None:
@@ -502,6 +519,325 @@ def test_group_moderation_config_and_admin_http_endpoints(tmp_path: Path) -> Non
         parsed_line = json.loads(jsonl_body[0])
         assert parsed_line["label"] == "spam_banned"
         assert parsed_line["text"] == "兼职刷单 t.me/demo_spam"
+    finally:
+        app.admin.stop()
+        module.store.close()
+
+
+def test_normalize_spam_text_and_template_anti_obfuscation() -> None:
+    n1 = normalize_spam_text("小额洗米 一天850o")
+    n2 = normalize_spam_text("小额洗米 一天6OOO")
+    assert n1 == "小额洗米一天8500"
+    assert n2 == "小额洗米一天6000"
+    assert spam_text_template(n1) == spam_text_template(n2) == "小额洗米一天#"
+    assert normalize_spam_text("大.学.生.包.养❤️") == "大学生包养"
+    assert normalize_spam_text("各/种账/号") == "各种账号"
+    assert normalize_spam_text("曰争8仟/靠谱  新.人.也能干") == "曰争8千靠谱新人也能干"
+    assert parse_moderation_command("/unwarn @demo", ["/kick"], ["/unkick"], ["/unwarn"]) == {
+        "action": "unwarn",
+        "prefix": "/unwarn",
+        "args": "@demo",
+    }
+
+
+def test_auto_moderation_observe_mode_records_without_acting(tmp_path: Path) -> None:
+    chat_id = -1001122334455
+    chat = SimpleNamespace(id=1122334455, title="影视交流群", megagroup=True)
+    spammer = SimpleNamespace(id=91000001, first_name="New", last_name="Ad", username="new_ad_bot")
+    client = FakeTelegramClient(entities={spammer.id: spammer, chat_id: chat})
+    ai_cfg = AIConfig(reply_provider=AIProviderConfig(api_key="test-key", model="test-model", enabled=True))
+    module = _make_module(tmp_path, ai_config=ai_cfg, auto_moderation_mode="observe")
+
+    async def _fake_ai(sys_p: str, usr_p: str) -> str:
+        return json.dumps(
+            {"is_spam": True, "confidence": 0.88, "category": "洗钱代收", "reason": "跑分代收广告"},
+            ensure_ascii=False,
+        )
+
+    module._request_ai_text = _fake_ai  # type: ignore[method-assign]
+    msg = FakeMessage(
+        msg_id=501,
+        chat_id=chat_id,
+        text="微信代收 一天8k",
+        sender_id=spammer.id,
+        sender=spammer,
+        chat=chat,
+    )
+    res = asyncio.run(module.handle_message(FakeEvent(msg, client, chat=chat)))
+    assert res.status == "ignored"
+    assert client.ops == []
+    assert msg.deleted is False
+    counts = module.store.counts()
+    assert counts["auto_observe"] == 1
+    assert counts["auto_warn"] == 0
+    assert counts["auto_ban"] == 0
+    page = module.query_actions(filter_key="observe")
+    assert page["filtered_total"] == 1
+    assert page["items"][0]["action"] == "auto_observe"
+    assert page["items"][0]["category"] == "洗钱代收"
+    module.store.close()
+
+
+def test_auto_moderation_warn_escalation_and_7day_window(tmp_path: Path) -> None:
+    chat_id = -1002233445566
+    chat = SimpleNamespace(id=2233445566, title="Emby 交流群", megagroup=True)
+    spammer = SimpleNamespace(id=92000001, first_name="Spammer", username="sp_user")
+    client = FakeTelegramClient(entities={spammer.id: spammer, chat_id: chat})
+    ai_cfg = AIConfig(reply_provider=AIProviderConfig(api_key="test-key", model="test-model", enabled=True))
+    module = _make_module(
+        tmp_path,
+        ai_config=ai_cfg,
+        auto_moderation_mode="enforce",
+        warn_limit=2,
+        warn_window_days=7,
+        ai_warn_confidence=0.78,
+        ai_direct_ban_confidence=0.95,
+    )
+
+    async def _fake_ai(sys_p: str, usr_p: str) -> str:
+        return json.dumps(
+            {"is_spam": True, "confidence": 0.85, "category": "广告推广", "reason": "疑似引流推广"},
+            ensure_ascii=False,
+        )
+
+    module._request_ai_text = _fake_ai  # type: ignore[method-assign]
+
+    # 插入一条 8 天前的过期警告，不应计入 7 天窗口
+    module.store.record_warning(
+        {
+            "created_at": "2026-12-01 00:00:00",
+            "created_ts": 1.0,
+            "chat_id": str(chat_id),
+            "target_id": str(spammer.id),
+            "message_id": 1,
+            "message_text": "old ad",
+        }
+    )
+
+    # 第 1 次违规：删消息 + 警告 1/2
+    m1 = FakeMessage(msg_id=601, chat_id=chat_id, text="兼职推广私聊联系", sender_id=spammer.id, sender=spammer, chat=chat)
+    res1 = asyncio.run(module.handle_message(FakeEvent(m1, client, chat=chat)))
+    assert res1.status == "handled"
+    assert any(op[0] == "delete_messages" and op[1]["ids"] == [601] for op in client.ops)
+    assert any(op[0] == "send_message" and "1/2" in op[1]["text"] for op in client.ops)
+    assert not any(op[0] == "edit_permissions" for op in client.ops)
+
+    # 第 2 次违规：删消息 + 警告 2/2
+    client.ops.clear()
+    m2 = FakeMessage(msg_id=602, chat_id=chat_id, text="加我领福利频道", sender_id=spammer.id, sender=spammer, chat=chat)
+    res2 = asyncio.run(module.handle_message(FakeEvent(m2, client, chat=chat)))
+    assert res2.status == "handled"
+    assert any(op[0] == "send_message" and "2/2" in op[1]["text"] for op in client.ops)
+    assert not any(op[0] == "edit_permissions" for op in client.ops)
+
+    # 第 3 次违规（已满 2 次警告）：直接自动封禁 + 清空历史
+    client.ops.clear()
+    client.history_messages = [m2]
+    m3 = FakeMessage(msg_id=603, chat_id=chat_id, text="继续发推广链接", sender_id=spammer.id, sender=spammer, chat=chat)
+    res3 = asyncio.run(module.handle_message(FakeEvent(m3, client, chat=chat)))
+    assert res3.status == "handled"
+    assert any(op[0] == "edit_permissions" and op[1]["kwargs"] == {"view_messages": False} for op in client.ops)
+    assert any(op[0] == "delete_participant_history" for op in client.ops)
+    assert any(op[0] == "send_message" and "已自动封禁并清理" in op[1]["text"] for op in client.ops)
+
+    counts = module.store.counts()
+    assert counts["auto_warn"] == 2
+    assert counts["auto_ban"] == 1
+    assert counts["kick"] == 1
+    module.store.close()
+
+
+def test_auto_moderation_fingerprint_sticker_and_burst_direct_ban(tmp_path: Path) -> None:
+    chat_id = -1003344556677
+    chat = SimpleNamespace(id=3344556677, title="交流群", megagroup=True)
+    s1 = SimpleNamespace(id=93000001, first_name="Ad1", username="ad1")
+    s2 = SimpleNamespace(id=93000002, first_name="Ad2", username="ad2")
+    s3 = SimpleNamespace(id=93000003, first_name="Ad3", username="ad3")
+    s4 = SimpleNamespace(id=93000004, first_name="Ad4", username="ad4")
+    s5 = SimpleNamespace(id=93000005, first_name="Ad5", username="ad5")
+    client = FakeTelegramClient(entities={s1.id: s1, s2.id: s2, s3.id: s3, s4.id: s4, s5.id: s5, chat_id: chat})
+    ai_cfg = AIConfig(reply_provider=AIProviderConfig(api_key="test-key", model="test-model", enabled=True))
+    module = _make_module(
+        tmp_path,
+        ai_config=ai_cfg,
+        auto_moderation_mode="enforce",
+        direct_ban_high_confidence=True,
+        ai_warn_confidence=0.78,
+        ai_direct_ban_confidence=0.95,
+    )
+
+    ai_calls: list[str] = []
+
+    async def _fake_ai(sys_p: str, usr_p: str) -> str:
+        ai_calls.append(usr_p)
+        return json.dumps(
+            {"is_spam": True, "confidence": 0.85, "category": "灰产广告", "reason": "黑灰产拉人"},
+            ensure_ascii=False,
+        )
+
+    module._request_ai_text = _fake_ai  # type: ignore[method-assign]
+
+    # 1) 先人工封禁一个发 "小额洗米 一天850o" 和一个发广告贴纸的账号
+    ad_text_msg = FakeMessage(msg_id=10, chat_id=chat_id, text="小额洗米 一天850o", sender_id=s1.id, sender=s1, chat=chat)
+    cmd1 = FakeMessage(msg_id=11, chat_id=chat_id, text="/kick", out=True, sender_id=10001, reply_message=ad_text_msg, chat=chat)
+    asyncio.run(module.handle_message(FakeEvent(cmd1, client, chat=chat)))
+
+    sticker_doc = SimpleNamespace(
+        id=777888999,
+        attributes=[SimpleNamespace(alt="💰", stickerset=SimpleNamespace(id=555, short_name="ad_pack"))],
+    )
+    ad_sticker_msg = FakeMessage(msg_id=12, chat_id=chat_id, text="", sender_id=s2.id, sender=s2, chat=chat, sticker=sticker_doc)
+    cmd2 = FakeMessage(msg_id=13, chat_id=chat_id, text="/kick", out=True, sender_id=10001, reply_message=ad_sticker_msg, chat=chat)
+    asyncio.run(module.handle_message(FakeEvent(cmd2, client, chat=chat)))
+
+    # 2) 新账号发数字变体 "小额洗米 一天6OOO" -> 零 AI 调用，命中模板指纹直接封禁
+    client.ops.clear()
+    ai_calls.clear()
+    m_variant = FakeMessage(msg_id=20, chat_id=chat_id, text="小额洗米 一天6OOO", sender_id=s3.id, sender=s3, chat=chat)
+    res_v = asyncio.run(module.handle_message(FakeEvent(m_variant, client, chat=chat)))
+    assert res_v.status == "handled"
+    assert ai_calls == []
+    assert any(op[0] == "edit_permissions" and op[1]["user"] == s3.id for op in client.ops)
+
+    # 3) 新账号发同一张广告贴纸 -> 零 AI 调用，命中贴纸指纹直接封禁
+    client.ops.clear()
+    m_stk = FakeMessage(msg_id=21, chat_id=chat_id, text="", sender_id=s4.id, sender=s4, chat=chat, sticker=sticker_doc)
+    res_s = asyncio.run(module.handle_message(FakeEvent(m_stk, client, chat=chat)))
+    assert res_s.status == "handled"
+    assert ai_calls == []
+    assert any(op[0] == "edit_permissions" and op[1]["user"] == s4.id for op in client.ops)
+
+    # 4) 多号短时间复读同一句新广告：第 1 个号警告，第 2 个号升级为 ai_burst 高确定性直接封禁
+    client.ops.clear()
+    m_burst1 = FakeMessage(msg_id=30, chat_id=chat_id, text="半价烟万人交流大群私聊", sender_id=s5.id, sender=s5, chat=chat)
+    asyncio.run(module.handle_message(FakeEvent(m_burst1, client, chat=chat)))
+    assert not any(op[0] == "edit_permissions" for op in client.ops)
+
+    client.ops.clear()
+    s6 = SimpleNamespace(id=93000006, first_name="Ad6", username="ad6")
+    client.entities[s6.id] = s6
+    m_burst2 = FakeMessage(msg_id=31, chat_id=chat_id, text="半价烟万人交流大群私聊", sender_id=s6.id, sender=s6, chat=chat)
+    res_b2 = asyncio.run(module.handle_message(FakeEvent(m_burst2, client, chat=chat)))
+    assert res_b2.status == "handled"
+    assert any(op[0] == "edit_permissions" and op[1]["user"] == s6.id for op in client.ops)
+    latest = module.store.latest_action()
+    assert latest is not None and latest["detector"] == "ai_burst"
+    module.store.close()
+
+
+def test_auto_moderation_trusts_old_members_and_warn_only_never_bans(tmp_path: Path) -> None:
+    chat_history = ChatHistoryStore(
+        ChatHistoryConfig(enabled=True, database_path=str(tmp_path / "chat_history.sqlite3")),
+        tmp_path,
+    )
+    chat_id = -1004455667788
+    chat = SimpleNamespace(id=4455667788, title="老群", megagroup=True)
+    veteran = SimpleNamespace(id=81000001, first_name="老群友", username="veteran_user")
+    newbie = SimpleNamespace(id=81000002, first_name="新账号", username="newbie_user")
+    for idx in range(1, 12):
+        chat_history.record_event(
+            FakeMessage(msg_id=idx, chat_id=chat_id, text=f"正常讨论 Emby {idx}", sender_id=veteran.id, chat=chat)
+        )
+
+    client = FakeTelegramClient(entities={veteran.id: veteran, newbie.id: newbie, chat_id: chat})
+    ai_cfg = AIConfig(reply_provider=AIProviderConfig(api_key="test-key", model="test-model", enabled=True))
+    module = _make_module(
+        tmp_path,
+        chat_history=chat_history,
+        ai_config=ai_cfg,
+        auto_moderation_mode="warn_only",
+        trusted_min_history_messages=10,
+        warn_limit=1,
+    )
+    ai_calls = 0
+
+    async def _fake_ai(sys_p: str, usr_p: str) -> str:
+        nonlocal ai_calls
+        ai_calls += 1
+        return json.dumps(
+            {"is_spam": True, "confidence": 0.99, "category": "广告推广", "reason": "广告"},
+            ensure_ascii=False,
+        )
+
+    module._request_ai_text = _fake_ai  # type: ignore[method-assign]
+
+    # 老群友发言直接跳过，零 AI 调用
+    vet_msg = FakeMessage(msg_id=100, chat_id=chat_id, text="风控怕了慢慢单库扫", sender_id=veteran.id, sender=veteran, chat=chat)
+    res_v = asyncio.run(module.handle_message(FakeEvent(vet_msg, client, chat=chat)))
+    assert res_v.status == "ignored"
+    assert ai_calls == 0
+
+    # warn_only 模式下即使高置信度且超警告上限也只删消息+警告，不封禁
+    for mid in (101, 102):
+        m = FakeMessage(msg_id=mid, chat_id=chat_id, text="广告测试文案", sender_id=newbie.id, sender=newbie, chat=chat)
+        res = asyncio.run(module.handle_message(FakeEvent(m, client, chat=chat)))
+        assert res.status == "handled"
+    assert not any(op[0] == "edit_permissions" for op in client.ops)
+    assert module.store.counts()["auto_warn"] == 2
+    assert module.store.counts()["auto_ban"] == 0
+    chat_history.close()
+    module.store.close()
+
+
+def test_unwarn_command_and_false_positive_api_flow(tmp_path: Path) -> None:
+    config = AppConfig()
+    config.admin.host = "127.0.0.1"
+    config.admin.port = 0
+    config.group_moderation.database_path = str(tmp_path / "mod_fp.sqlite3")
+    config.group_moderation.auto_moderation_mode = "enforce"
+    config.group_moderation.warn_limit = 2
+    config.group_moderation.warn_message_delete_after_seconds = 0
+    config.group_moderation.feedback_delete_after_seconds = 0
+    config.ai.reply_provider.api_key = "test-key"
+    config.ai.reply_provider.model = "test-model"
+    app = TelegramBotApplication(config, tmp_path / "config.json", project_root=tmp_path)
+    module = app.modules.get("group_moderation")
+    assert module is not None
+
+    chat_id = -1005566778899
+    chat = SimpleNamespace(id=5566778899, title="误判测试群", megagroup=True)
+    user = SimpleNamespace(id=777123, first_name="普通群友", username="normal_guy")
+    client = FakeTelegramClient(entities={user.id: user, "@normal_guy": user, chat_id: chat})
+
+    async def _fake_ai(sys_p: str, usr_p: str) -> str:
+        return json.dumps(
+            {"is_spam": True, "confidence": 0.82, "category": "广告推广", "reason": "误判测试"},
+            ensure_ascii=False,
+        )
+
+    module._request_ai_text = _fake_ai  # type: ignore[method-assign]
+
+    m1 = FakeMessage(msg_id=10, chat_id=chat_id, text="授权问题找谁处理", sender_id=user.id, sender=user, chat=chat)
+    asyncio.run(module.handle_message(FakeEvent(m1, client, chat=chat)))
+    assert module.store.count_active_warnings(str(chat_id), str(user.id)) == 1
+    warn_action_id = module.query_actions(filter_key="warn")["items"][0]["id"]
+
+    # 后台标记误判 -> 撤销警告并计入误判反例
+    app.admin.start()
+    try:
+        port = app.admin.httpd.server_address[1]
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/modules/group_moderation/false_positive",
+            data=json.dumps({"action_id": warn_action_id, "reason": "正常群友咨询"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req) as resp:
+            fp_res = json.loads(resp.read().decode("utf-8"))
+        assert fp_res["ok"] is True
+        assert fp_res["revoked_warnings"] == 1
+        assert module.store.count_active_warnings(str(chat_id), str(user.id)) == 0
+        assert "授权问题找谁处理" in module.store.list_false_positive_texts()
+
+        # 再次产生一次警告并用 /unwarn 指令清除
+        m2 = FakeMessage(msg_id=11, chat_id=chat_id, text="再测试一次警告", sender_id=user.id, sender=user, chat=chat)
+        asyncio.run(module.handle_message(FakeEvent(m2, client, chat=chat)))
+        assert module.store.count_active_warnings(str(chat_id), str(user.id)) == 1
+
+        unwarn_cmd = FakeMessage(msg_id=12, chat_id=chat_id, text="/unwarn @normal_guy 误判清除", out=True, sender_id=10001, chat=chat)
+        res_uw = asyncio.run(module.handle_message(FakeEvent(unwarn_cmd, client, chat=chat)))
+        assert res_uw.status == "handled"
+        assert module.store.count_active_warnings(str(chat_id), str(user.id)) == 0
     finally:
         app.admin.stop()
         module.store.close()

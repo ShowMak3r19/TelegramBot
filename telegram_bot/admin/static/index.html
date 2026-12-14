@@ -91,8 +91,8 @@
                 <span id="sidebarTgDot" class="pulse-dot" aria-hidden="true"></span>
                 <span id="sidebarTgState">连接中</span>
               </button>
-              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.7.0，点击查看更新日志" aria-haspopup="dialog">
-                <span id="topbarVersionText">v1.7.0</span>
+              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.8.0，点击查看更新日志" aria-haspopup="dialog">
+                <span id="topbarVersionText">v1.8.0</span>
                 <span id="topbarVersionBadge" class="version-update-badge hidden" aria-hidden="true">新</span>
               </button>
               <div class="service-cluster">
@@ -1097,8 +1097,8 @@
               </label>
               <div class="banner-tags red-packet-summary">
                 <span id="groupModerationModuleState" class="tag">模块状态</span>
-                <span id="groupModerationCounts" class="tag">封禁 0 · 解封 0 · 样本 0 条</span>
-                <span class="tag">仅响应自己发出的命令</span>
+                <span id="groupModerationAutoMode" class="tag">自动反广告：已关闭</span>
+                <span id="groupModerationCounts" class="tag">封禁 0 · 警告 0 · 样本 0 条</span>
               </div>
             </div>
             <div class="module-actions">
@@ -1121,9 +1121,90 @@
                   <div class="form-grid">
                     <label class="field"><span>删除并封禁指令（每行一个）</span><textarea name="kick_command_prefixes" rows="2" class="mono-input" placeholder="/kick"></textarea></label>
                     <label class="field"><span>解封指令（每行一个）</span><textarea name="unkick_command_prefixes" rows="2" class="mono-input" placeholder="/unkick"></textarea></label>
+                    <label class="field"><span>撤销警告指令（每行一个）</span><textarea name="unwarn_command_prefixes" rows="2" class="mono-input" placeholder="/unwarn"></textarea></label>
                     <label class="field wide-field">
                       <span>模块群组白名单（可选，每行一个群 ID 或 @用户名）</span>
                       <textarea name="allowed_groups" rows="3" class="mono-input" placeholder="留空则沿用系统配置中的监听群组"></textarea>
+                    </label>
+                  </div>
+                </section>
+
+                <section class="section-card">
+                  <div class="section-head">
+                    <div>
+                      <h3>自动反广告与阶梯警告</h3>
+                      <p class="hint">老群友自动免审；新面孔发言结合历史广告指纹与 AI 语义识别黑灰产/色情/赌博/引流广告，支持观察、仅删并警告及 7 天阶梯自动封禁。</p>
+                    </div>
+                  </div>
+                  <div class="form-grid cols-2">
+                    <label class="field wide-field">
+                      <span>运行模式</span>
+                      <select name="auto_moderation_mode">
+                        <option value="off">已关闭（仅保留手动群管指令）</option>
+                        <option value="observe">观察模式（只识别并记入后台，不删消息、不警告、不封禁）</option>
+                        <option value="warn_only">仅删消息 + 警告（命中即删并发警告，不自动封禁）</option>
+                        <option value="enforce">完整阶梯自动封禁（满警告升级封禁，高确定性可直封）</option>
+                      </select>
+                    </label>
+                    <label class="field">
+                      <span>老群友免审阈值（本群历史发言条数，0 为关闭）</span>
+                      <input name="trusted_min_history_messages" type="number" min="0" max="10000" step="1" />
+                    </label>
+                    <label class="field">
+                      <span>警告次数上限（满此次数后再发自动封禁）</span>
+                      <input name="warn_limit" type="number" min="1" max="20" step="1" />
+                    </label>
+                    <label class="field">
+                      <span>警告累计窗口（天）</span>
+                      <input name="warn_window_days" type="number" min="1" max="365" step="1" />
+                    </label>
+                    <label class="field">
+                      <span>群内警告提示自毁延时（秒，0 为不撤回）</span>
+                      <input name="warn_message_delete_after_seconds" type="number" min="0" max="600" step="5" />
+                    </label>
+                    <label class="inline-setting toggle-row wide-field">
+                      <div><span>允许高确定性广告直接封禁并删全历史</span><small>命中已封禁广告指纹、多号短时间复读或极高置信度广告时，跳过警告阶梯直接封禁</small></div>
+                      <input name="direct_ban_high_confidence" type="checkbox" />
+                    </label>
+                    <label class="inline-setting toggle-row wide-field">
+                      <div><span>启用已封禁广告指纹与贴纸快筛</span><small>自动对照已封禁广告的归一化文案、数字变体模板与广告贴纸，毫秒级拦截且不消耗 AI 额度</small></div>
+                      <input name="enable_fingerprint_fast_match" type="checkbox" />
+                    </label>
+                    <label class="inline-setting toggle-row wide-field">
+                      <div><span>启用 AI 语义反广告识别</span><small>复用系统「AI 服务 → 回复服务」连接，精准识破拆字、谐音、黑灰产暗语并结合群聊语境防误伤</small></div>
+                      <input name="ai_enabled" type="checkbox" />
+                    </label>
+                    <label class="field">
+                      <span>AI 警告置信度阈值（0.50 ~ 0.99）</span>
+                      <input name="ai_warn_confidence" type="number" min="0.5" max="0.99" step="0.01" />
+                    </label>
+                    <label class="field">
+                      <span>AI 直封置信度阈值（0.80 ~ 1.00）</span>
+                      <input name="ai_direct_ban_confidence" type="number" min="0.8" max="1.0" step="0.01" />
+                    </label>
+                    <label class="field">
+                      <span>多号复读判定窗口（秒，0 为关闭）</span>
+                      <input name="duplicate_burst_window_seconds" type="number" min="0" max="3600" step="30" />
+                    </label>
+                    <label class="field">
+                      <span>单独指定审核模型（可选）</span>
+                      <input name="ai_model" type="text" placeholder="留空则沿用回复服务默认模型" />
+                    </label>
+                    <label class="field">
+                      <span>AI 超时时间（秒）</span>
+                      <input name="ai_timeout_seconds" type="number" min="5" max="120" step="1" />
+                    </label>
+                    <label class="field">
+                      <span>参考历史广告样本数（0 ~ 50）</span>
+                      <input name="ai_few_shot_limit" type="number" min="0" max="50" step="1" />
+                    </label>
+                    <label class="field wide-field">
+                      <span>群聊主题背景说明（可选，帮助 AI 区分正常术语与广告）</span>
+                      <textarea name="ai_group_context" rows="2" placeholder="例如：本群为技术与影音交流群，讨论风控、授权、价格、插件、续费均属正常聊天，不要误判"></textarea>
+                    </label>
+                    <label class="field wide-field">
+                      <span>额外免审白名单账号（可选，每行一个用户 ID 或 @用户名）</span>
+                      <textarea name="exempt_users" rows="2" class="mono-input" placeholder="123456789&#10;@trusted_friend"></textarea>
                     </label>
                   </div>
                 </section>
@@ -1179,15 +1260,16 @@
                   <span class="tag copy-cmd" data-copy="/kick 广告引流">带备注 /kick 广告引流</span>
                   <span class="tag copy-cmd" data-copy="/unkick @username">/unkick @用户名</span>
                   <span class="tag copy-cmd" data-copy="/unkick ">/unkick 用户ID</span>
+                  <span class="tag copy-cmd" data-copy="/unwarn @username">/unwarn @用户名</span>
                 </div>
               </section>
               <section class="aside-card">
                 <h4>安全边界</h4>
                 <div class="gif-help">
                   <span class="tag">自动避开自己、群主与管理员</span>
+                  <span class="tag">老群友按历史发言自动免审</span>
                   <span class="tag">支持封禁频道马甲广告号</span>
-                  <span class="tag">删前先归档全部近期发言</span>
-                  <span class="tag">审计记录支持一键解封</span>
+                  <span class="tag">审计记录支持解封与标记误判</span>
                 </div>
               </section>
             </aside>
@@ -2765,6 +2847,8 @@
             <div class="segmented-bar compact" id="groupModerationAuditFilter" role="tablist" aria-label="记录类型筛选">
               <button type="button" class="seg-btn active" data-mod-filter="all">全部</button>
               <button type="button" class="seg-btn" data-mod-filter="kick">已封禁</button>
+              <button type="button" class="seg-btn" data-mod-filter="warn">警告</button>
+              <button type="button" class="seg-btn" data-mod-filter="observe">观察</button>
               <button type="button" class="seg-btn" data-mod-filter="unkick">已解封</button>
               <button type="button" class="seg-btn" data-mod-filter="failed">失败</button>
             </div>
@@ -2806,7 +2890,7 @@
             <div>
               <div class="changelog-head-row">
                 <h2 id="changelogDialogTitle">版本更新日志</h2>
-                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.7.0</span>
+                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.8.0</span>
                 <span id="changelogUpdateHeaderBadge" class="changelog-update-pill hidden"></span>
               </div>
               <p id="changelogDialogSubtitle">记录 Telebot 各版本的功能更新、问题修复与架构演进</p>

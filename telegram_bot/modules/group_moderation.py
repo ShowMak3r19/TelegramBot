@@ -1,16 +1,37 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import html
+import json
 import logging
 import re
+import time
+import unicodedata
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from telegram_bot.config import GroupModerationConfig, group_moderation_config_from_dict
+from telegram_bot.config import AIConfig, GroupModerationConfig, group_moderation_config_from_dict
 from telegram_bot.persistence import ChatHistoryStore, GroupModerationStore
+from telegram_bot.shared.ai_messages import (
+    aclose_anthropic,
+    anthropic_create_message,
+    build_openai_chat_messages,
+    collect_anthropic_text_and_sources,
+    collect_chat_completions_text_and_sources,
+    is_anthropic_provider,
+    is_chat_completions_provider,
+    make_async_anthropic_client,
+)
+from telegram_bot.shared.ai_responses import (
+    AsyncOpenAI,
+    acquire_async_openai_client,
+    collect_response_text_and_sources,
+    extract_usage_counts,
+    release_async_openai_client,
+)
 from telegram_bot.shared.contracts import HandlerResult
 from telegram_bot.shared.telegram_io import (
     event_message,
@@ -18,6 +39,7 @@ from telegram_bot.shared.telegram_io import (
     is_edited_event,
     is_outgoing,
     message_text,
+    obj_get,
     safe_delete_message,
     safe_edit_message,
 )
@@ -34,8 +56,95 @@ except ImportError:  # pragma: no cover
 
 _URL_RE = re.compile(r"(?:https?://[^\s<>\"'()]+|(?:t\.me|telegram\.me)/[A-Za-z0-9_+/\-?=&#.%]+)", re.I)
 _MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@[A-Za-z][A-Za-z0-9_]{3,31}\b")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff\u00ad\ufe0e\ufe0f]")
+_DIGIT_O_LOOKALIKE_RE = re.compile(r"(?<=\d)[oO]+|[oO]+(?=\d)")
+_COMPACT_KEEP_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]+")
+_DIGIT_RUN_RE = re.compile(r"\d+")
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S | re.I)
+_CN_NUM_TRANS = str.maketrans({"仟": "千", "萬": "万", "壹": "1", "贰": "2", "貳": "2", "叁": "3", "參": "3"})
 _CAPTURE_TIMEOUT_SECONDS = 12.0
 _MAX_DELETE_HISTORY_ROUNDS = 10
+_PERM_CACHE_TTL_SECONDS = 300.0
+_ADMIN_CACHE_TTL_SECONDS = 600.0
+_AUTO_MOD_MODES = frozenset({"off", "observe", "warn_only", "enforce"})
+
+_DEFAULT_SPAM_SYSTEM_PROMPT = """你是一位 Telegram 群组反垃圾广告审核员。你的职责是**仅识别**明确的垃圾广告、黑灰产/洗钱/代收/跑分/换汇/卖号、色情包养/约炮、赌博/红单/彩票、以及站外引流推广消息。
+
+判定原则（务必严格遵守）：
+1. **严格控制误伤**：群友的正常聊天、技术讨论（如 Emby、服务器、代理、风控、授权、价格咨询、插件配置、报错求助、闲聊、表情、简短回复）**一律判定为 is_spam=false**，哪怕发言者历史记录很少。
+2. **精准识别对抗变形**：垃圾广告常使用拆字、加标点、谐音、形近字、数字字母替换来规避过滤，例如：`850o`/`6OOO`(=数字0)、`曰争`(=日赚)、`风KOU`(=风口)、`洗米`/`洗资`/`代收`/`收米`/`微支码`(=跑分洗钱)、`大.学.生.包.养`(=色情)、`各/种账/号`(=黑产卖号)、`小灰`/`熬夜搞老外`/`一单1结`(=灰产拉人)、或诱导点头像/私聊/加群的账号昵称与名片。
+3. **结合元信息综合判断**：参考发言者的昵称/用户名（如昵称本身带“点头像”“卡号商”“包养”等广告文案）、链接/提及、历史发言数以及是否有多账号短时间重复发相同内容。
+4. 仅输出一个严格合法的 JSON 对象，不要包含任何额外解释或前后缀：
+{"is_spam": true/false, "confidence": 0.00到1.00之间的小数, "category": "洗钱代收|色情引流|赌博推广|灰产卖号|广告推广|正常发言", "reason": "15字以内简明中文理由"}"""
+
+
+def normalize_spam_text(text: str) -> str:
+    """对广告文案做反混淆归一化（全半角、零宽字符、o/O 仿 0、穿插标点与表情）。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    norm = unicodedata.normalize("NFKC", raw)
+    norm = _ZERO_WIDTH_RE.sub("", norm)
+    norm = norm.translate(_CN_NUM_TRANS)
+    # 连续替换两次以覆盖 85oO0 / 3oo0 / 6OOO 等紧邻数字的字母 O
+    for _ in range(2):
+        norm = _DIGIT_O_LOOKALIKE_RE.sub(lambda m: "0" * len(m.group(0)), norm)
+    parts = _COMPACT_KEEP_RE.findall(norm.lower())
+    return "".join(parts)
+
+
+def spam_text_template(normalized: str) -> str:
+    """将归一化文本中的连续数字抽象为 #，用于匹配“日入8500 / 日入6000”等换数字模板广告。"""
+    if not normalized:
+        return ""
+    return _DIGIT_RUN_RE.sub("#", normalized)
+
+
+def _count_letters_or_cjk(value: str) -> int:
+    return sum(1 for ch in value if ("\u4e00" <= ch <= "\u9fff") or ("a" <= ch <= "z"))
+
+
+def _parse_ai_spam_verdict(raw_text: str) -> dict[str, Any] | None:
+    text = str(raw_text or "").strip()
+    if not text:
+        return None
+    candidate = text
+    fence_match = _JSON_FENCE_RE.search(text)
+    if fence_match:
+        candidate = fence_match.group(1).strip()
+    else:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start >= 0 and end > start:
+            candidate = text[start : end + 1]
+    try:
+        parsed = json.loads(candidate)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(parsed, dict) or "is_spam" not in parsed:
+        return None
+    raw_flag = parsed.get("is_spam")
+    if isinstance(raw_flag, bool):
+        is_spam = raw_flag
+    else:
+        is_spam = str(raw_flag or "").strip().lower() in {"1", "true", "yes"}
+    try:
+        conf = float(parsed.get("confidence", 0.0))
+    except (TypeError, ValueError):
+        conf = 0.0
+    if conf != conf:  # NaN
+        conf = 0.0
+    if conf > 1.0 and conf <= 100.0:
+        conf = conf / 100.0
+    conf = max(0.0, min(1.0, conf))
+    category = str(parsed.get("category") or ("广告推广" if is_spam else "正常发言")).strip()[:40]
+    reason = str(parsed.get("reason") or "").strip()[:120]
+    return {
+        "is_spam": is_spam,
+        "confidence": round(conf, 4),
+        "category": category,
+        "reason": reason,
+    }
 
 
 def _now_str() -> str:
@@ -145,6 +254,7 @@ def parse_moderation_command(
     text: str,
     kick_prefixes: list[str],
     unkick_prefixes: list[str],
+    unwarn_prefixes: list[str] | None = None,
 ) -> dict[str, str] | None:
     """精确匹配群管指令前缀，避免普通聊天中的关键字误触发。"""
     normalized = (text or "").strip()
@@ -159,6 +269,10 @@ def parse_moderation_command(
         cleaned = str(prefix or "").strip()
         if cleaned:
             candidates.append(("unkick", cleaned))
+    for prefix in (unwarn_prefixes or []):
+        cleaned = str(prefix or "").strip()
+        if cleaned:
+            candidates.append(("unwarn", cleaned))
     candidates.sort(key=lambda item: len(item[1]), reverse=True)
 
     lowered = normalized.lower()
@@ -297,6 +411,55 @@ def _extract_links_and_meta(message: Any, text: str) -> tuple[list[str], dict[st
     via_bot_id = getattr(message, "via_bot_id", None)
     if via_bot_id is not None:
         meta["via_bot_id"] = str(via_bot_id)
+
+    # 补充采集贴纸包与贴纸文档 ID（供后续贴纸广告指纹识别）
+    sticker_doc = getattr(message, "sticker", None)
+    if sticker_doc is None and message is not None:
+        media_obj = getattr(message, "media", None)
+        doc_obj = getattr(media_obj, "document", None)
+        if doc_obj is not None:
+            attrs = getattr(doc_obj, "attributes", None) or []
+            if any("sticker" in type(attr).__name__.lower() for attr in attrs):
+                sticker_doc = doc_obj
+    if sticker_doc is not None:
+        doc_id = getattr(sticker_doc, "id", None)
+        if doc_id is not None:
+            meta["sticker_document_id"] = str(doc_id)
+        for attr in getattr(sticker_doc, "attributes", None) or []:
+            alt = str(getattr(attr, "alt", "") or "").strip()
+            if alt and "sticker_emoji" not in meta:
+                meta["sticker_emoji"] = alt[:32]
+            sset = getattr(attr, "stickerset", None)
+            if sset is not None:
+                sset_id = getattr(sset, "id", None)
+                if sset_id is not None:
+                    meta["sticker_set_id"] = str(sset_id)
+                short_name = str(getattr(sset, "short_name", "") or "").strip()
+                if short_name:
+                    meta["sticker_set_short_name"] = short_name[:120]
+
+    # 补充采集名片/联系人广告特征
+    contact_obj = getattr(message, "contact", None)
+    if contact_obj is None and message is not None:
+        media_obj = getattr(message, "media", None)
+        if media_obj is not None and (
+            getattr(media_obj, "phone_number", None) is not None
+            or "contact" in type(media_obj).__name__.lower()
+        ):
+            contact_obj = media_obj
+    if contact_obj is not None:
+        c_phone = str(getattr(contact_obj, "phone_number", "") or "").strip()
+        c_first = str(getattr(contact_obj, "first_name", "") or "").strip()
+        c_last = str(getattr(contact_obj, "last_name", "") or "").strip()
+        c_name = " ".join(part for part in (c_first, c_last) if part).strip()
+        c_uid = getattr(contact_obj, "user_id", None)
+        if c_phone:
+            meta["contact_phone"] = c_phone[:40]
+        if c_name:
+            meta["contact_name"] = c_name[:120]
+        if c_uid is not None:
+            meta["contact_user_id"] = str(c_uid)
+
     return links[:50], meta
 
 
@@ -410,27 +573,47 @@ class GroupModerationModule:
         config: GroupModerationConfig,
         project_root: Path | None = None,
         chat_history: ChatHistoryStore | None = None,
+        ai_config: AIConfig | None = None,
     ) -> None:
         self.card = card
         self.config = config
         self.project_root = project_root
         self.chat_history = chat_history
+        self.ai_config = ai_config
         self._programmatic_message_checker: Callable[[Any], bool] | None = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._ai_semaphore = asyncio.Semaphore(3)
+        self._target_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._seen_msg_keys: set[tuple[str, int]] = set()
+        self._seen_msg_order: deque[tuple[str, int]] = deque()
+        # (chat_id, key) -> deque[(ts, target_id)]，用于追踪多号短时间同文案复读刷屏
+        self._burst_windows: dict[tuple[str, str], deque[tuple[float, str]]] = {}
+        # 缓存已封禁广告特征（归一化文案、换数字模板、贴纸文档 ID、Few-Shot 参考样本与误判反例）
+        self._fingerprint_cache: dict[str, Any] | None = None
+        # 权限缓存：(chat_id, target_id) -> (is_admin_or_creator, ts); chat_id -> (can_moderate, err, ts)
+        self._target_admin_cache: dict[tuple[str, str], tuple[bool, float]] = {}
+        self._my_perm_cache: dict[str, tuple[bool, str, float]] = {}
+        self.usage_path = self._resolve_path("runtime/data/ai_usage.jsonl")
         self.store = GroupModerationStore(self._resolve_db_path())
         self._sync_card_state()
 
     def set_programmatic_message_checker(self, checker: Callable[[Any], bool]) -> None:
         self._programmatic_message_checker = checker
 
+    def _resolve_path(self, value: str) -> Path:
+        path = Path(value)
+        if path.is_absolute() or self.project_root is None:
+            return path
+        return self.project_root / path
+
     def _resolve_db_path(self) -> Path | None:
         configured = str(self.config.database_path or "").strip()
         if not configured:
             return None
-        path = Path(configured)
-        if not path.is_absolute() and self.project_root is not None:
-            path = self.project_root / path
-        return path
+        return self._resolve_path(configured)
+
+    def _invalidate_fingerprint_cache(self) -> None:
+        self._fingerprint_cache = None
 
     async def start(self) -> None:
         self.card.status = "running"
@@ -455,6 +638,7 @@ class GroupModerationModule:
         if prev_db != next_db:
             self.store.close()
             self.store = GroupModerationStore(next_db)
+        self._invalidate_fingerprint_cache()
         self._sync_card_state()
 
     def _sync_card_state(self) -> None:
@@ -463,12 +647,25 @@ class GroupModerationModule:
             counts = self.store.counts()
             latest = self.store.latest_action()
         except Exception:
-            counts = {"all": 0, "kick": 0, "unkick": 0, "failed": 0, "spam_messages": 0, "unique_banned_targets": 0}
+            counts = {
+                "all": 0,
+                "kick": 0,
+                "auto_ban": 0,
+                "auto_warn": 0,
+                "auto_observe": 0,
+                "unwarn": 0,
+                "unkick": 0,
+                "failed": 0,
+                "false_positive": 0,
+                "spam_messages": 0,
+                "unique_banned_targets": 0,
+            }
             latest = None
         self.card.metrics = {
             "counts": counts,
             "last": latest or {},
             "database_path": self.config.database_path,
+            "auto_moderation_mode": self.config.auto_moderation_mode,
         }
 
     def query_actions(
@@ -498,6 +695,70 @@ class GroupModerationModule:
     def export_spam_samples(self, *, chat_id: str = "", limit: int = 50_000) -> list[dict[str, Any]]:
         return self.store.export_spam_samples(chat_id=chat_id, limit=limit)
 
+    def mark_action_false_positive(
+        self,
+        action_id: int,
+        *,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """在后台将自动识别记录标记为误判，同时撤销该条产生的警告并更新指纹/AI 反例缓存。"""
+        updated = self.store.mark_action_false_positive(
+            action_id,
+            revoked_at=_now_str(),
+            revoked_reason=str(reason or "后台标记误判").strip(),
+        )
+        if updated is None:
+            return {"ok": False, "error": "未找到对应的审计记录"}
+        self._invalidate_fingerprint_cache()
+        self._sync_card_state()
+        return {
+            "ok": True,
+            "action": updated,
+            "revoked_warnings": int(updated.get("revoked_warnings") or 0),
+        }
+
+    def revoke_target_warnings(
+        self,
+        *,
+        chat_id: str,
+        target_id: str,
+        target_name: str = "",
+        target_username: str = "",
+        target_kind: str = "user",
+        chat_title: str = "",
+        source: str = "admin_ui",
+        reason: str = "",
+    ) -> dict[str, Any]:
+        cleaned_chat = str(chat_id or "").strip()
+        cleaned_target = str(target_id or "").strip()
+        if not cleaned_chat or not cleaned_target:
+            return {"ok": False, "error": "缺少群组 ID 或目标账号 ID"}
+        revoked = self.store.revoke_target_warnings(
+            cleaned_chat,
+            cleaned_target,
+            revoked_at=_now_str(),
+            revoked_reason=str(reason or "管理员清除警告").strip(),
+        )
+        action_id = self.store.record_action(
+            {
+                "created_at": _now_str(),
+                "action": "unwarn",
+                "status": "success",
+                "source": source,
+                "chat_id": cleaned_chat,
+                "chat_title": str(chat_title or cleaned_chat).strip(),
+                "target_id": cleaned_target,
+                "target_kind": str(target_kind or "user").strip().lower() or "user",
+                "target_name": str(target_name or cleaned_target).strip(),
+                "target_username": str(target_username or "").strip().lstrip("@"),
+                "reason": str(reason or "").strip(),
+                "detail": f"已清除 {revoked} 条有效警告" if revoked > 0 else "当前无有效警告记录",
+            }
+        )
+        self._invalidate_fingerprint_cache()
+        self._sync_card_state()
+        return {"ok": True, "revoked": revoked, "action_id": action_id}
+
     def _is_programmatic_message(self, message: Any) -> bool:
         if self._programmatic_message_checker is None or message is None:
             return False
@@ -518,6 +779,20 @@ class GroupModerationModule:
         if username:
             allowed_names = {item.lstrip("@").lower() for item in allowed if not _looks_like_int(item)}
             if username in allowed_names:
+                return True
+        return False
+
+    def _target_exempt(self, target_info: dict[str, Any]) -> bool:
+        exempt = [str(item).strip() for item in self.config.exempt_users if str(item).strip()]
+        if not exempt:
+            return False
+        tid = str(target_info.get("target_id") or "").strip()
+        uname = str(target_info.get("target_username") or "").strip().lstrip("@").lower()
+        for item in exempt:
+            if _looks_like_int(item):
+                if tid and _same_peer_id(tid, item):
+                    return True
+            elif uname and uname == item.lstrip("@").lower():
                 return True
         return False
 
@@ -559,38 +834,1142 @@ class GroupModerationModule:
             self._schedule_delete(message, float(cleanup_delay), "group_moderation_feedback_cleanup")
 
     async def handle_message(self, event: Any) -> HandlerResult:
-        if is_edited_event(event) or not is_outgoing(event):
-            return HandlerResult.ignored(self.card.id)
         message = event_message(event)
         if self._is_programmatic_message(message):
             return HandlerResult.ignored(self.card.id)
 
-        parsed = parse_moderation_command(
-            message_text(message or event),
-            self.config.kick_command_prefixes,
-            self.config.unkick_command_prefixes,
-        )
-        if parsed is None:
-            return HandlerResult.ignored(self.card.id)
+        if is_outgoing(event):
+            if is_edited_event(event):
+                return HandlerResult.ignored(self.card.id)
+            parsed = parse_moderation_command(
+                message_text(message or event),
+                self.config.kick_command_prefixes,
+                self.config.unkick_command_prefixes,
+                self.config.unwarn_command_prefixes,
+            )
+            if parsed is None:
+                return HandlerResult.ignored(self.card.id)
 
+            chat_id = getattr(message, "chat_id", getattr(event, "chat_id", None))
+            chat = await self._resolve_chat(event, message, chat_id)
+            if not self._chat_allowed(chat_id, chat):
+                return HandlerResult.ignored(self.card.id)
+
+            if not _is_group_context(event, chat, chat_id):
+                await self._finish_command_message(message, "⚠️ 群组管理指令仅支持在群组中使用。", is_error=True)
+                return HandlerResult.handled(self.card.id, "group moderation ignored non-group")
+
+            client = getattr(event, "client", None)
+            if client is None:
+                await self._finish_command_message(message, "⚠️ Telegram 客户端未就绪，请稍后重试。", is_error=True)
+                return HandlerResult.failed(self.card.id, "Telegram client unavailable")
+
+            action = parsed["action"]
+            if action == "kick":
+                return await self._handle_kick(event, message, client, chat, chat_id, parsed)
+            if action == "unwarn":
+                return await self._handle_unwarn(event, message, client, chat, chat_id, parsed)
+            return await self._handle_unkick(event, message, client, chat, chat_id, parsed)
+
+        mode = str(self.config.auto_moderation_mode or "off").strip().lower()
+        if mode == "off" or mode not in _AUTO_MOD_MODES:
+            return HandlerResult.ignored(self.card.id)
+        return await self._handle_auto_moderation(event, message, mode)
+
+    def _get_target_lock(self, chat_id: str, target_id: str) -> asyncio.Lock:
+        key = (chat_id, target_id)
+        lock = self._target_locks.get(key)
+        if lock is None:
+            if len(self._target_locks) > 2048:
+                # 清理空闲锁避免长跑内存堆积
+                idle_keys = [k for k, v in self._target_locks.items() if not v.locked()]
+                for k in idle_keys[:1024]:
+                    self._target_locks.pop(k, None)
+            lock = asyncio.Lock()
+            self._target_locks[key] = lock
+        return lock
+
+    def _mark_message_seen(self, chat_id: str, msg_id: int) -> bool:
+        """返回 True 表示首次处理；False 表示重复事件已处理过。"""
+        if msg_id <= 0:
+            return True
+        key = (chat_id, msg_id)
+        if key in self._seen_msg_keys:
+            return False
+        self._seen_msg_keys.add(key)
+        self._seen_msg_order.append(key)
+        while len(self._seen_msg_order) > 2048:
+            oldest = self._seen_msg_order.popleft()
+            self._seen_msg_keys.discard(oldest)
+        return True
+
+    def _load_fingerprint_cache(self) -> dict[str, Any]:
+        if self._fingerprint_cache is not None:
+            return self._fingerprint_cache
+        fp_texts = self.store.list_false_positive_texts(limit=100)
+        excluded_norms: set[str] = set()
+        excluded_templates: set[str] = set()
+        for txt in fp_texts:
+            norm = normalize_spam_text(txt)
+            if norm:
+                excluded_norms.add(norm)
+                tmpl = spam_text_template(norm)
+                if tmpl:
+                    excluded_templates.add(tmpl)
+
+        confirmed = self.store.list_confirmed_spam_messages(limit=2000)
+        exact_norms: set[str] = set()
+        templates: set[str] = set()
+        sticker_doc_ids: set[str] = set()
+        few_shot_samples: list[str] = []
+        seen_few_shot: set[str] = set()
+
+        for row in confirmed:
+            text = str(row.get("text") or "").strip()
+            meta = row.get("raw_meta") if isinstance(row.get("raw_meta"), dict) else {}
+            s_doc_id = str(meta.get("sticker_document_id") or "").strip()
+            if s_doc_id:
+                sticker_doc_ids.add(s_doc_id)
+            if not text:
+                continue
+            norm = normalize_spam_text(text)
+            if norm and norm not in excluded_norms:
+                if len(norm) >= 4 and _count_letters_or_cjk(norm) >= 3:
+                    exact_norms.add(norm)
+                tmpl = spam_text_template(norm)
+                if tmpl and "#" in tmpl and tmpl not in excluded_templates and len(tmpl) >= 5 and _count_letters_or_cjk(tmpl) >= 4:
+                    templates.add(tmpl)
+            if norm and norm not in seen_few_shot:
+                seen_few_shot.add(norm)
+                compact_line = " ".join(text.split())[:120]
+                if compact_line:
+                    few_shot_samples.append(compact_line)
+
+        self._fingerprint_cache = {
+            "exact_norms": exact_norms,
+            "templates": templates,
+            "sticker_doc_ids": sticker_doc_ids,
+            "few_shot_samples": few_shot_samples[:50],
+            "false_positive_samples": fp_texts[:10],
+        }
+        return self._fingerprint_cache
+
+    def _record_and_count_burst(self, chat_id: str, burst_key: str, target_id: str, now_ts: float) -> int:
+        window = max(0, int(self.config.duplicate_burst_window_seconds))
+        if window <= 0 or not burst_key or len(burst_key) < 5 or _count_letters_or_cjk(burst_key) < 4:
+            return 1
+        key = (chat_id, burst_key)
+        dq = self._burst_windows.get(key)
+        if dq is None:
+            if len(self._burst_windows) > 4096:
+                cutoff_all = now_ts - float(window)
+                stale = [k for k, v in self._burst_windows.items() if not v or v[-1][0] < cutoff_all]
+                for k in stale:
+                    self._burst_windows.pop(k, None)
+            dq = deque()
+            self._burst_windows[key] = dq
+        cutoff = now_ts - float(window)
+        while dq and dq[0][0] < cutoff:
+            dq.popleft()
+        dq.append((now_ts, target_id))
+        return len({uid for _, uid in dq if uid})
+
+    def _build_single_message_record(
+        self,
+        msg_obj: Any,
+        *,
+        chat_id: str,
+        chat_title: str,
+        target_info: dict[str, Any],
+        source: str,
+    ) -> dict[str, Any]:
+        text = message_text(msg_obj)
+        media_type, has_media = _detect_media_type(msg_obj)
+        is_forward, forward_from = _extract_forward_info(msg_obj)
+        links, raw_meta = _extract_links_and_meta(msg_obj, text)
+        raw_meta["source"] = source
+        raw_meta["target_is_bot"] = bool(target_info.get("target_is_bot"))
+        raw_meta["target_is_scam"] = bool(target_info.get("target_is_scam"))
+        raw_meta["target_is_fake"] = bool(target_info.get("target_is_fake"))
+        reply_to = getattr(msg_obj, "reply_to_msg_id", None)
+        if reply_to is None:
+            reply_header = getattr(msg_obj, "reply_to", None)
+            reply_to = getattr(reply_header, "reply_to_msg_id", 0)
+        return {
+            "captured_at": _now_str(),
+            "chat_id": chat_id,
+            "chat_title": chat_title,
+            "target_id": target_info["target_id"],
+            "target_kind": target_info["target_kind"],
+            "target_name": target_info["target_name"],
+            "target_username": target_info["target_username"],
+            "message_id": int(getattr(msg_obj, "id", 0) or 0),
+            "message_date": _format_dt(getattr(msg_obj, "date", None)),
+            "is_trigger": True,
+            "text": text,
+            "media_type": media_type,
+            "has_media": has_media,
+            "is_forward": is_forward,
+            "forward_from": forward_from,
+            "extracted_links": links,
+            "reply_to_msg_id": int(reply_to or 0),
+            "grouped_id": str(getattr(msg_obj, "grouped_id", "") or "").strip(),
+            "raw_meta": raw_meta,
+        }
+
+    async def _is_target_admin_cached(
+        self,
+        client: Any,
+        chat_peer: Any,
+        chat_id_str: str,
+        target_info: dict[str, Any],
+    ) -> bool:
+        if target_info.get("target_kind") != "user" or not hasattr(client, "get_permissions"):
+            return False
+        target_id = str(target_info.get("target_id") or "").strip()
+        if not target_id:
+            return False
+        now_m = time.monotonic()
+        cache_key = (chat_id_str, target_id)
+        cached = self._target_admin_cache.get(cache_key)
+        if cached is not None and (now_m - cached[1]) < _ADMIN_CACHE_TTL_SECONDS:
+            return cached[0]
+        target_lookup = target_info.get("entity") or target_info.get("peer") or (
+            int(target_id) if _looks_like_int(target_id) else target_id
+        )
+        is_admin = False
+        try:
+            perms = await client.get_permissions(chat_peer, target_lookup)
+            is_admin = bool(getattr(perms, "is_creator", False) or getattr(perms, "is_admin", False))
+        except Exception:
+            is_admin = False
+        if len(self._target_admin_cache) > 4096:
+            self._target_admin_cache.clear()
+        self._target_admin_cache[cache_key] = (is_admin, now_m)
+        return is_admin
+
+    async def _can_self_moderate_cached(
+        self,
+        client: Any,
+        chat_peer: Any,
+        chat_id_str: str,
+    ) -> tuple[bool, str]:
+        if not hasattr(client, "get_me") or not hasattr(client, "get_permissions"):
+            return True, ""
+        now_m = time.monotonic()
+        cached = self._my_perm_cache.get(chat_id_str)
+        if cached is not None and (now_m - cached[2]) < _PERM_CACHE_TTL_SECONDS:
+            return cached[0], cached[1]
+        can_mod = True
+        err = ""
+        try:
+            me = await client.get_me()
+            if me is not None:
+                my_perms = await client.get_permissions(chat_peer, me)
+                is_creator = bool(getattr(my_perms, "is_creator", False))
+                is_admin = bool(getattr(my_perms, "is_admin", False))
+                if not is_creator and not is_admin:
+                    can_mod = False
+                    err = "当前账号不是该群管理员，无法执行自动反广告处置"
+                elif is_admin and not is_creator and getattr(my_perms, "delete_messages", True) is False:
+                    can_mod = False
+                    err = "当前管理员权限缺少「删除消息」权限"
+        except Exception:
+            can_mod = True
+            err = ""
+        self._my_perm_cache[chat_id_str] = (can_mod, err, now_m)
+        return can_mod, err
+
+    def _effective_ai_model(self) -> str:
+        if self.config.ai_model.strip():
+            return self.config.ai_model.strip()
+        if self.ai_config is not None:
+            return str(self.ai_config.reply_provider.model or "").strip()
+        return ""
+
+    def _ai_protocol_name(self) -> str:
+        if self.ai_config is None:
+            return "responses"
+        provider_type = self.ai_config.reply_provider.provider_type
+        if is_anthropic_provider(provider_type):
+            return "messages"
+        if is_chat_completions_provider(provider_type):
+            return "chat_completions"
+        return "responses"
+
+    def _record_ai_usage(
+        self,
+        protocol: str,
+        model: str,
+        success: bool,
+        started_at: float,
+        source: Any = None,
+        error: str = "",
+    ) -> None:
+        now = time.time()
+        record = {
+            "ts": now,
+            "iso_time": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)),
+            "day": time.strftime("%Y-%m-%d", time.localtime(now)),
+            "feature": "group_moderation",
+            "provider": protocol,
+            "model": model or "unknown",
+            "success": bool(success),
+            "latency_ms": int(max(0, (time.monotonic() - started_at) * 1000)),
+            **extract_usage_counts(source),
+        }
+        if error:
+            record["error"] = error[:800]
+        try:
+            self.usage_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.usage_path.open("a", encoding="utf-8") as fp:
+                fp.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+        except OSError:
+            logger.debug("Failed to write group_moderation AI usage stats", exc_info=True)
+
+    def _build_ai_prompts(
+        self,
+        *,
+        chat_title: str,
+        target_info: dict[str, Any],
+        text: str,
+        media_type: str,
+        links: list[str],
+        raw_meta: dict[str, Any],
+        history_count: int,
+        burst_accounts: int,
+        cache: dict[str, Any],
+    ) -> tuple[str, str]:
+        system_parts = [_DEFAULT_SPAM_SYSTEM_PROMPT]
+        extra_ctx = str(self.config.ai_group_context or "").strip()
+        if extra_ctx:
+            system_parts.append(f"\n本群补充说明：{extra_ctx}")
+        few_shot_limit = max(0, int(self.config.ai_few_shot_limit))
+        few_shots = (cache.get("few_shot_samples") or [])[:few_shot_limit]
+        if few_shots:
+            lines = "\n".join(f"- {item}" for item in few_shots)
+            system_parts.append(f"\n近期本群人工已确认封禁的真实广告案例（参考特征与伪装手法）：\n{lines}")
+        fp_samples = (cache.get("false_positive_samples") or [])[:8]
+        if fp_samples:
+            fp_lines = "\n".join(f"- {item}" for item in fp_samples)
+            system_parts.append(f"\n管理员曾标记为【正常发言/误判】的反例（类似内容请判为 is_spam=false）：\n{fp_lines}")
+
+        user_lines = [
+            f"群组名称：{chat_title or '未知群组'}",
+            f"发送者昵称：{target_info.get('target_name') or '未知'}",
+            f"发送者用户名：{('@' + target_info['target_username']) if target_info.get('target_username') else '无'}",
+            f"账号类型：{target_info.get('target_kind') or 'user'}（本群历史发言数：{history_count} 条）",
+            f"媒体类型：{media_type}",
+        ]
+        if links:
+            user_lines.append(f"提取到的链接/提及：{', '.join(links[:10])}")
+        if raw_meta.get("contact_name") or raw_meta.get("contact_phone"):
+            user_lines.append(
+                f"名片信息：{raw_meta.get('contact_name', '')} {raw_meta.get('contact_phone', '')}".strip()
+            )
+        if burst_accounts >= 2:
+            user_lines.append(f"群控提示：近几分钟内已有 {burst_accounts} 个不同新账号连续发送几乎相同的该条内容")
+        user_lines.append(f"消息正文：\n{text[:1500]}")
+        return "\n".join(system_parts), "\n".join(user_lines)
+
+    async def _request_ai_text(self, system_prompt: str, user_prompt: str) -> str:
+        if self.ai_config is None:
+            return ""
+        provider = self.ai_config.reply_provider
+        model = self._effective_ai_model()
+        if not provider.api_key or not model:
+            return ""
+        timeout_seconds = max(5.0, float(self.config.ai_timeout_seconds))
+        max_tokens = max(64, int(self.config.ai_max_tokens))
+        protocol = self._ai_protocol_name()
+        started_at = time.monotonic()
+        response: Any = None
+        try:
+            async with self._ai_semaphore:
+                if is_anthropic_provider(provider.provider_type):
+                    client = make_async_anthropic_client(provider.api_key, provider.base_url, timeout_seconds)
+                    try:
+                        response = await asyncio.wait_for(
+                            anthropic_create_message(
+                                client,
+                                {
+                                    "model": model,
+                                    "max_tokens": max_tokens,
+                                    "system": system_prompt,
+                                    "messages": [{"role": "user", "content": user_prompt}],
+                                },
+                            ),
+                            timeout=timeout_seconds,
+                        )
+                    finally:
+                        await aclose_anthropic(client)
+                    answer, _ = collect_anthropic_text_and_sources(response)
+                elif is_chat_completions_provider(provider.provider_type):
+                    if AsyncOpenAI is None:
+                        return ""
+                    client, http_client, pooled = acquire_async_openai_client(
+                        AsyncOpenAI,
+                        api_key=provider.api_key,
+                        base_url=provider.base_url,
+                        timeout=timeout_seconds,
+                    )
+                    try:
+                        response = await asyncio.wait_for(
+                            client.chat.completions.create(
+                                model=model,
+                                messages=build_openai_chat_messages(
+                                    user_prompt,
+                                    [],
+                                    "",
+                                    system_prompt=system_prompt,
+                                ),
+                                max_tokens=max_tokens,
+                                temperature=0.0,
+                            ),
+                            timeout=timeout_seconds,
+                        )
+                    finally:
+                        await release_async_openai_client(client, http_client, pooled=pooled)
+                    answer, _ = collect_chat_completions_text_and_sources(response)
+                else:
+                    if AsyncOpenAI is None:
+                        return ""
+                    client, http_client, pooled = acquire_async_openai_client(
+                        AsyncOpenAI,
+                        api_key=provider.api_key,
+                        base_url=provider.base_url,
+                        timeout=timeout_seconds,
+                    )
+                    try:
+                        response = await asyncio.wait_for(
+                            client.responses.create(
+                                model=model,
+                                input=[
+                                    {"role": "system", "content": system_prompt},
+                                    {"role": "user", "content": user_prompt},
+                                ],
+                                store=False,
+                                max_output_tokens=max_tokens,
+                            ),
+                            timeout=timeout_seconds,
+                        )
+                    finally:
+                        await release_async_openai_client(client, http_client, pooled=pooled)
+                    answer, _ = collect_response_text_and_sources(response)
+            self._record_ai_usage(protocol, model, True, started_at, response)
+            return str(answer or "").strip()
+        except Exception as exc:
+            self._record_ai_usage(protocol, model, False, started_at, response, str(exc))
+            logger.warning("Group moderation AI check failed (fail-open): %s", exc)
+            return ""
+
+    async def _classify_incoming_spam(
+        self,
+        *,
+        chat_id_str: str,
+        chat_title: str,
+        target_info: dict[str, Any],
+        text: str,
+        media_type: str,
+        links: list[str],
+        raw_meta: dict[str, Any],
+        history_count: int,
+    ) -> dict[str, Any] | None:
+        """组合指纹快筛、多号复读窗口与 AI 语义判定，返回命中结果或 None（放行）。"""
+        norm = normalize_spam_text(text)
+        tmpl = spam_text_template(norm)
+        cache = self._load_fingerprint_cache()
+
+        # 1) 已知广告特征指纹快筛（零延迟、零 Token）
+        if self.config.enable_fingerprint_fast_match:
+            sticker_doc_id = str(raw_meta.get("sticker_document_id") or "").strip()
+            if sticker_doc_id and sticker_doc_id in cache["sticker_doc_ids"]:
+                return {
+                    "is_spam": True,
+                    "confidence": 0.99,
+                    "high_confidence": True,
+                    "detector": "sticker_fingerprint",
+                    "category": "广告贴纸",
+                    "reason": "命中已封禁广告贴纸特征",
+                    "normalized_text": norm,
+                    "burst_accounts": 1,
+                }
+            if norm and norm in cache["exact_norms"]:
+                return {
+                    "is_spam": True,
+                    "confidence": 0.99,
+                    "high_confidence": True,
+                    "detector": "fingerprint",
+                    "category": "已知广告文案",
+                    "reason": "命中已封禁广告文案指纹",
+                    "normalized_text": norm,
+                    "burst_accounts": 1,
+                }
+            if tmpl and "#" in tmpl and tmpl in cache["templates"]:
+                return {
+                    "is_spam": True,
+                    "confidence": 0.98,
+                    "high_confidence": True,
+                    "detector": "fingerprint",
+                    "category": "已知广告模板",
+                    "reason": "命中已封禁广告数字变体模板",
+                    "normalized_text": norm,
+                    "burst_accounts": 1,
+                }
+
+        # 2) 多号短时间同文案复读统计（仅作为增强信号传给 AI，避免正常群友刷 "+1"/"谢谢" 误封）
+        burst_key = tmpl if (tmpl and "#" in tmpl) else norm
+        burst_accounts = self._record_and_count_burst(
+            chat_id_str,
+            burst_key,
+            str(target_info.get("target_id") or ""),
+            time.time(),
+        )
+
+        # 过短纯普通文本且无链接/名片时不调用 AI（如 "1" / "好" / "嗨" / "ok"）
+        has_contact_info = bool(raw_meta.get("contact_phone") or raw_meta.get("contact_name"))
+        if not has_contact_info and not links and len(norm) <= 2:
+            return None
+        if not text and not has_contact_info:
+            return None
+
+        # 3) AI 语义判定（抗拆字、谐音、黑灰产暗语，结合群聊主题与误判反例）
+        if not self.config.ai_enabled or self.ai_config is None:
+            return None
+        system_prompt, user_prompt = self._build_ai_prompts(
+            chat_title=chat_title,
+            target_info=target_info,
+            text=text or f"[名片：{raw_meta.get('contact_name', '')} {raw_meta.get('contact_phone', '')}]",
+            media_type=media_type,
+            links=links,
+            raw_meta=raw_meta,
+            history_count=history_count,
+            burst_accounts=burst_accounts,
+            cache=cache,
+        )
+        raw_answer = await self._request_ai_text(system_prompt, user_prompt)
+        verdict = _parse_ai_spam_verdict(raw_answer)
+        if verdict is None or not verdict["is_spam"]:
+            return None
+
+        confidence = float(verdict["confidence"])
+        if confidence < float(self.config.ai_warn_confidence):
+            return None
+        high_conf = (confidence >= float(self.config.ai_direct_ban_confidence)) or (burst_accounts >= 2)
+        detector = "ai_burst" if burst_accounts >= 2 else "ai"
+        reason = verdict["reason"] or ("多号重复发送违规广告" if burst_accounts >= 2 else "AI 判定为违规广告")
+        return {
+            "is_spam": True,
+            "confidence": confidence,
+            "high_confidence": high_conf,
+            "detector": detector,
+            "category": verdict["category"] or "广告推广",
+            "reason": reason,
+            "normalized_text": norm,
+            "burst_accounts": burst_accounts,
+        }
+
+    async def _send_group_notice(self, client: Any, chat_peer: Any, html_text: str) -> None:
+        if not hasattr(client, "send_message"):
+            return
+        try:
+            sent = await client.send_message(chat_peer, html_text, parse_mode="html")
+        except TypeError:
+            sent = await client.send_message(chat_peer, html_text)
+        except Exception as exc:
+            logger.warning("Failed to send group moderation notice: %s", exc)
+            return
+        delay = max(0, int(self.config.warn_message_delete_after_seconds))
+        if delay > 0 and sent is not None:
+            self._schedule_delete(sent, float(delay), "group_moderation_warn_notice_cleanup")
+
+    async def _handle_auto_moderation(
+        self,
+        event: Any,
+        message: Any,
+        mode: str,
+    ) -> HandlerResult:
+        if message is None:
+            return HandlerResult.ignored(self.card.id)
         chat_id = getattr(message, "chat_id", getattr(event, "chat_id", None))
         chat = await self._resolve_chat(event, message, chat_id)
-        if not self._chat_allowed(chat_id, chat):
+        if not self._chat_allowed(chat_id, chat) or not _is_group_context(event, chat, chat_id):
             return HandlerResult.ignored(self.card.id)
-
-        if not _is_group_context(event, chat, chat_id):
-            await self._finish_command_message(message, "⚠️ 群组管理指令仅支持在群组中使用。", is_error=True)
-            return HandlerResult.handled(self.card.id, "group moderation ignored non-group")
 
         client = getattr(event, "client", None)
         if client is None:
-            await self._finish_command_message(message, "⚠️ Telegram 客户端未就绪，请稍后重试。", is_error=True)
-            return HandlerResult.failed(self.card.id, "Telegram client unavailable")
+            return HandlerResult.ignored(self.card.id)
 
-        action = parsed["action"]
-        if action == "kick":
-            return await self._handle_kick(event, message, client, chat, chat_id, parsed)
-        return await self._handle_unkick(event, message, client, chat, chat_id, parsed)
+        text = message_text(message)
+        media_type, has_media = _detect_media_type(message)
+        # 跳过纯入群/改群名等空系统服务消息
+        if not text and not has_media:
+            return HandlerResult.ignored(self.card.id)
+
+        chat_id_str = str(chat_id or "")
+        msg_id = int(getattr(message, "id", 0) or 0)
+        if not is_edited_event(event) and not self._mark_message_seen(chat_id_str, msg_id):
+            return HandlerResult.ignored(self.card.id)
+
+        target_info, err = await self._resolve_replied_target(client, message, chat_id)
+        if err or target_info is None:
+            return HandlerResult.ignored(self.card.id)
+        if self._target_exempt(target_info):
+            return HandlerResult.ignored(self.card.id)
+
+        # 不审自己
+        if hasattr(client, "get_me"):
+            try:
+                me = await client.get_me()
+                if me is not None and _same_peer_id(getattr(me, "id", ""), target_info["target_id"]):
+                    return HandlerResult.ignored(self.card.id)
+            except Exception:
+                pass
+
+        # 老群友免审（本群历史发言达到阈值直接放行）
+        history_count = 0
+        if (
+            self.chat_history is not None
+            and _looks_like_int(chat_id_str)
+            and _looks_like_int(target_info["target_id"])
+        ):
+            try:
+                history_count = int(self.chat_history.count_user_messages(chat_id_str, target_info["target_id"]) or 0)
+            except Exception:
+                history_count = 0
+        min_trusted = max(0, int(self.config.trusted_min_history_messages))
+        if min_trusted > 0 and history_count >= min_trusted:
+            return HandlerResult.ignored(self.card.id)
+
+        chat_peer = chat if chat is not None else chat_id
+        if await self._is_target_admin_cached(client, chat_peer, chat_id_str, target_info):
+            return HandlerResult.ignored(self.card.id)
+
+        chat_title = str(getattr(chat, "title", "") or getattr(chat, "username", "") or chat_id_str).strip()
+        chat_username = str(getattr(chat, "username", "") or "").strip().lstrip("@")
+        links, raw_meta = _extract_links_and_meta(message, text)
+
+        target_lock = self._get_target_lock(chat_id_str, target_info["target_id"])
+        async with target_lock:
+            verdict = await self._classify_incoming_spam(
+                chat_id_str=chat_id_str,
+                chat_title=chat_title,
+                target_info=target_info,
+                text=text,
+                media_type=media_type,
+                links=links,
+                raw_meta=raw_meta,
+                history_count=history_count,
+            )
+            if verdict is None:
+                return HandlerResult.ignored(self.card.id)
+
+            warn_limit = max(1, int(self.config.warn_limit))
+            warn_window_days = max(1, int(self.config.warn_window_days))
+            prior_warnings = self.store.count_active_warnings(
+                chat_id_str,
+                target_info["target_id"],
+                window_days=warn_window_days,
+            )
+            high_conf = bool(verdict.get("high_confidence"))
+            should_direct_ban = bool(self.config.direct_ban_high_confidence and high_conf)
+            should_escalate_ban = prior_warnings >= warn_limit
+
+            trigger_record = self._build_single_message_record(
+                message,
+                chat_id=chat_id_str,
+                chat_title=chat_title,
+                target_info=target_info,
+                source="auto_trigger",
+            )
+
+            # 1) 观察模式：只记录判定结果与原消息，绝不删消息、不发警告、不封禁
+            if mode == "observe":
+                if should_direct_ban:
+                    planned = "拟高确定性直接封禁并清空历史"
+                elif should_escalate_ban:
+                    planned = f"拟因 {warn_window_days} 天内已满 {warn_limit} 次警告升级封禁"
+                else:
+                    planned = f"拟删消息并记第 {prior_warnings + 1}/{warn_limit} 次警告"
+                detail_text = f"观察模式（未动手）：{planned}；判定依据：{verdict['reason']}"
+                action_id = self.store.record_action(
+                    {
+                        "created_at": _now_str(),
+                        "action": "auto_observe",
+                        "status": "success",
+                        "source": "auto_moderation",
+                        "chat_id": chat_id_str,
+                        "chat_title": chat_title,
+                        "chat_username": chat_username,
+                        "target_id": target_info["target_id"],
+                        "target_kind": target_info["target_kind"],
+                        "target_name": target_info["target_name"],
+                        "target_username": target_info["target_username"],
+                        "target_first_name": target_info["target_first_name"],
+                        "target_last_name": target_info["target_last_name"],
+                        "target_is_bot": target_info["target_is_bot"],
+                        "target_is_scam": target_info["target_is_scam"],
+                        "target_is_fake": target_info["target_is_fake"],
+                        "trigger_message_id": msg_id,
+                        "trigger_text": text,
+                        "reason": verdict["reason"],
+                        "detail": detail_text,
+                        "confidence": verdict["confidence"],
+                        "detector": verdict["detector"],
+                        "category": verdict["category"],
+                    },
+                    [trigger_record],
+                )
+                self._sync_card_state()
+                logger.info(
+                    "Auto moderation observe hit: action_id=%s chat_id=%s target_id=%s detector=%s conf=%.2f",
+                    action_id,
+                    chat_id_str,
+                    target_info["target_id"],
+                    verdict["detector"],
+                    verdict["confidence"],
+                )
+                return HandlerResult.ignored(self.card.id)
+
+            can_mod, perm_err = await self._can_self_moderate_cached(client, chat_peer, chat_id_str)
+            if not can_mod:
+                logger.warning("Auto moderation skipped due to permissions: chat_id=%s err=%s", chat_id_str, perm_err)
+                return HandlerResult.ignored(self.card.id)
+
+            # 2) 完整封禁模式下的直接封禁 / 满警告升级封禁
+            if mode == "enforce" and (should_direct_ban or should_escalate_ban):
+                return await self._execute_auto_ban(
+                    client=client,
+                    chat_peer=chat_peer,
+                    chat=chat,
+                    chat_id=chat_id,
+                    chat_id_str=chat_id_str,
+                    chat_title=chat_title,
+                    chat_username=chat_username,
+                    target_info=target_info,
+                    trigger_message=message,
+                    verdict=verdict,
+                    prior_warnings=prior_warnings,
+                    warn_limit=warn_limit,
+                    warn_window_days=warn_window_days,
+                    is_direct_ban=should_direct_ban,
+                )
+
+            # 3) 删除消息 + 发送警告（warn_only 模式，或 enforce 模式下尚未满警告上限）
+            return await self._execute_auto_warn(
+                client=client,
+                chat_peer=chat_peer,
+                chat_id_str=chat_id_str,
+                chat_title=chat_title,
+                chat_username=chat_username,
+                target_info=target_info,
+                trigger_message=message,
+                trigger_record=trigger_record,
+                verdict=verdict,
+                prior_warnings=prior_warnings,
+                warn_limit=warn_limit,
+                warn_window_days=warn_window_days,
+                mode=mode,
+            )
+
+    async def _execute_auto_warn(
+        self,
+        *,
+        client: Any,
+        chat_peer: Any,
+        chat_id_str: str,
+        chat_title: str,
+        chat_username: str,
+        target_info: dict[str, Any],
+        trigger_message: Any,
+        trigger_record: dict[str, Any],
+        verdict: dict[str, Any],
+        prior_warnings: int,
+        warn_limit: int,
+        warn_window_days: int,
+        mode: str,
+    ) -> HandlerResult:
+        msg_id = int(getattr(trigger_message, "id", 0) or 0)
+        text = message_text(trigger_message)
+        deleted = False
+        delete_err = ""
+        if msg_id > 0 and hasattr(client, "delete_messages"):
+            try:
+                await client.delete_messages(chat_peer, [msg_id], revoke=True)
+                deleted = True
+            except TypeError:
+                await client.delete_messages(chat_peer, [msg_id])
+                deleted = True
+            except Exception as exc:
+                delete_err = _humanize_telegram_error(exc)
+        if not deleted:
+            deleted = await safe_delete_message(trigger_message, "auto_moderation_warn_delete")
+        if not deleted:
+            err_text = delete_err or "删除违规消息失败"
+            self.store.record_action(
+                {
+                    "created_at": _now_str(),
+                    "action": "auto_warn",
+                    "status": "failed",
+                    "source": "auto_moderation",
+                    "chat_id": chat_id_str,
+                    "chat_title": chat_title,
+                    "chat_username": chat_username,
+                    "target_id": target_info["target_id"],
+                    "target_kind": target_info["target_kind"],
+                    "target_name": target_info["target_name"],
+                    "target_username": target_info["target_username"],
+                    "target_first_name": target_info["target_first_name"],
+                    "target_last_name": target_info["target_last_name"],
+                    "target_is_bot": target_info["target_is_bot"],
+                    "target_is_scam": target_info["target_is_scam"],
+                    "target_is_fake": target_info["target_is_fake"],
+                    "trigger_message_id": msg_id,
+                    "trigger_text": text,
+                    "reason": verdict["reason"],
+                    "detail": f"自动删消息失败：{err_text}",
+                    "confidence": verdict["confidence"],
+                    "detector": verdict["detector"],
+                    "category": verdict["category"],
+                },
+                [trigger_record],
+            )
+            self._sync_card_state()
+            return HandlerResult.failed(self.card.id, err_text)
+
+        new_count = prior_warnings + 1
+        now_str = _now_str()
+        mode_note = "（当前为仅警告模式）" if mode == "warn_only" and new_count > warn_limit else ""
+        detail_text = (
+            f"已自动删除消息并记第 {new_count}/{warn_limit} 次警告（{warn_window_days} 天内累计）{mode_note}；"
+            f"判定：{verdict['reason']}"
+        )
+        action_id = self.store.record_action(
+            {
+                "created_at": now_str,
+                "action": "auto_warn",
+                "status": "success",
+                "source": "auto_moderation",
+                "chat_id": chat_id_str,
+                "chat_title": chat_title,
+                "chat_username": chat_username,
+                "target_id": target_info["target_id"],
+                "target_kind": target_info["target_kind"],
+                "target_name": target_info["target_name"],
+                "target_username": target_info["target_username"],
+                "target_first_name": target_info["target_first_name"],
+                "target_last_name": target_info["target_last_name"],
+                "target_is_bot": target_info["target_is_bot"],
+                "target_is_scam": target_info["target_is_scam"],
+                "target_is_fake": target_info["target_is_fake"],
+                "trigger_message_id": msg_id,
+                "trigger_text": text,
+                "reason": verdict["reason"],
+                "detail": detail_text,
+                "confidence": verdict["confidence"],
+                "detector": verdict["detector"],
+                "category": verdict["category"],
+            },
+            [trigger_record],
+        )
+        self.store.record_warning(
+            {
+                "created_at": now_str,
+                "created_ts": time.time(),
+                "chat_id": chat_id_str,
+                "chat_title": chat_title,
+                "target_id": target_info["target_id"],
+                "target_kind": target_info["target_kind"],
+                "target_name": target_info["target_name"],
+                "target_username": target_info["target_username"],
+                "message_id": msg_id,
+                "message_text": text,
+                "normalized_text": verdict.get("normalized_text") or "",
+                "detector": verdict["detector"],
+                "confidence": verdict["confidence"],
+                "category": verdict["category"],
+                "reason": verdict["reason"],
+                "action_id": action_id,
+            }
+        )
+        self._sync_card_state()
+
+        label = html.escape(_format_target_label(target_info))
+        cat = html.escape(verdict["category"] or "违规广告")
+        if mode == "warn_only" and new_count > warn_limit:
+            warn_html = (
+                f"⚠️ <b>{label}</b> 的消息涉嫌{cat}，已自动删除"
+                f"（{warn_window_days} 天内第 <b>{new_count}</b> 次警告）。如有误判请联系管理员。"
+            )
+        else:
+            warn_html = (
+                f"⚠️ <b>{label}</b> 的消息涉嫌{cat}，已自动删除"
+                f"（{warn_window_days} 天内警告 <b>{new_count}/{warn_limit}</b>，"
+                f"满 {warn_limit} 次后再发将自动封禁并清理全部消息）。如有误判请联系管理员。"
+            )
+        await self._send_group_notice(client, chat_peer, warn_html)
+        logger.info(
+            "Auto moderation warn executed: action_id=%s chat_id=%s target_id=%s warn=%s/%s detector=%s conf=%.2f",
+            action_id,
+            chat_id_str,
+            target_info["target_id"],
+            new_count,
+            warn_limit,
+            verdict["detector"],
+            verdict["confidence"],
+        )
+        return HandlerResult.handled(
+            self.card.id,
+            "auto warned spam message",
+            {
+                "action_id": action_id,
+                "chat_id": chat_id_str,
+                "target_id": target_info["target_id"],
+                "warning_count": new_count,
+                "warn_limit": warn_limit,
+            },
+        )
+
+    async def _execute_auto_ban(
+        self,
+        *,
+        client: Any,
+        chat_peer: Any,
+        chat: Any,
+        chat_id: Any,
+        chat_id_str: str,
+        chat_title: str,
+        chat_username: str,
+        target_info: dict[str, Any],
+        trigger_message: Any,
+        verdict: dict[str, Any],
+        prior_warnings: int,
+        warn_limit: int,
+        warn_window_days: int,
+        is_direct_ban: bool,
+    ) -> HandlerResult:
+        captured_messages, album_ids = await self._capture_target_messages(
+            client,
+            chat_peer,
+            chat_id_str,
+            chat_title,
+            target_info,
+            trigger_message,
+        )
+        captured_msg_ids = [
+            int(item["message_id"]) for item in captured_messages if int(item.get("message_id") or 0) > 0
+        ]
+        trigger_msg_id = int(getattr(trigger_message, "id", 0) or 0)
+        trigger_text = message_text(trigger_message)
+        target_peer = target_info.get("entity") or target_info.get("peer") or (
+            int(target_info["target_id"]) if _looks_like_int(target_info["target_id"]) else target_info["target_id"]
+        )
+        reported_spam = False
+        if self.config.report_spam and _is_supergroup(chat, chat_id) and captured_msg_ids:
+            input_chat, input_target = await self._resolve_input_entities(client, chat_peer, target_peer)
+            reported_spam = await self._execute_report_spam(client, input_chat, input_target, captured_msg_ids)
+
+        try:
+            await self._execute_ban(
+                client,
+                chat_peer,
+                chat,
+                chat_id,
+                target_peer,
+                revoke_basic_history=self.config.delete_all_messages,
+            )
+        except Exception as exc:
+            err_msg = _humanize_telegram_error(exc)
+            logger.warning(
+                "Auto ban failed: chat_id=%s target_id=%s error=%s",
+                chat_id_str,
+                target_info["target_id"],
+                exc,
+            )
+            self.store.record_action(
+                {
+                    "created_at": _now_str(),
+                    "action": "auto_ban",
+                    "status": "failed",
+                    "source": "auto_moderation",
+                    "chat_id": chat_id_str,
+                    "chat_title": chat_title,
+                    "chat_username": chat_username,
+                    "target_id": target_info["target_id"],
+                    "target_kind": target_info["target_kind"],
+                    "target_name": target_info["target_name"],
+                    "target_username": target_info["target_username"],
+                    "target_first_name": target_info["target_first_name"],
+                    "target_last_name": target_info["target_last_name"],
+                    "target_is_bot": target_info["target_is_bot"],
+                    "target_is_scam": target_info["target_is_scam"],
+                    "target_is_fake": target_info["target_is_fake"],
+                    "trigger_message_id": trigger_msg_id,
+                    "trigger_text": trigger_text,
+                    "reported_spam": reported_spam,
+                    "reason": verdict["reason"],
+                    "detail": f"自动封禁失败：{err_msg}",
+                    "confidence": verdict["confidence"],
+                    "detector": verdict["detector"],
+                    "category": verdict["category"],
+                }
+            )
+            self._sync_card_state()
+            return HandlerResult.failed(self.card.id, err_msg)
+
+        deleted_all, delete_note = await self._execute_delete_messages(
+            client,
+            chat_peer,
+            chat,
+            chat_id,
+            target_peer,
+            album_ids=album_ids,
+            captured_ids=captured_msg_ids,
+        )
+        status = "partial" if delete_note and "失败" in delete_note else "success"
+        trigger_mode_desc = (
+            "高确定性广告直接永久封禁"
+            if is_direct_ban
+            else f"{warn_window_days} 天内已累计 {prior_warnings} 次警告（满 {warn_limit} 次）再次违规，自动永久封禁"
+        )
+        detail_parts = [trigger_mode_desc]
+        if deleted_all:
+            detail_parts.append("已清空该账号全部群内历史消息")
+        elif album_ids:
+            detail_parts.append(f"已删除 {len(album_ids)} 条触发消息")
+        if reported_spam:
+            detail_parts.append("已举报垃圾广告")
+        if captured_messages:
+            detail_parts.append(f"已归档 {len(captured_messages)} 条发言样本")
+        if delete_note:
+            detail_parts.append(delete_note)
+        detail_text = "；".join(detail_parts)
+
+        action_id = self.store.record_action(
+            {
+                "created_at": _now_str(),
+                "action": "auto_ban",
+                "status": status,
+                "source": "auto_moderation",
+                "chat_id": chat_id_str,
+                "chat_title": chat_title,
+                "chat_username": chat_username,
+                "target_id": target_info["target_id"],
+                "target_kind": target_info["target_kind"],
+                "target_name": target_info["target_name"],
+                "target_username": target_info["target_username"],
+                "target_first_name": target_info["target_first_name"],
+                "target_last_name": target_info["target_last_name"],
+                "target_is_bot": target_info["target_is_bot"],
+                "target_is_scam": target_info["target_is_scam"],
+                "target_is_fake": target_info["target_is_fake"],
+                "trigger_message_id": trigger_msg_id,
+                "trigger_text": trigger_text,
+                "deleted_all_history": deleted_all,
+                "reported_spam": reported_spam,
+                "reason": verdict["reason"],
+                "detail": detail_text,
+                "confidence": verdict["confidence"],
+                "detector": verdict["detector"],
+                "category": verdict["category"],
+            },
+            captured_messages,
+        )
+        self._invalidate_fingerprint_cache()
+        self._sync_card_state()
+
+        # 满警告升级封禁时在群里发简短自动撤回提示；高确定性广告号直接静默封清避免群控冲群时刷屏
+        if not is_direct_ban:
+            label = html.escape(_format_target_label(target_info))
+            cat = html.escape(verdict["category"] or "违规广告")
+            ban_html = (
+                f"🚫 已自动封禁并清理 <b>{label}</b>"
+                f"（{warn_window_days} 天内警告已满 {warn_limit} 次，再次触发：{cat}）。"
+            )
+            await self._send_group_notice(client, chat_peer, ban_html)
+
+        logger.info(
+            "Auto moderation ban executed: action_id=%s chat_id=%s target_id=%s direct=%s detector=%s conf=%.2f captured=%s",
+            action_id,
+            chat_id_str,
+            target_info["target_id"],
+            is_direct_ban,
+            verdict["detector"],
+            verdict["confidence"],
+            len(captured_messages),
+        )
+        return HandlerResult.handled(
+            self.card.id,
+            "auto banned spammer",
+            {
+                "action_id": action_id,
+                "chat_id": chat_id_str,
+                "target_id": target_info["target_id"],
+                "direct_ban": is_direct_ban,
+                "captured_messages": len(captured_messages),
+                "deleted_all_history": deleted_all,
+            },
+        )
+
+    async def _handle_unwarn(
+        self,
+        event: Any,
+        message: Any,
+        client: Any,
+        chat: Any,
+        chat_id: Any,
+        parsed: dict[str, str],
+    ) -> HandlerResult:
+        chat_id_str = str(chat_id or "")
+        chat_title = str(getattr(chat, "title", "") or getattr(chat, "username", "") or chat_id_str).strip()
+        raw_target, reason = _split_target_and_reason(parsed["args"], prefer_reason_only=False)
+        replied = await get_reply_message(message)
+
+        target_info: dict[str, Any] | None = None
+        err = ""
+        if raw_target:
+            target_info, err = await self._resolve_arg_target(client, raw_target)
+        elif replied is not None:
+            target_info, err = await self._resolve_replied_target(client, replied, chat_id)
+            _, reason = _split_target_and_reason(parsed["args"], prefer_reason_only=True)
+        else:
+            prefix = html.escape(parsed["prefix"])
+            latest = self.store.latest_warn_for_chat(chat_id_str)
+            hint = f"用法：<code>{prefix} @用户名</code> 或 <code>{prefix} 用户ID</code>（也可回复消息发送）"
+            if latest and latest.get("target_id"):
+                latest_label = html.escape(_format_target_label(latest))
+                latest_id = html.escape(str(latest["target_id"]))
+                hint += f"\n本群最近警告：{latest_label}，可发 <code>{prefix} {latest_id}</code>"
+            await self._finish_command_message(message, hint, is_error=True)
+            return HandlerResult.handled(self.card.id, "unwarn missing target")
+
+        if err or target_info is None:
+            await self._finish_command_message(message, f"⚠️ {err or '无法识别撤销警告目标'}", is_error=True)
+            return HandlerResult.handled(self.card.id, "unwarn target rejected", {"error": err})
+
+        res = self.revoke_target_warnings(
+            chat_id=chat_id_str,
+            target_id=target_info["target_id"],
+            target_name=target_info["target_name"],
+            target_username=target_info["target_username"],
+            target_kind=target_info["target_kind"],
+            chat_title=chat_title,
+            source="command",
+            reason=reason,
+        )
+        label = html.escape(_format_target_label(target_info))
+        revoked = int(res.get("revoked") or 0)
+        feedback = (
+            f"✅ 已清除 <b>{label}</b> 的 {revoked} 条有效警告"
+            if revoked > 0
+            else f"ℹ️ <b>{label}</b> 当前没有未过期的警告记录"
+        )
+        await self._finish_command_message(message, feedback, is_error=False)
+        return HandlerResult.handled(
+            self.card.id,
+            "unwarned user",
+            {"action_id": res.get("action_id"), "target_id": target_info["target_id"], "revoked": revoked},
+        )
 
     async def _resolve_chat(self, event: Any, message: Any, chat_id: Any) -> Any:
         chat = getattr(event, "chat", None) or getattr(message, "chat", None)
@@ -1234,9 +2613,11 @@ class GroupModerationModule:
                 "reported_spam": reported_spam,
                 "reason": reason,
                 "detail": detail_text,
+                "detector": "manual",
             },
             captured_messages,
         )
+        self._invalidate_fingerprint_cache()
         self._sync_card_state()
 
         label = _format_target_label(target_info)
@@ -1440,6 +2821,15 @@ class GroupModerationModule:
             self._sync_card_state()
             return {"ok": False, "error": err_msg, "action_id": action_id, "target": target_info}
 
+        revoked_warnings = self.store.revoke_target_warnings(
+            chat_id_str,
+            target_id,
+            revoked_at=_now_str(),
+            revoked_reason=reason or "解封同步清零警告",
+        )
+        unkick_detail = "已移出群黑名单（可重新通过链接或邀请入群）"
+        if revoked_warnings > 0:
+            unkick_detail += f"，并同步清除 {revoked_warnings} 条警告"
         action_id = self.store.record_action(
             {
                 "created_at": _now_str(),
@@ -1454,9 +2844,10 @@ class GroupModerationModule:
                 "target_name": target_info.get("target_name") or target_id,
                 "target_username": target_info.get("target_username") or "",
                 "reason": reason,
-                "detail": "已移出群黑名单（可重新通过链接或邀请入群）",
+                "detail": unkick_detail,
             }
         )
+        self._invalidate_fingerprint_cache()
         self._sync_card_state()
         logger.info("Group moderation unkick succeeded: action_id=%s chat_id=%s target_id=%s", action_id, chat_id_str, target_id)
         return {"ok": True, "action_id": action_id, "target": target_info}
