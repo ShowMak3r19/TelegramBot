@@ -1,6 +1,6 @@
 {
   "project_name": "Telebot",
-  "version": "1.9.0",
+  "version": "1.9.1",
   "admin": {
     "host": "127.0.0.1",
     "port": 8088,
@@ -217,6 +217,7 @@
     "enable_local_rules": true,
     "enable_local_ml_model": true,
     "local_model_path": "runtime/data/group_moderation_local_model.json",
+    "external_corpus_path": "runtime/data/group_moderation_external_corpus.jsonl",
     "custom_blacklist_keywords": [],
     "custom_whitelist_keywords": []
   },

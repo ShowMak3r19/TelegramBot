@@ -814,7 +814,7 @@ function renderDashboardKpis(data) {
     window.uiStudio?.onSettingsUpdated?.(tg.monitored_groups || []);
   }
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.9.0";
+    const versionText = project.version ? `v${project.version}` : "v1.9.1";
     const versionTextEl = document.getElementById("topbarVersionText");
     if (versionTextEl) {
       versionTextEl.textContent = versionText;
@@ -2214,14 +2214,20 @@ function fillGroupModerationSettings(module, notice = "") {
   }
 
   const modelMetaEl = document.getElementById("groupModerationModelMeta");
+  const clearCorpusBtn = document.getElementById("groupModerationClearCorpusBtn");
   if (modelMetaEl) {
     const lm = module.metrics?.local_model || {};
+    const extSpam = Number(lm.external_spam_docs || 0);
+    const extHam = Number(lm.external_ham_docs || 0);
+    const hasExt = extSpam > 0 || extHam > 0;
+    if (clearCorpusBtn) clearCorpusBtn.classList.toggle("hidden", !hasExt);
     if (lm.ready) {
       const fpNote = Number(lm.false_positive_docs || 0) > 0 ? ` · 误判反例 ${lm.false_positive_docs} 条` : "";
+      const extNote = hasExt ? `（含外部语料 ${extSpam}/${extHam}）` : "";
       const capPct = Math.round(Number(lm.maturity_cap || 0) * 100);
-      modelMetaEl.textContent = `已就绪 · 去重广告 ${Number(lm.spam_docs || 0)} 条 / 正常发言 ${Number(lm.ham_docs || 0)} 条${fpNote} · 特征 ${Number(lm.vocab_size || 0)} 项（模型上限权重 ${capPct}%）${lm.trained_at ? ` · 训练于 ${lm.trained_at}` : ""}`;
+      modelMetaEl.textContent = `已就绪 · 去重广告 ${Number(lm.spam_docs || 0)} 条 / 正常发言 ${Number(lm.ham_docs || 0)} 条${extNote}${fpNote} · 特征 ${Number(lm.vocab_size || 0)} 项（上限权重 ${capPct}%）${lm.trained_at ? ` · 训练于 ${lm.trained_at}` : ""}`;
     } else {
-      modelMetaEl.textContent = `未就绪（需至少 5 条去重广告样本与 10 条正常聊天历史，当前 ${Number(lm.spam_docs || 0)} / ${Number(lm.ham_docs || 0)}）；可点击下方按钮立即重训。`;
+      modelMetaEl.textContent = `未就绪（需至少 5 条去重广告样本与 10 条正常聊天历史，当前 ${Number(lm.spam_docs || 0)} / ${Number(lm.ham_docs || 0)}）；可点击下方按钮重训或导入语料。`;
     }
   }
 
@@ -2831,10 +2837,84 @@ async function triggerTestGroupModerationMessage() {
   }
 }
 
+async function triggerImportGroupModerationCorpus(file) {
+  if (!file) return;
+  if (file.size > 10 * 1024 * 1024) {
+    showToast("语料文件不能超过 10MB", "error");
+    return;
+  }
+  const btn = document.getElementById("groupModerationImportCorpusBtn");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "导入重训中…";
+  }
+  try {
+    const content = await file.text();
+    const res = await postJson("/api/modules/group_moderation/import_corpus", {
+      content,
+      source_name: file.name || "uploaded",
+      replace: false,
+    });
+    if (res?.module) applyGroupModerationSnapshot(res.module);
+    if (res?.ok) {
+      showToast(
+        `已导入 ${res.imported_rows || 0} 条语料并完成本地重训（外部广告 ${res.external_spam_docs || 0} / 正常 ${res.external_ham_docs || 0}）`,
+        "success",
+      );
+    } else {
+      showToast(`导入失败：${res?.error || "未知错误"}`, "error");
+    }
+  } catch (error) {
+    showToast(`导入失败：${error.message}`, "error");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "导入语料 (CSV/JSONL)";
+    }
+  }
+}
+
+async function triggerClearGroupModerationCorpus() {
+  if (!window.confirm("确定清空外部导入的广告语料并仅基于本群记录重新训练模型吗？")) return;
+  const btn = document.getElementById("groupModerationClearCorpusBtn");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "清空中…";
+  }
+  try {
+    const res = await postJson("/api/modules/group_moderation/clear_corpus", {});
+    if (res?.module) applyGroupModerationSnapshot(res.module);
+    if (res?.ok) {
+      showToast("已清空外部语料并重新训练本地模型", "success");
+    } else {
+      showToast(`清空失败：${res?.error || "未知错误"}`, "error");
+    }
+  } catch (error) {
+    showToast(`清空失败：${error.message}`, "error");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "清空外部语料";
+    }
+  }
+}
+
 document.getElementById("groupModerationAuditBtn")?.addEventListener("click", openGroupModerationAuditDialog);
 document.getElementById("groupModerationAsideAuditBtn")?.addEventListener("click", openGroupModerationAuditDialog);
 document.getElementById("groupModerationRetrainBtn")?.addEventListener("click", triggerRetrainGroupModerationModel);
 document.getElementById("groupModerationTestBtn")?.addEventListener("click", triggerTestGroupModerationMessage);
+document.getElementById("groupModerationImportCorpusBtn")?.addEventListener("click", () => {
+  const input = document.getElementById("groupModerationCorpusFile");
+  if (input) {
+    input.value = "";
+    input.click();
+  }
+});
+document.getElementById("groupModerationCorpusFile")?.addEventListener("change", (event) => {
+  const file = event.currentTarget?.files?.[0];
+  if (file) void triggerImportGroupModerationCorpus(file);
+});
+document.getElementById("groupModerationClearCorpusBtn")?.addEventListener("click", triggerClearGroupModerationCorpus);
 document.getElementById("groupModerationExportBtn")?.addEventListener("click", downloadGroupModerationSamples);
 document.getElementById("groupModerationDialogExport")?.addEventListener("click", downloadGroupModerationSamples);
 document.querySelectorAll("[data-close-group-moderation-audit]").forEach((el) => {
@@ -4065,7 +4145,7 @@ function renderTopbarVersionUpdateIndicator() {
 
   const project = state.status?.project || {};
   const update = state.imageUpdate || changelogState.data?.update || null;
-  const versionText = project.version ? `v${project.version}` : "v1.9.0";
+  const versionText = project.version ? `v${project.version}` : "v1.9.1";
   const hasUpdate = Boolean(update?.update_available && update?.latest_tag);
 
   topbarVersion.classList.toggle("has-update", hasUpdate);
@@ -4266,9 +4346,9 @@ function renderChangelogDialog() {
 
   const data = changelogState.data;
   const update = state.imageUpdate || data?.update || null;
-  const fallbackVersion = String(state.status?.project?.version || "1.9.0").replace(/^v/i, "");
+  const fallbackVersion = String(state.status?.project?.version || "1.9.1").replace(/^v/i, "");
   const currentVersion = String(data?.current_version || fallbackVersion).replace(/^v/i, "");
-  const currentTag = currentVersion ? `v${currentVersion}` : "v1.9.0";
+  const currentTag = currentVersion ? `v${currentVersion}` : "v1.9.1";
   if (badgeEl) badgeEl.textContent = `当前 ${currentTag}`;
   if (subtitleEl && data?.intro) subtitleEl.textContent = data.intro;
   if (refreshBtn) {

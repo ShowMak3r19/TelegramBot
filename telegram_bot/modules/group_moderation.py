@@ -29,7 +29,10 @@ from .group_moderation_local import (
     LocalSpamBayesModel,
     count_letters_or_cjk as _count_letters_or_cjk,
     evaluate_local_rules,
+    load_external_corpus_jsonl,
     normalize_spam_text,
+    parse_external_corpus_text,
+    save_external_corpus_jsonl,
     spam_text_template,
 )
 
@@ -514,6 +517,12 @@ class GroupModerationModule:
 
     def _resolve_model_path(self) -> Path | None:
         configured = str(self.config.local_model_path or "").strip()
+        if not configured:
+            return None
+        return self._resolve_path(configured)
+
+    def _resolve_external_corpus_path(self) -> Path | None:
+        configured = str(self.config.external_corpus_path or "").strip()
         if not configured:
             return None
         return self._resolve_path(configured)
@@ -1040,7 +1049,7 @@ class GroupModerationModule:
         return ham_rows
 
     def retrain_local_model(self) -> dict[str, Any]:
-        """基于本地已封禁广告样本、正常聊天历史与误判反例重训纯本地统计模型。"""
+        """基于本群已封禁样本、正常聊天历史、可选外部开源语料与误判反例重训纯本地模型。"""
         confirmed = self.store.list_confirmed_spam_messages(limit=5000)
         fp_texts = self.store.list_false_positive_texts(limit=200)
         banned_ids = {str(item.get("target_id") or "") for item in confirmed if item.get("target_id")}
@@ -1049,23 +1058,80 @@ class GroupModerationModule:
             c = cid.strip()
             if c and _looks_like_int(c) and c not in chat_ids_seen:
                 chat_ids_seen.append(c)
-        ham_samples = self._sample_normal_ham_messages(
+        own_ham = self._sample_normal_ham_messages(
             chat_ids=chat_ids_seen[:10],
             banned_target_ids=banned_ids,
             limit=2500,
         )
-        meta = self.local_model.train(confirmed, ham_samples, fp_texts)
+        # 本群真实封禁给 3 倍权重、本群正常聊天给 2 倍权重，确保始终贴合本群语境
+        weighted_own_spam = [{**item, "weight": 3} for item in confirmed]
+        weighted_own_ham = [{**item, "weight": 2} for item in own_ham]
+        ext_spam, ext_ham = load_external_corpus_jsonl(self._resolve_external_corpus_path())
+        meta = self.local_model.train(
+            weighted_own_spam + ext_spam,
+            weighted_own_ham + ext_ham,
+            fp_texts,
+            external_spam_count=len(ext_spam),
+            external_ham_count=len(ext_ham),
+        )
         self._invalidate_fingerprint_cache()
         self._sync_card_state()
         logger.info(
-            "Local spam model retrained: ready=%s spam=%s ham=%s fp=%s vocab=%s",
+            "Local spam model retrained: ready=%s spam=%s ham=%s ext=%s/%s fp=%s vocab=%s",
             meta["ready"],
             meta["spam_docs"],
             meta["ham_docs"],
+            meta["external_spam_docs"],
+            meta["external_ham_docs"],
             meta["false_positive_docs"],
             meta["vocab_size"],
         )
         return meta
+
+    def import_external_corpus(
+        self,
+        raw_content: str,
+        *,
+        source_name: str = "uploaded",
+        replace: bool = False,
+    ) -> dict[str, Any]:
+        """导入 CSV / JSONL 外部开源广告语料到运行时数据目录，并立即重训本地模型。"""
+        corpus_path = self._resolve_external_corpus_path()
+        if corpus_path is None:
+            return {"ok": False, "error": "未配置外部语料存储路径"}
+        parsed = parse_external_corpus_text(raw_content, default_source=source_name)
+        if not parsed:
+            return {"ok": False, "error": "未解析到有效语料行（支持含 label/text 列的 CSV 或 JSONL）"}
+        merged: list[dict[str, str]] = []
+        if not replace and corpus_path.exists():
+            try:
+                existing_raw = corpus_path.read_text(encoding="utf-8", errors="replace")
+                merged.extend(parse_external_corpus_text(existing_raw, default_source="external"))
+            except OSError:
+                pass
+        merged.extend(parsed)
+        spam_cnt, ham_cnt = save_external_corpus_jsonl(corpus_path, merged)
+        meta = self.retrain_local_model()
+        return {
+            "ok": True,
+            "imported_rows": len(parsed),
+            "external_spam_docs": spam_cnt,
+            "external_ham_docs": ham_cnt,
+            "local_model": meta,
+        }
+
+    def clear_external_corpus(self) -> dict[str, Any]:
+        """清空运行时外部语料文件并基于本群自身数据重新训练模型。"""
+        corpus_path = self._resolve_external_corpus_path()
+        removed = False
+        if corpus_path is not None and corpus_path.exists():
+            try:
+                corpus_path.unlink()
+                removed = True
+            except OSError as exc:
+                return {"ok": False, "error": f"删除外部语料文件失败：{exc}"}
+        meta = self.retrain_local_model()
+        return {"ok": True, "removed": removed, "local_model": meta}
 
     def _schedule_local_retrain(self) -> None:
         if not self.config.enable_local_ml_model:

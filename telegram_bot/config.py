@@ -279,8 +279,10 @@ class GroupModerationConfig:
     enable_fingerprint_fast_match: bool = True
     enable_local_rules: bool = True
     enable_local_ml_model: bool = True
-    # 本地自学习模型持久化路径
+    # 本地自学习模型持久化路径（仅运行数据目录，不随镜像打包）
     local_model_path: str = "runtime/data/group_moderation_local_model.json"
+    # 可选：按需导入的外部开源广告语料 JSONL 路径（文件不存在时零开销）
+    external_corpus_path: str = "runtime/data/group_moderation_external_corpus.jsonl"
     # 自定义本地黑名单词条（支持普通文本或 re:正则表达式）
     custom_blacklist_keywords: list[str] = field(default_factory=list)
     # 自定义本地白名单词条（命中直接放行，保护群内正常术语）
@@ -1074,6 +1076,8 @@ def group_moderation_config_from_dict(data: Any) -> GroupModerationConfig:
         enable_local_ml_model=bool(data.get("enable_local_ml_model", defaults.enable_local_ml_model)),
         local_model_path=str(data.get("local_model_path") or defaults.local_model_path).strip()
         or defaults.local_model_path,
+        external_corpus_path=str(data.get("external_corpus_path") or defaults.external_corpus_path).strip()
+        or defaults.external_corpus_path,
         custom_blacklist_keywords=custom_bl,
         custom_whitelist_keywords=custom_wl,
     )

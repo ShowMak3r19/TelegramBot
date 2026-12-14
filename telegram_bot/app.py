@@ -749,6 +749,28 @@ class TelegramBotApplication:
             return {"ok": False, "error": "请输入需要测试的消息内容"}
         return {"ok": True, "result": module.evaluate_test_message(cleaned, sender_name=sender_name)}
 
+    def import_group_moderation_corpus(
+        self,
+        *,
+        content: str,
+        source_name: str = "uploaded",
+        replace: bool = False,
+    ) -> dict[str, Any]:
+        module = self.modules.get("group_moderation")
+        if module is None or not hasattr(module, "import_external_corpus"):
+            return {"ok": False, "error": "群组管理模块不可用"}
+        return module.import_external_corpus(
+            content,
+            source_name=str(source_name or "uploaded").strip() or "uploaded",
+            replace=bool(replace),
+        )
+
+    def clear_group_moderation_corpus(self) -> dict[str, Any]:
+        module = self.modules.get("group_moderation")
+        if module is None or not hasattr(module, "clear_external_corpus"):
+            return {"ok": False, "error": "群组管理模块不可用"}
+        return module.clear_external_corpus()
+
     def query_magnet_channel_history(
         self,
         *,

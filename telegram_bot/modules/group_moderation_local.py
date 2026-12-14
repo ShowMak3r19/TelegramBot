@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import math
 import re
@@ -397,6 +398,139 @@ def extract_local_ml_features(
     return feats
 
 
+def parse_external_corpus_text(raw_content: str, *, default_source: str = "imported") -> list[dict[str, str]]:
+    """解析外部导入的 CSV / JSONL 垃圾广告语料（支持 label=1/0 或 spam/ham），自动去噪与兼容脏行。"""
+    text = str(raw_content or "").lstrip("\ufeff").strip()
+    if not text:
+        return []
+    lines = text.splitlines()
+    records: list[dict[str, str]] = []
+    # 优先检测 JSONL
+    if lines[0].lstrip().startswith("{"):
+        for line in lines:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(obj, dict):
+                continue
+            raw_lbl = str(obj.get("label", obj.get("is_spam", ""))).strip().lower()
+            raw_txt = str(obj.get("text", obj.get("content", obj.get("message", ""))) or "").strip()
+            if not raw_txt:
+                continue
+            if raw_lbl in {"1", "true", "spam", "ad", "spam_banned"}:
+                label = "spam"
+            elif raw_lbl in {"0", "false", "ham", "normal", "clean"}:
+                label = "ham"
+            else:
+                continue
+            records.append(
+                {
+                    "label": label,
+                    "text": raw_txt[:2000],
+                    "source": str(obj.get("source") or default_source).strip()[:80],
+                }
+            )
+        return records
+
+    # CSV 解析（支持 label,text 或 text,label）
+    reader = csv.reader(lines)
+    header = next(reader, None)
+    if header is None:
+        return []
+    lowered = [str(col or "").strip().lower() for col in header]
+    has_header = any(col in {"label", "is_spam", "spam", "class", "text", "content", "message"} for col in lowered)
+    label_idx = 0
+    text_idx = 1
+    if has_header:
+        for idx, col in enumerate(lowered):
+            if col in {"label", "is_spam", "spam", "class", "target"}:
+                label_idx = idx
+            elif col in {"text", "content", "message"}:
+                text_idx = idx
+        rows_iter: Any = reader
+    else:
+        rows_iter = [header, *list(reader)]
+
+    for row in rows_iter:
+        if not row:
+            continue
+        raw_lbl = ""
+        raw_txt = ""
+        if len(row) >= 2 and label_idx < len(row) and text_idx < len(row):
+            raw_lbl = str(row[label_idx] or "").strip().lower()
+            if text_idx == len(row) - 1 or label_idx == 0:
+                raw_txt = ",".join(row[text_idx:] if label_idx == 0 else [row[text_idx]]).strip()
+            else:
+                raw_txt = str(row[text_idx] or "").strip()
+        elif len(row) == 1 and len(row[0]) > 2 and row[0][0] in {"0", "1"}:
+            # 兼容缺失逗号的脏行，如: 1"广告正文"
+            raw_lbl = row[0][0]
+            raw_txt = row[0][1:].strip().strip('"')
+        if not raw_txt:
+            continue
+        if raw_lbl in {"1", "true", "spam", "ad", "spam_banned"}:
+            label = "spam"
+        elif raw_lbl in {"0", "false", "ham", "normal", "clean"}:
+            label = "ham"
+        else:
+            continue
+        records.append({"label": label, "text": raw_txt[:2000], "source": default_source})
+    return records
+
+
+def load_external_corpus_jsonl(path: Path | None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """按需读取本地运行时外部语料文件；文件不存在时直接返回空列表（零开销）。"""
+    if path is None or not path.exists():
+        return [], []
+    spam_rows: list[dict[str, Any]] = []
+    ham_rows: list[dict[str, Any]] = []
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return [], []
+    for item in parse_external_corpus_text(raw, default_source="external"):
+        if item["label"] == "spam":
+            spam_rows.append({"text": item["text"], "weight": 1})
+        else:
+            ham_rows.append({"text": item["text"], "weight": 1})
+    return spam_rows, ham_rows
+
+
+def save_external_corpus_jsonl(path: Path, records: list[dict[str, str]]) -> tuple[int, int]:
+    """将去重后的外部语料以紧凑 JSONL 写入运行数据目录，返回 (spam_count, ham_count)。"""
+    seen: set[tuple[str, str]] = set()
+    lines: list[str] = []
+    spam_cnt = 0
+    ham_cnt = 0
+    for item in records:
+        lbl = "spam" if item.get("label") == "spam" else "ham"
+        txt = str(item.get("text") or "").strip()[:2000]
+        if not txt:
+            continue
+        norm = normalize_spam_text(txt)
+        key = (lbl, norm or txt)
+        if key in seen:
+            continue
+        seen.add(key)
+        if lbl == "spam":
+            spam_cnt += 1
+        else:
+            ham_cnt += 1
+        lines.append(
+            json.dumps(
+                {"label": lbl, "text": txt, "source": str(item.get("source") or "imported")[:80]},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        )
+    atomic_write_text(path, ("\n".join(lines) + ("\n" if lines else "")))
+    return spam_cnt, ham_cnt
+
+
 class LocalSpamBayesModel:
     """纯 Python 字符 N-gram 朴素贝叶斯自学习分类器（无任何外部依赖，毫秒级训练与推理）。"""
 
@@ -406,6 +540,8 @@ class LocalSpamBayesModel:
         self.spam_docs: int = 0
         self.ham_docs: int = 0
         self.fp_docs: int = 0
+        self.external_spam_docs: int = 0
+        self.external_ham_docs: int = 0
         self.vocab_size: int = 0
         self.spam_token_total: int = 0
         self.ham_token_total: int = 0
@@ -426,6 +562,8 @@ class LocalSpamBayesModel:
             "spam_docs": self.spam_docs,
             "ham_docs": self.ham_docs,
             "false_positive_docs": self.fp_docs,
+            "external_spam_docs": self.external_spam_docs,
+            "external_ham_docs": self.external_ham_docs,
             "vocab_size": self.vocab_size,
             "maturity_cap": round(self.max_score_contribution(), 2),
             "model_path": str(self.model_path) if self.model_path is not None else "",
@@ -446,11 +584,20 @@ class LocalSpamBayesModel:
         spam_samples: list[dict[str, Any]],
         ham_samples: list[dict[str, Any]],
         false_positive_texts: list[str] | None = None,
+        *,
+        external_spam_count: int = 0,
+        external_ham_count: int = 0,
     ) -> dict[str, Any]:
         spam_counter: Counter[str] = Counter()
         ham_counter: Counter[str] = Counter()
         seen_spam: set[str] = set()
         seen_ham: set[str] = set()
+        fp_norms: set[str] = {
+            normalize_spam_text(str(raw_fp or ""))
+            for raw_fp in (false_positive_texts or [])
+            if str(raw_fp or "").strip()
+        }
+        fp_norms.discard("")
         spam_doc_count = 0
         ham_doc_count = 0
         fp_doc_count = 0
@@ -460,7 +607,7 @@ class LocalSpamBayesModel:
             if not raw:
                 continue
             norm = normalize_spam_text(raw)
-            if not norm or norm in seen_spam:
+            if not norm or norm in seen_spam or norm in fp_norms:
                 continue
             seen_spam.add(norm)
             feats = extract_local_ml_features(
@@ -470,9 +617,10 @@ class LocalSpamBayesModel:
             )
             if not feats:
                 continue
+            weight = max(1, min(10, int(item.get("weight") or 1)))
             spam_doc_count += 1
             for f in feats:
-                spam_counter[f] += 1
+                spam_counter[f] += weight
 
         for item in ham_samples:
             raw = str(item.get("text") or "").strip()
@@ -489,11 +637,12 @@ class LocalSpamBayesModel:
             )
             if not feats:
                 continue
+            weight = max(1, min(10, int(item.get("weight") or 1)))
             ham_doc_count += 1
             for f in feats:
-                ham_counter[f] += 1
+                ham_counter[f] += weight
 
-        # 管理员标记的误判记录给予 5 倍正常负样本权重，确保点一次误判立刻纠偏
+        # 管理员标记的误判记录给予 8 倍正常负样本权重，确保点一次误判立刻压制外部/本地同类模式
         for raw_fp in (false_positive_texts or []):
             raw = str(raw_fp or "").strip()
             if not raw:
@@ -502,14 +651,18 @@ class LocalSpamBayesModel:
             if not feats:
                 continue
             fp_doc_count += 1
-            ham_doc_count += 5
+            ham_doc_count += 1
             for f in feats:
-                ham_counter[f] += 5
+                ham_counter[f] += 8
 
-        # 仅保留在正样本出现或高频负样本特征，控制词表体积在 100KB 级别
-        kept_tokens: set[str] = set(spam_counter.keys())
+        # 当样本量较大时裁剪只出现 1 次的极低频特征，既保持精度又把模型体积压在 1MB 以内
+        min_freq = 2 if (spam_doc_count + ham_doc_count) >= 1000 else 1
+        kept_tokens: set[str] = set()
+        for tok, cnt in spam_counter.items():
+            if cnt >= min_freq or tok.startswith("__"):
+                kept_tokens.add(tok)
         for tok, cnt in ham_counter.items():
-            if cnt >= 2 or tok in kept_tokens:
+            if cnt >= max(2, min_freq) or tok in kept_tokens:
                 kept_tokens.add(tok)
 
         self.spam_counts = {tok: int(spam_counter[tok]) for tok in kept_tokens if spam_counter[tok] > 0}
@@ -520,6 +673,8 @@ class LocalSpamBayesModel:
         self.spam_docs = spam_doc_count
         self.ham_docs = ham_doc_count
         self.fp_docs = fp_doc_count
+        self.external_spam_docs = max(0, int(external_spam_count))
+        self.external_ham_docs = max(0, int(external_ham_count))
         self.trained_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self.top_spam_tokens = [tok for tok, _ in spam_counter.most_common(30)]
         self.save()
@@ -591,11 +746,13 @@ class LocalSpamBayesModel:
         if self.model_path is None:
             return
         payload = {
-            "version": 1,
+            "version": 2,
             "trained_at": self.trained_at,
             "spam_docs": self.spam_docs,
             "ham_docs": self.ham_docs,
             "fp_docs": self.fp_docs,
+            "external_spam_docs": self.external_spam_docs,
+            "external_ham_docs": self.external_ham_docs,
             "vocab_size": self.vocab_size,
             "spam_token_total": self.spam_token_total,
             "ham_token_total": self.ham_token_total,
@@ -624,6 +781,8 @@ class LocalSpamBayesModel:
         self.spam_docs = int(data.get("spam_docs") or 0)
         self.ham_docs = int(data.get("ham_docs") or 0)
         self.fp_docs = int(data.get("fp_docs") or 0)
+        self.external_spam_docs = int(data.get("external_spam_docs") or 0)
+        self.external_ham_docs = int(data.get("external_ham_docs") or 0)
         self.vocab_size = int(data.get("vocab_size") or 0)
         self.spam_token_total = int(data.get("spam_token_total") or 0)
         self.ham_token_total = int(data.get("ham_token_total") or 0)

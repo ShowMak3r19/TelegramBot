@@ -881,3 +881,66 @@ def test_unwarn_false_positive_retrain_and_test_message_api_flow(tmp_path: Path)
     finally:
         app.admin.stop()
         module.store.close()
+
+
+def test_external_corpus_import_retrain_and_clear_endpoints(tmp_path: Path) -> None:
+    config = AppConfig()
+    config.admin.host = "127.0.0.1"
+    config.admin.port = 0
+    config.group_moderation.database_path = str(tmp_path / "mod_ext.sqlite3")
+    config.group_moderation.local_model_path = str(tmp_path / "mod_ext_model.json")
+    config.group_moderation.external_corpus_path = str(tmp_path / "mod_ext_corpus.jsonl")
+    app = TelegramBotApplication(config, tmp_path / "config.json", project_root=tmp_path)
+    module = app.modules.get("group_moderation")
+    assert module is not None
+    assert module.local_model.is_ready is False
+
+    csv_lines = ["label,text"]
+    for i in range(8):
+        csv_lines.append(f"1,一比一假钞出售私聊担保结算{i}")
+    for i in range(15):
+        csv_lines.append(f"0,今天蓝光原盘播放非常流畅请问怎么刮削{i}")
+    # 包含一行缺逗号脏行验证容错解析
+    csv_lines.append('1"赚钱点我主页一天四万五"')
+    csv_payload = "\n".join(csv_lines)
+
+    app.admin.start()
+    try:
+        port = app.admin.httpd.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+
+        req_imp = urllib.request.Request(
+            f"{base}/api/modules/group_moderation/import_corpus",
+            data=json.dumps({"content": csv_payload, "source_name": "test.csv", "replace": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_imp) as resp:
+            imp_res = json.loads(resp.read().decode("utf-8"))
+        assert imp_res["ok"] is True
+        assert imp_res["external_spam_docs"] >= 8
+        assert imp_res["external_ham_docs"] >= 15
+        assert imp_res["local_model"]["ready"] is True
+        assert (tmp_path / "mod_ext_corpus.jsonl").exists()
+
+        # 外部语料训练后能够识别对应类型广告且不误伤正常语句
+        pred_spam = module.local_model.predict("一比一假钞担保结算私聊")
+        pred_ham = module.local_model.predict("请问蓝光原盘刮削怎么设置")
+        assert pred_spam["prob"] > pred_ham["prob"]
+
+        # 清空外部语料后立即删除文件并重训
+        req_clr = urllib.request.Request(
+            f"{base}/api/modules/group_moderation/clear_corpus",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_clr) as resp:
+            clr_res = json.loads(resp.read().decode("utf-8"))
+        assert clr_res["ok"] is True
+        assert clr_res["removed"] is True
+        assert not (tmp_path / "mod_ext_corpus.jsonl").exists()
+        assert clr_res["local_model"]["external_spam_docs"] == 0
+    finally:
+        app.admin.stop()
+        module.store.close()

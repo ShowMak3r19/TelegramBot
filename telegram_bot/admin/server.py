@@ -739,6 +739,33 @@ class AdminServer:
                         )
                         status = HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST
                         self._json(result, status)
+                    elif parsed.path == "/api/modules/group_moderation/import_corpus":
+                        body = self._body_json(max_bytes=12 * 1024 * 1024)
+                        result = app.import_group_moderation_corpus(
+                            content=str(body.get("content") or ""),
+                            source_name=str(body.get("source_name") or "uploaded"),
+                            replace=bool(body.get("replace")),
+                        )
+                        module = app.modules.get("group_moderation")
+                        status = HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST
+                        self._json(
+                            {
+                                **result,
+                                "module": module.card.__dict__ if module else None,
+                            },
+                            status,
+                        )
+                    elif parsed.path == "/api/modules/group_moderation/clear_corpus":
+                        result = app.clear_group_moderation_corpus()
+                        module = app.modules.get("group_moderation")
+                        status = HTTPStatus.OK if result.get("ok") else HTTPStatus.CONFLICT
+                        self._json(
+                            {
+                                **result,
+                                "module": module.card.__dict__ if module else None,
+                            },
+                            status,
+                        )
                     elif parsed.path == "/api/ui/wallpaper":
                         body = self._body_json(max_bytes=MAX_WALLPAPER_BODY_BYTES)
                         _prefs_path, wallpapers_dir = resolve_ui_paths(app)
