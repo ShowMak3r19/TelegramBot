@@ -736,6 +736,7 @@ class AdminServer:
                         result = app.test_group_moderation_message(
                             text=str(body.get("text") or ""),
                             sender_name=str(body.get("sender_name") or ""),
+                            username=str(body.get("username") or ""),
                         )
                         status = HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST
                         self._json(result, status)

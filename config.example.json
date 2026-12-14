@@ -1,6 +1,6 @@
 {
   "project_name": "Telebot",
-  "version": "1.9.1",
+  "version": "1.10.0",
   "admin": {
     "host": "127.0.0.1",
     "port": 8088,
@@ -210,6 +210,7 @@
     "warn_window_days": 7,
     "warn_message_delete_after_seconds": 30,
     "direct_ban_high_confidence": true,
+    "auto_kick_ad_username_on_join": true,
     "warn_score_threshold": 0.55,
     "direct_ban_score_threshold": 0.85,
     "duplicate_burst_window_seconds": 300,

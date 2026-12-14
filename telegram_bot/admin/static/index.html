@@ -91,8 +91,8 @@
                 <span id="sidebarTgDot" class="pulse-dot" aria-hidden="true"></span>
                 <span id="sidebarTgState">连接中</span>
               </button>
-              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.9.1，点击查看更新日志" aria-haspopup="dialog">
-                <span id="topbarVersionText">v1.9.1</span>
+              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.10.0，点击查看更新日志" aria-haspopup="dialog">
+                <span id="topbarVersionText">v1.10.0</span>
                 <span id="topbarVersionBadge" class="version-update-badge hidden" aria-hidden="true">新</span>
               </button>
               <div class="service-cluster">
@@ -1167,6 +1167,10 @@
                       <input name="direct_ban_high_confidence" type="checkbox" />
                     </label>
                     <label class="inline-setting toggle-row wide-field">
+                      <div><span>新成员入群时，明确广告昵称/用户名直接封禁</span><small>仅在昵称或 @用户名 高度确定是广告（如带看片/包养/洗米/卡号商/外链/引流 @号或官方 Scam 标记）时入群即封并清理提示；普通或拿不准的账号一律放行等发消息</small></div>
+                      <input name="auto_kick_ad_username_on_join" type="checkbox" />
+                    </label>
+                    <label class="inline-setting toggle-row wide-field">
                       <div><span>第一层：启用已封禁广告指纹与贴纸快筛</span><small>自动比对已封禁广告的反混淆文案、换数字变体模板与广告贴纸，毫秒级高确定性拦截</small></div>
                       <input name="enable_fingerprint_fast_match" type="checkbox" />
                     </label>
@@ -1266,24 +1270,28 @@
                   <button id="groupModerationRetrainBtn" type="button" class="ghost-btn compact-btn">一键重训本地模型</button>
                   <button id="groupModerationImportCorpusBtn" type="button" class="ghost-btn compact-btn" title="上传外部开源中文广告 CSV 或 JSONL 语料（仅存运行数据目录，不影响镜像）">导入语料 (CSV/JSONL)</button>
                   <button id="groupModerationClearCorpusBtn" type="button" class="ghost-btn compact-btn hidden">清空外部语料</button>
-                  <input id="groupModerationCorpusFile" type="file" accept=".csv,.jsonl,.txt" class="hidden" />
+                  <input id="groupModerationCorpusFile" type="file" accept=".csv,.jsonl,.txt" class="hidden" data-no-dirty />
                 </div>
               </section>
-              <section class="aside-card">
+              <section class="aside-card" data-no-dirty>
                 <h4>本地识别在线测试</h4>
                 <div class="setting-form" style="gap: 8px;">
                   <label class="field">
-                    <span>测试消息内容</span>
-                    <textarea id="groupModerationTestText" rows="2" placeholder="输入任意消息，例如：小额洗米 一天6OOO 或 风控怕了单库扫"></textarea>
+                    <span>测试消息内容（留空则按新成员入群检测）</span>
+                    <textarea id="groupModerationTestText" rows="2" placeholder="输入任意消息；留空只填下方昵称/用户名即可模拟入群检测" data-no-dirty></textarea>
                   </label>
                   <label class="field">
-                    <span>发送者昵称（可选）</span>
-                    <input id="groupModerationTestSender" type="text" placeholder="例如：萝-莉-学-生 ｛点·頭·像｝" />
+                    <span>昵称（可选）</span>
+                    <input id="groupModerationTestSender" type="text" placeholder="例如：萝-莉-学-生 ｛点·頭·像｝ 或 欧 @otrx" data-no-dirty />
+                  </label>
+                  <label class="field">
+                    <span>@用户名（可选）</span>
+                    <input id="groupModerationTestUsername" type="text" placeholder="例如：@yunfengjiachao" data-no-dirty />
                   </label>
                   <div class="gif-help">
                     <button id="groupModerationTestBtn" type="button" class="ghost-btn compact-btn">立即测试识别</button>
                   </div>
-                  <p id="groupModerationTestResult" class="hint status-block">输入消息后可即时查看本地风险分、命中特征与拟执行动作。</p>
+                  <p id="groupModerationTestResult" class="hint status-block">输入消息或入群昵称/用户名后，可即时查看本地风险分、命中特征与拟执行动作。</p>
                 </div>
               </section>
               <section class="aside-card">
@@ -2913,7 +2921,7 @@
             <div>
               <div class="changelog-head-row">
                 <h2 id="changelogDialogTitle">版本更新日志</h2>
-                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.9.1</span>
+                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.10.0</span>
                 <span id="changelogUpdateHeaderBadge" class="changelog-update-pill hidden"></span>
               </div>
               <p id="changelogDialogSubtitle">记录 Telebot 各版本的功能更新、问题修复与架构演进</p>

@@ -16,7 +16,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from telegram_bot.app import TelegramBotApplication
-from telegram_bot.config import AppConfig, ChatHistoryConfig, GroupModerationConfig
+from telegram_bot.config import AppConfig, ChatHistoryConfig, GroupModerationConfig, TelegramConfig
 from telegram_bot.modules.base import ModuleCard
 from telegram_bot.modules.group_moderation import (
     GroupModerationModule,
@@ -24,8 +24,13 @@ from telegram_bot.modules.group_moderation import (
     parse_moderation_command,
     spam_text_template,
 )
-from telegram_bot.modules.group_moderation_local import LocalSpamBayesModel, evaluate_local_rules
+from telegram_bot.modules.group_moderation_local import (
+    LocalSpamBayesModel,
+    evaluate_join_profile_spam,
+    evaluate_local_rules,
+)
 from telegram_bot.persistence import ChatHistoryStore
+from telegram_bot.telegram.client import TelegramAdapter
 
 
 class FakeMessage:
@@ -941,6 +946,295 @@ def test_external_corpus_import_retrain_and_clear_endpoints(tmp_path: Path) -> N
         assert clr_res["removed"] is True
         assert not (tmp_path / "mod_ext_corpus.jsonl").exists()
         assert clr_res["local_model"]["external_spam_docs"] == 0
+    finally:
+        app.admin.stop()
+        module.store.close()
+
+
+def test_group_moderation_non_config_inputs_marked_no_dirty() -> None:
+    html_text = (ROOT / "telegram_bot" / "admin" / "static" / "index.html").read_text(encoding="utf-8")
+    for elem_id in (
+        "groupModerationTestText",
+        "groupModerationTestSender",
+        "groupModerationTestUsername",
+        "groupModerationCorpusFile",
+    ):
+        line = next((l for l in html_text.splitlines() if f'id="{elem_id}"' in l), "")
+        assert line, f"missing {elem_id} in index.html"
+        assert "data-no-dirty" in line, f"{elem_id} must have data-no-dirty"
+
+
+class FakeChatActionEvent:
+    def __init__(
+        self,
+        *,
+        chat_id: int,
+        client: Any,
+        users: list[Any],
+        chat: Any = None,
+        user_joined: bool = True,
+        user_added: bool = False,
+        action_message: Any = None,
+        is_group: bool = True,
+        is_private: bool = False,
+    ) -> None:
+        self.chat_id = chat_id
+        self.client = client
+        self.users = list(users)
+        self.user = users[0] if users else None
+        self.chat = chat
+        self.user_joined = user_joined
+        self.user_added = user_added
+        self.action_message = action_message
+        self.is_group = is_group
+        self.is_private = is_private
+
+    async def get_chat(self) -> Any:
+        return self.chat
+
+    async def get_users(self) -> list[Any]:
+        return list(self.users)
+
+
+def test_evaluate_join_profile_spam_high_certainty_only() -> None:
+    ad_cases = [
+        ("萝-莉-学-生-御-姐 ｛点·頭·像｝", "user123"),
+        ("0.01TRX转U0手续费，联系 @trxa", "helper_01"),
+        ("欧 @otrx", "other_handle"),
+        ("👗👗看片点我🔥🔥", ""),
+        ("源头卡号商 查当", ""),
+        ("大.学/生/包/养 ｛看·我.简‘介｝", ""),
+        ("主页 t.me/adchannel999", ""),
+        ("普通名字", "yunfengjiachao"),
+        ("普通名字", "zuqiu8888"),
+    ]
+    for display_name, username in ad_cases:
+        res = evaluate_join_profile_spam(display_name=display_name, username=username)
+        assert res["is_spam"] is True, f"expected spam for {(display_name, username)}, got {res}"
+        assert res["score"] >= 0.90
+
+    # Telegram 官方标记 scam/fake 必拦
+    scam_res = evaluate_join_profile_spam(display_name="Normal Guy", is_scam=True)
+    assert scam_res["is_spam"] is True
+
+    # 自定义黑/白名单生效
+    bl_res = evaluate_join_profile_spam(display_name="代充会员客服", custom_blacklist=["代充会员"])
+    assert bl_res["is_spam"] is True
+    wl_res = evaluate_join_profile_spam(
+        display_name="看片点我测试号",
+        custom_whitelist=["看片点我测试号"],
+    )
+    assert wl_res["is_spam"] is False
+
+    # 普通中英文名、随机字符、本人同名 @handle 绝不误杀
+    normal_cases = [
+        ("Jillian Buson", "jillian_buson"),
+        ("ergcxd", "ergcxd99"),
+        ("小明", "xiaoming_dev"),
+        ("John @john_dev", "john_dev"),
+        ("影视爱好者", "emby_lover"),
+        ("4K 蓝光原盘控", "bluray4k"),
+    ]
+    for display_name, username in normal_cases:
+        res = evaluate_join_profile_spam(display_name=display_name, username=username)
+        assert res["is_spam"] is False, f"unexpected false positive for {(display_name, username)}: {res}"
+
+
+def test_join_chat_action_observe_warn_only_and_enforce(tmp_path: Path) -> None:
+    chat_id = -100777888999
+    chat = SimpleNamespace(id=chat_id, title="测试大群", username="test_join_grp", megagroup=True)
+    ad_user = SimpleNamespace(
+        id=910001,
+        first_name="萝-莉-学-生-御-姐",
+        last_name="｛点·頭·像｝",
+        username="random_ad_99",
+        bot=False,
+        scam=False,
+        fake=False,
+    )
+    normal_user = SimpleNamespace(
+        id=910002,
+        first_name="Jillian",
+        last_name="Buson",
+        username="jillian_b",
+        bot=False,
+        scam=False,
+        fake=False,
+    )
+    veteran_ad_user = SimpleNamespace(
+        id=910003,
+        first_name="看片点我",
+        last_name="",
+        username="old_friend",
+        bot=False,
+        scam=False,
+        fake=False,
+    )
+
+    # 1) observe / warn_only 模式仅记录观察，绝不踢人
+    for mode in ("observe", "warn_only"):
+        mod_obs = _make_module(
+            tmp_path / f"mode_{mode}",
+            allowed_groups=[str(chat_id)],
+            auto_moderation_mode=mode,
+            auto_kick_ad_username_on_join=True,
+        )
+        client = FakeTelegramClient()
+        svc_msg = FakeMessage(msg_id=501, chat_id=chat_id, text="", chat=chat)
+        ev = FakeChatActionEvent(chat_id=chat_id, client=client, users=[ad_user], chat=chat, action_message=svc_msg)
+        try:
+            res = asyncio.run(mod_obs.handle_chat_action(ev))
+            assert res.status == "ignored"
+            assert not [op for op in client.ops if op[0] == "edit_permissions"]
+            assert not [op for op in client.ops if op[0] == "delete_messages"]
+            actions = mod_obs.query_actions(page_size=10)["items"]
+            assert len(actions) == 1
+            assert actions[0]["action"] == "auto_observe"
+            assert actions[0]["detector"] == "join_profile"
+        finally:
+            mod_obs.store.close()
+
+    # 2) enforce 模式：广告昵称新人立即封禁 + 删入群消息；普通新人放行；老群友豁免；关闭开关则忽略
+    history_store = ChatHistoryStore(
+        ChatHistoryConfig(enabled=True, database_path=str(tmp_path / "hist_join.sqlite3")),
+        project_root=tmp_path,
+    )
+    for idx in range(5):
+        history_store.record_event(
+            FakeMessage(
+                msg_id=100 + idx,
+                chat_id=chat_id,
+                text=f"正常历史讨论 {idx}",
+                sender_id=veteran_ad_user.id,
+                sender=veteran_ad_user,
+                chat=chat,
+            )
+        )
+    mod_enf = _make_module(
+        tmp_path / "mode_enforce",
+        chat_history=history_store,
+        allowed_groups=[str(chat_id)],
+        auto_moderation_mode="enforce",
+        auto_kick_ad_username_on_join=True,
+        trusted_min_history_messages=3,
+    )
+    try:
+        client = FakeTelegramClient()
+        svc_ad = FakeMessage(msg_id=601, chat_id=chat_id, text="", chat=chat)
+        res_ad = asyncio.run(
+            mod_enf.handle_chat_action(
+                FakeChatActionEvent(chat_id=chat_id, client=client, users=[ad_user], chat=chat, action_message=svc_ad)
+            )
+        )
+        assert res_ad.status == "handled"
+        assert any(op[0] == "edit_permissions" and op[1]["user"] == ad_user.id for op in client.ops)
+        assert any(op[0] == "delete_messages" and 601 in op[1]["ids"] for op in client.ops)
+        actions = mod_enf.query_actions(page_size=10)["items"]
+        assert len(actions) == 1
+        assert actions[0]["action"] == "auto_ban"
+        assert actions[0]["detector"] == "join_profile"
+
+        # 普通新人放行等待发消息
+        client2 = FakeTelegramClient()
+        res_norm = asyncio.run(
+            mod_enf.handle_chat_action(
+                FakeChatActionEvent(chat_id=chat_id, client=client2, users=[normal_user], chat=chat)
+            )
+        )
+        assert res_norm.status == "ignored"
+        assert not client2.ops
+
+        # 老群友退群重进豁免
+        client3 = FakeTelegramClient()
+        res_vet = asyncio.run(
+            mod_enf.handle_chat_action(
+                FakeChatActionEvent(chat_id=chat_id, client=client3, users=[veteran_ad_user], chat=chat)
+            )
+        )
+        assert res_vet.status == "ignored"
+        assert not client3.ops
+
+        # 关闭入群检测开关后忽略
+        mod_enf.config.auto_kick_ad_username_on_join = False
+        client4 = FakeTelegramClient()
+        res_off = asyncio.run(
+            mod_enf.handle_chat_action(
+                FakeChatActionEvent(chat_id=chat_id, client=client4, users=[ad_user], chat=chat)
+            )
+        )
+        assert res_off.status == "ignored"
+        assert not client4.ops
+    finally:
+        mod_enf.store.close()
+        history_store.close()
+
+
+def test_telegram_adapter_chat_action_routing(tmp_path: Path) -> None:
+    received: list[Any] = []
+
+    async def _noop(event: Any) -> None:
+        return None
+
+    async def _on_action(event: Any) -> None:
+        received.append(event)
+
+    adapter = TelegramAdapter(
+        TelegramConfig(enabled=True, monitored_groups=["-100111222"]),
+        project_root=tmp_path,
+        callback=_noop,
+        chat_action_callback=_on_action,
+    )
+    ev_join = SimpleNamespace(chat_id=-100111222, user_joined=True, user_added=False)
+    ev_add = SimpleNamespace(chat_id=-100111222, user_joined=False, user_added=True)
+    ev_left = SimpleNamespace(chat_id=-100111222, user_joined=False, user_added=False, user_left=True)
+    ev_other = SimpleNamespace(chat_id=-100999888, user_joined=True, user_added=False)
+
+    asyncio.run(adapter._handle_chat_action_event(ev_join))
+    asyncio.run(adapter._handle_chat_action_event(ev_add))
+    asyncio.run(adapter._handle_chat_action_event(ev_left))
+    asyncio.run(adapter._handle_chat_action_event(ev_other))
+
+    assert received == [ev_join, ev_add]
+
+
+def test_admin_test_message_endpoint_join_profile_only(tmp_path: Path) -> None:
+    config = AppConfig()
+    config.admin.host = "127.0.0.1"
+    config.admin.port = 0
+    config.group_moderation.database_path = str(tmp_path / "mod_join_api.sqlite3")
+    config.group_moderation.local_model_path = str(tmp_path / "mod_join_api_model.json")
+    app = TelegramBotApplication(config, tmp_path / "config.json", project_root=tmp_path)
+    module = app.modules.get("group_moderation")
+    assert module is not None
+
+    app.admin.start()
+    try:
+        port = app.admin.httpd.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+
+        req_ad = urllib.request.Request(
+            f"{base}/api/modules/group_moderation/test_message",
+            data=json.dumps({"text": "", "sender_name": "0.01TRX转U0手续费，联系 @trxa", "username": "u123"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_ad) as resp:
+            res_ad = json.loads(resp.read().decode("utf-8"))
+        assert res_ad["ok"] is True
+        assert res_ad["result"]["decision"] == "join_ban"
+        assert res_ad["result"]["detector"] == "join_profile"
+
+        req_ok = urllib.request.Request(
+            f"{base}/api/modules/group_moderation/test_message",
+            data=json.dumps({"text": "", "sender_name": "Jillian Buson", "username": "jillian_buson"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_ok) as resp:
+            res_ok = json.loads(resp.read().decode("utf-8"))
+        assert res_ok["ok"] is True
+        assert res_ok["result"]["decision"] == "pass"
+        assert res_ok["result"]["detector"] == "join_profile"
     finally:
         app.admin.stop()
         module.store.close()

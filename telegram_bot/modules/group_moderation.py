@@ -28,6 +28,7 @@ from .base import ModuleCard
 from .group_moderation_local import (
     LocalSpamBayesModel,
     count_letters_or_cjk as _count_letters_or_cjk,
+    evaluate_join_profile_spam,
     evaluate_local_rules,
     load_external_corpus_jsonl,
     normalize_spam_text,
@@ -1320,13 +1321,54 @@ class GroupModerationModule:
             "ml_matched_features": ml_feats,
         }
 
-    def evaluate_test_message(self, text: str, *, sender_name: str = "") -> dict[str, Any]:
-        """供管理后台「本地识别在线测试」实时预览任意文本的得分、命中特征与拟执行动作。"""
+    def evaluate_test_message(
+        self,
+        text: str = "",
+        *,
+        sender_name: str = "",
+        username: str = "",
+    ) -> dict[str, Any]:
+        """供管理后台「本地识别在线测试」预览发言识别或新成员入群昵称/用户名识别结果。"""
         raw = str(text or "").strip()
+        clean_name = str(sender_name or "").strip()
+        clean_user = str(username or "").strip().lstrip("@")
+        join_res = evaluate_join_profile_spam(
+            display_name=clean_name,
+            username=clean_user,
+            custom_blacklist=self.config.custom_blacklist_keywords,
+            custom_whitelist=self.config.custom_whitelist_keywords,
+        )
+        # 若仅填了昵称/用户名而正文留空，则直接按「新成员入群检测」返回结果
+        if not raw:
+            if join_res["is_spam"]:
+                decision = "join_ban"
+                decision_label = "入群即封禁（完整模式下检测到广告昵称/用户名直接踢出）"
+            else:
+                decision = "pass"
+                decision_label = "入群放行（昵称/用户名非明确广告，等待发言再判）"
+            return {
+                "is_spam": bool(join_res["is_spam"]),
+                "score": float(join_res["score"]),
+                "high_confidence": bool(join_res["is_spam"]),
+                "detector": "join_profile",
+                "category": str(join_res["category"]),
+                "reason": str(join_res["reason"]),
+                "reasons": list(join_res["reasons"]),
+                "normalized_text": str(join_res["normalized_text"]),
+                "ml_prob": 0.0,
+                "ml_contribution": 0.0,
+                "decision": decision,
+                "decision_label": decision_label,
+                "join_profile": join_res,
+                "warn_score_threshold": self.config.warn_score_threshold,
+                "direct_ban_score_threshold": self.config.direct_ban_score_threshold,
+                "local_model": self.local_model.metadata(),
+            }
+
         links, raw_meta = _extract_links_and_meta(None, raw)
         res = self._evaluate_local_spam_pipeline(
             text=raw,
-            sender_name=str(sender_name or "").strip(),
+            sender_name=clean_name,
             links=links,
             raw_meta=raw_meta,
             burst_accounts=1,
@@ -1344,10 +1386,253 @@ class GroupModerationModule:
             **res,
             "decision": decision,
             "decision_label": decision_label,
+            "join_profile": join_res,
             "warn_score_threshold": self.config.warn_score_threshold,
             "direct_ban_score_threshold": self.config.direct_ban_score_threshold,
             "local_model": self.local_model.metadata(),
         }
+
+    async def handle_chat_action(self, event: Any) -> HandlerResult:
+        """监听新成员入群事件：仅当昵称或 @用户名 高确定性命中广告特征时直接封禁，不确定一律放行等发言。"""
+        mode = str(self.config.auto_moderation_mode or "off").strip().lower()
+        if mode == "off" or mode not in _AUTO_MOD_MODES or not self.config.auto_kick_ad_username_on_join:
+            return HandlerResult.ignored(self.card.id)
+        if not (bool(getattr(event, "user_joined", False)) or bool(getattr(event, "user_added", False))):
+            return HandlerResult.ignored(self.card.id)
+
+        action_msg = getattr(event, "action_message", None) or getattr(event, "message", None)
+        chat_id = getattr(event, "chat_id", getattr(action_msg, "chat_id", None))
+        chat = await self._resolve_chat(event, action_msg, chat_id)
+        if not self._chat_allowed(chat_id, chat) or not _is_group_context(event, chat, chat_id):
+            return HandlerResult.ignored(self.card.id)
+
+        client = getattr(event, "client", None)
+        if client is None:
+            return HandlerResult.ignored(self.card.id)
+
+        joined_users: list[Any] = []
+        if hasattr(event, "get_users"):
+            try:
+                res_users = await event.get_users()
+                if isinstance(res_users, (list, tuple)):
+                    joined_users = [u for u in res_users if u is not None]
+            except Exception:
+                joined_users = []
+        if not joined_users and hasattr(event, "get_user"):
+            try:
+                one = await event.get_user()
+                if one is not None:
+                    joined_users = [one]
+            except Exception:
+                joined_users = []
+        if not joined_users:
+            raw_users = getattr(event, "users", None)
+            if isinstance(raw_users, (list, tuple)):
+                joined_users = [u for u in raw_users if u is not None]
+            elif getattr(event, "user", None) is not None:
+                joined_users = [getattr(event, "user")]
+        if not joined_users:
+            return HandlerResult.ignored(self.card.id)
+
+        me_id = ""
+        if hasattr(client, "get_me"):
+            try:
+                me = await client.get_me()
+                me_id = str(getattr(me, "id", "") or "")
+            except Exception:
+                me_id = ""
+
+        chat_id_str = str(chat_id or "")
+        chat_title = str(getattr(chat, "title", "") or getattr(chat, "username", "") or chat_id_str).strip()
+        chat_username = str(getattr(chat, "username", "") or "").strip().lstrip("@")
+        chat_peer = chat if chat is not None else chat_id
+        min_trusted = max(0, int(self.config.trusted_min_history_messages))
+        handled_any = False
+        banned_any = False
+
+        for user in joined_users:
+            target_info = _build_target_info(user)
+            target_id = str(target_info.get("target_id") or "").strip()
+            if not target_id or (me_id and _same_peer_id(me_id, target_id)):
+                continue
+            if self._target_exempt(target_info):
+                continue
+
+            # 老群友退群重进豁免
+            if (
+                min_trusted > 0
+                and self.chat_history is not None
+                and _looks_like_int(chat_id_str)
+                and _looks_like_int(target_id)
+            ):
+                try:
+                    hist_cnt = int(self.chat_history.count_user_messages(chat_id_str, target_id) or 0)
+                except Exception:
+                    hist_cnt = 0
+                if hist_cnt >= min_trusted:
+                    continue
+
+            if await self._is_target_admin_cached(client, chat_peer, chat_id_str, target_info):
+                continue
+
+            verdict = evaluate_join_profile_spam(
+                display_name=target_info["target_name"],
+                username=target_info["target_username"],
+                is_scam=bool(target_info.get("target_is_scam")),
+                is_fake=bool(target_info.get("target_is_fake")),
+                custom_blacklist=self.config.custom_blacklist_keywords,
+                custom_whitelist=self.config.custom_whitelist_keywords,
+            )
+            if not verdict["is_spam"]:
+                continue
+
+            profile_label = _format_target_label(target_info)
+            trigger_text = f"[入群昵称/用户名] {profile_label}"
+            action_msg_id = int(getattr(action_msg, "id", 0) or 0)
+
+            # observe 与 warn_only 模式下不执行入群踢人，仅记入后台审计观察
+            if mode != "enforce":
+                mode_label = "观察模式" if mode == "observe" else "仅警告模式"
+                self.store.record_action(
+                    {
+                        "created_at": _now_str(),
+                        "action": "auto_observe",
+                        "status": "success",
+                        "source": "auto_moderation",
+                        "chat_id": chat_id_str,
+                        "chat_title": chat_title,
+                        "chat_username": chat_username,
+                        "target_id": target_id,
+                        "target_kind": target_info["target_kind"],
+                        "target_name": target_info["target_name"],
+                        "target_username": target_info["target_username"],
+                        "target_first_name": target_info["target_first_name"],
+                        "target_last_name": target_info["target_last_name"],
+                        "target_is_bot": target_info["target_is_bot"],
+                        "target_is_scam": target_info["target_is_scam"],
+                        "target_is_fake": target_info["target_is_fake"],
+                        "trigger_message_id": action_msg_id,
+                        "trigger_text": trigger_text,
+                        "reason": verdict["reason"],
+                        "detail": f"{mode_label}（未踢人）：检测到入群广告昵称/用户名，拟直接永久封禁；依据：{verdict['reason']}",
+                        "confidence": verdict["score"],
+                        "detector": "join_profile",
+                        "category": verdict["category"],
+                    }
+                )
+                self._sync_card_state()
+                logger.info(
+                    "Join-profile spam observed: chat_id=%s target_id=%s label=%s reason=%s",
+                    chat_id_str,
+                    target_id,
+                    profile_label,
+                    verdict["reason"],
+                )
+                continue
+
+            can_mod, perm_err = await self._can_self_moderate_cached(client, chat_peer, chat_id_str)
+            if not can_mod:
+                logger.warning("Join-profile auto ban skipped due to permissions: chat_id=%s err=%s", chat_id_str, perm_err)
+                continue
+
+            target_peer = target_info.get("entity") or (int(target_id) if _looks_like_int(target_id) else target_id)
+            try:
+                await self._execute_ban(
+                    client,
+                    chat_peer,
+                    chat,
+                    chat_id,
+                    target_peer,
+                    revoke_basic_history=self.config.delete_all_messages,
+                )
+            except Exception as exc:
+                err_msg = _humanize_telegram_error(exc)
+                logger.warning("Join-profile auto ban failed: chat_id=%s target_id=%s err=%s", chat_id_str, target_id, exc)
+                self.store.record_action(
+                    {
+                        "created_at": _now_str(),
+                        "action": "auto_ban",
+                        "status": "failed",
+                        "source": "auto_moderation",
+                        "chat_id": chat_id_str,
+                        "chat_title": chat_title,
+                        "chat_username": chat_username,
+                        "target_id": target_id,
+                        "target_kind": target_info["target_kind"],
+                        "target_name": target_info["target_name"],
+                        "target_username": target_info["target_username"],
+                        "target_first_name": target_info["target_first_name"],
+                        "target_last_name": target_info["target_last_name"],
+                        "target_is_bot": target_info["target_is_bot"],
+                        "target_is_scam": target_info["target_is_scam"],
+                        "target_is_fake": target_info["target_is_fake"],
+                        "trigger_message_id": action_msg_id,
+                        "trigger_text": trigger_text,
+                        "reason": verdict["reason"],
+                        "detail": f"入群广告账号自动封禁失败：{err_msg}",
+                        "confidence": verdict["score"],
+                        "detector": "join_profile",
+                        "category": verdict["category"],
+                    }
+                )
+                self._sync_card_state()
+                continue
+
+            banned_any = True
+            handled_any = True
+            action_id = self.store.record_action(
+                {
+                    "created_at": _now_str(),
+                    "action": "auto_ban",
+                    "status": "success",
+                    "source": "auto_moderation",
+                    "chat_id": chat_id_str,
+                    "chat_title": chat_title,
+                    "chat_username": chat_username,
+                    "target_id": target_id,
+                    "target_kind": target_info["target_kind"],
+                    "target_name": target_info["target_name"],
+                    "target_username": target_info["target_username"],
+                    "target_first_name": target_info["target_first_name"],
+                    "target_last_name": target_info["target_last_name"],
+                    "target_is_bot": target_info["target_is_bot"],
+                    "target_is_scam": target_info["target_is_scam"],
+                    "target_is_fake": target_info["target_is_fake"],
+                    "trigger_message_id": action_msg_id,
+                    "trigger_text": trigger_text,
+                    "deleted_all_history": False,
+                    "reason": verdict["reason"],
+                    "detail": f"新成员入群昵称/用户名明确为广告，已立即永久封禁；依据：{verdict['reason']}",
+                    "confidence": verdict["score"],
+                    "detector": "join_profile",
+                    "category": verdict["category"],
+                }
+            )
+            self._sync_card_state()
+            logger.info(
+                "Join-profile auto ban succeeded: action_id=%s chat_id=%s target_id=%s label=%s",
+                action_id,
+                chat_id_str,
+                target_id,
+                profile_label,
+            )
+
+        # 若本次踢掉了入群广告号且群里有入群系统消息，顺手清理保持群聊干净
+        if banned_any and action_msg is not None:
+            action_msg_id = int(getattr(action_msg, "id", 0) or 0)
+            if action_msg_id > 0 and hasattr(client, "delete_messages"):
+                try:
+                    await client.delete_messages(chat_peer, [action_msg_id], revoke=True)
+                except TypeError:
+                    await client.delete_messages(chat_peer, [action_msg_id])
+                except Exception:
+                    pass
+            else:
+                await safe_delete_message(action_msg, "group_moderation_join_service_cleanup")
+
+        if handled_any:
+            return HandlerResult.handled(self.card.id, "auto banned join ad user")
+        return HandlerResult.ignored(self.card.id)
 
     async def _classify_incoming_spam(
         self,

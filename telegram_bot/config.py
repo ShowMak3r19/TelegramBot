@@ -269,6 +269,8 @@ class GroupModerationConfig:
     warn_message_delete_after_seconds: int = 30
     # 是否允许高确定性广告直接封禁（跳过警告阶梯）
     direct_ban_high_confidence: bool = True
+    # 新成员入群时，若昵称或 @用户名 明确为广告则直接封禁并清理入群提示（仅高确定性命中触发，不确定一律放行等发消息）
+    auto_kick_ad_username_on_join: bool = True
     # 触发删除并警告的本地风险分阈值（0.30~0.95）
     warn_score_threshold: float = 0.55
     # 触发高确定性直接封禁的本地风险分阈值（0.60~1.00）
@@ -1060,6 +1062,9 @@ def group_moderation_config_from_dict(data: Any) -> GroupModerationConfig:
         ),
         direct_ban_high_confidence=bool(
             data.get("direct_ban_high_confidence", defaults.direct_ban_high_confidence)
+        ),
+        auto_kick_ad_username_on_join=bool(
+            data.get("auto_kick_ad_username_on_join", defaults.auto_kick_ad_username_on_join)
         ),
         warn_score_threshold=round(warn_score, 2),
         direct_ban_score_threshold=round(direct_score, 2),

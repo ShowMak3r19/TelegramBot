@@ -814,7 +814,7 @@ function renderDashboardKpis(data) {
     window.uiStudio?.onSettingsUpdated?.(tg.monitored_groups || []);
   }
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.9.1";
+    const versionText = project.version ? `v${project.version}` : "v1.10.0";
     const versionTextEl = document.getElementById("topbarVersionText");
     if (versionTextEl) {
       versionTextEl.textContent = versionText;
@@ -2094,6 +2094,7 @@ const GROUP_MOD_DETECTOR_LABELS = {
   manual: "人工指令",
   fingerprint: "广告指纹",
   sticker_fingerprint: "贴纸指纹",
+  join_profile: "入群昵称/用户名",
   custom_rule: "自定义黑名单",
   local_rule: "本地规则",
   local_ml: "本地模型",
@@ -2147,6 +2148,9 @@ function fillGroupModerationSettings(module, notice = "") {
   setFormValue(form, "warn_message_delete_after_seconds", config.warn_message_delete_after_seconds ?? 30);
   if (form.elements.direct_ban_high_confidence) {
     form.elements.direct_ban_high_confidence.checked = config.direct_ban_high_confidence !== false;
+  }
+  if (form.elements.auto_kick_ad_username_on_join) {
+    form.elements.auto_kick_ad_username_on_join.checked = config.auto_kick_ad_username_on_join !== false;
   }
   if (form.elements.enable_fingerprint_fast_match) {
     form.elements.enable_fingerprint_fast_match.checked = config.enable_fingerprint_fast_match !== false;
@@ -2258,6 +2262,7 @@ function collectGroupModerationSettings() {
     warn_window_days: Math.max(1, Math.min(365, Number(form.elements.warn_window_days?.value ?? 7))),
     warn_message_delete_after_seconds: Math.max(0, Math.min(600, Number(form.elements.warn_message_delete_after_seconds?.value ?? 30))),
     direct_ban_high_confidence: Boolean(form.elements.direct_ban_high_confidence?.checked),
+    auto_kick_ad_username_on_join: Boolean(form.elements.auto_kick_ad_username_on_join?.checked),
     enable_fingerprint_fast_match: Boolean(form.elements.enable_fingerprint_fast_match?.checked),
     enable_local_rules: Boolean(form.elements.enable_local_rules?.checked),
     enable_local_ml_model: Boolean(form.elements.enable_local_ml_model?.checked),
@@ -2800,12 +2805,14 @@ async function triggerRetrainGroupModerationModel() {
 async function triggerTestGroupModerationMessage() {
   const textEl = document.getElementById("groupModerationTestText");
   const senderEl = document.getElementById("groupModerationTestSender");
+  const usernameEl = document.getElementById("groupModerationTestUsername");
   const resultEl = document.getElementById("groupModerationTestResult");
   const btn = document.getElementById("groupModerationTestBtn");
   const text = String(textEl?.value || "").trim();
   const senderName = String(senderEl?.value || "").trim();
-  if (!text) {
-    showToast("请先输入测试消息内容", "info");
+  const username = String(usernameEl?.value || "").trim();
+  if (!text && !senderName && !username) {
+    showToast("请先输入测试消息内容或入群昵称/用户名", "info");
     return;
   }
   if (btn) {
@@ -2816,6 +2823,7 @@ async function triggerTestGroupModerationMessage() {
     const res = await postJson("/api/modules/group_moderation/test_message", {
       text,
       sender_name: senderName,
+      username,
     });
     if (res?.ok && res.result && resultEl) {
       const r = res.result;
@@ -2823,7 +2831,11 @@ async function triggerTestGroupModerationMessage() {
       const detLabel = GROUP_MOD_DETECTOR_LABELS[r.detector] || r.detector || "本地引擎";
       const mlNote = r.ml_prob > 0 ? ` · 模型概率 ${Math.round(r.ml_prob * 100)}% (+${Math.round(r.ml_contribution * 100)}%)` : "";
       const reasonsText = Array.isArray(r.reasons) && r.reasons.length ? r.reasons.join("；") : "无异常特征";
-      resultEl.textContent = `判定：${r.decision_label}｜综合分 ${pct}%（${detLabel} · ${r.category}${mlNote}）｜命中：${reasonsText}`;
+      const joinNote =
+        text && r.join_profile?.is_spam
+          ? `｜入群预判：该昵称/用户名入群即可直封（${r.join_profile.reason}）`
+          : "";
+      resultEl.textContent = `判定：${r.decision_label}｜综合分 ${pct}%（${detLabel} · ${r.category}${mlNote}）｜命中：${reasonsText}${joinNote}`;
     } else if (resultEl) {
       resultEl.textContent = `测试失败：${res?.error || "未知错误"}`;
     }
@@ -4145,7 +4157,7 @@ function renderTopbarVersionUpdateIndicator() {
 
   const project = state.status?.project || {};
   const update = state.imageUpdate || changelogState.data?.update || null;
-  const versionText = project.version ? `v${project.version}` : "v1.9.1";
+  const versionText = project.version ? `v${project.version}` : "v1.10.0";
   const hasUpdate = Boolean(update?.update_available && update?.latest_tag);
 
   topbarVersion.classList.toggle("has-update", hasUpdate);
@@ -4346,9 +4358,9 @@ function renderChangelogDialog() {
 
   const data = changelogState.data;
   const update = state.imageUpdate || data?.update || null;
-  const fallbackVersion = String(state.status?.project?.version || "1.9.1").replace(/^v/i, "");
+  const fallbackVersion = String(state.status?.project?.version || "1.10.0").replace(/^v/i, "");
   const currentVersion = String(data?.current_version || fallbackVersion).replace(/^v/i, "");
-  const currentTag = currentVersion ? `v${currentVersion}` : "v1.9.1";
+  const currentTag = currentVersion ? `v${currentVersion}` : "v1.10.0";
   if (badgeEl) badgeEl.textContent = `当前 ${currentTag}`;
   if (subtitleEl && data?.intro) subtitleEl.textContent = data.intro;
   if (refreshBtn) {
@@ -7786,7 +7798,7 @@ function initWorkspaceEnhancements() {
   // Dirty form tracking & floating save bar
   document.addEventListener("input", (event) => {
     const target = event.target;
-    if (!target || target.type === "search" || target.closest("#commandPalette") || target.hasAttribute("data-no-dirty")) return;
+    if (!target || target.type === "search" || target.closest("#commandPalette") || target.hasAttribute("data-no-dirty") || target.closest("[data-no-dirty]")) return;
     if (target.closest("[data-module-toggle]") || target.id === "logRefreshInterval" || target.id === "autoRefreshLogs" || target.id === "usageRange") return;
     const view = target.closest(".view");
     if (view && (view.dataset.saveBtn || view.id === "moduleRedPacket")) {
@@ -7795,7 +7807,7 @@ function initWorkspaceEnhancements() {
   });
   document.addEventListener("change", (event) => {
     const target = event.target;
-    if (!target || target.type === "search" || target.closest("#commandPalette") || target.hasAttribute("data-no-dirty")) return;
+    if (!target || target.type === "search" || target.closest("#commandPalette") || target.hasAttribute("data-no-dirty") || target.closest("[data-no-dirty]")) return;
     if (target.hasAttribute("data-module-toggle") || target.id === "autoRefreshLogs" || target.id === "usageRange") return;
     const view = target.closest(".view");
     if (view && (view.dataset.saveBtn || view.id === "moduleRedPacket")) {

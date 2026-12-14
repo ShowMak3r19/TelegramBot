@@ -156,11 +156,13 @@ class TelegramAdapter:
         callback: MessageCallback,
         proxy_config: ProxyConfig | None = None,
         deleted_callback: MessageCallback | None = None,
+        chat_action_callback: MessageCallback | None = None,
     ) -> None:
         self.config = config
         self.project_root = project_root
         self.callback = callback
         self.deleted_callback = deleted_callback
+        self.chat_action_callback = chat_action_callback
         self.proxy_config = proxy_config
         self.client: Any | None = None
         self._programmatic_messages = ProgrammaticMessageTracker()
@@ -200,6 +202,10 @@ class TelegramAdapter:
     def set_deleted_callback(self, callback: MessageCallback | None) -> None:
         """设置消息删除事件（MessageDeleted）回调，用于防撤回记录。"""
         self.deleted_callback = callback
+
+    def set_chat_action_callback(self, callback: MessageCallback | None) -> None:
+        """设置群成员变动事件（ChatAction）回调，用于新成员入群检测。"""
+        self.chat_action_callback = callback
 
     def _get_qr_lock(self) -> asyncio.Lock:
         if self._qr_lock is None:
@@ -283,6 +289,11 @@ class TelegramAdapter:
                 @client.on(events_mod.MessageDeleted)
                 async def _on_message_deleted(event: Any) -> None:
                     await self._handle_deleted_event(event)
+
+            if hasattr(events_mod, "ChatAction"):
+                @client.on(events_mod.ChatAction)
+                async def _on_chat_action(event: Any) -> None:
+                    await self._handle_chat_action_event(event)
         try:
             setattr(client, "_tgbot_handlers_attached", True)
         except Exception:
@@ -445,6 +456,21 @@ class TelegramAdapter:
             len(deleted_ids),
         )
         await self.deleted_callback(event)
+
+    async def _handle_chat_action_event(self, event: Any) -> None:
+        if self.chat_action_callback is None:
+            return
+        if not (bool(getattr(event, "user_joined", False)) or bool(getattr(event, "user_added", False))):
+            return
+        if not self._should_monitor(event):
+            return
+        logger.debug(
+            "Monitored Telegram join event: chat_id=%s user_joined=%s user_added=%s",
+            getattr(event, "chat_id", None),
+            bool(getattr(event, "user_joined", False)),
+            bool(getattr(event, "user_added", False)),
+        )
+        await self.chat_action_callback(event)
 
     async def stop(self) -> None:
         await self._cleanup_qr_flow()

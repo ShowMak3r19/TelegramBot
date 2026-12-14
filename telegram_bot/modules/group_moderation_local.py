@@ -159,7 +159,31 @@ _GAMBLE_PROMO_TAIL_RE = re.compile(
 _EXACT_SHORT_SPAM = frozenset({"各种账号", "微信号出售", "收微信号", "出微信号", "一单1结", "单1结"})
 
 _SENDER_NAME_SPAM_RE = re.compile(
-    r"(?:点头像|点我头像|看简介|看我简介|看签名|卡号商|包养|萝莉.*御姐|约炮|红单|稳台|跑分|代收|洗米|广告代发)"
+    r"(?:点头像|点我头像|看简介|看我简介|看签名|看我签名|看主页|看我主页|看煮叶|看竹页|"
+    r"卡号商|一手号商|包养|萝莉.*御姐|约炮|红单|稳台|跑分|代收|洗米|洗钱|广告代发)"
+)
+
+# ===== 新成员入群昵称/用户名高确定性广告规则（宁漏勿错，绝不对普通或随机英文名下手） =====
+_JOIN_NAME_HARD_AD_RE = re.compile(
+    r"(?:看片点我|呦女视频|强奸萝莉|学生自慰|母子小马|大学生包养|学生包养|全国包养|全城包养|"
+    r"萝莉学生|萝莉御姐|包养|约炮|上门服务|外围女|嫩妹空降|丝足|"
+    r"洗钱|洗米|洗资|微信代收|微信收米|干代收|招代收|跑分车队|微支码|"
+    r"源头卡号商|卡号商|一手号商|微信红包车|红包转账车|保司法|"
+    r"转u|盗u|假u|黑u|trx转u|0手续费|能量代发|红单推荐|足球红单|百家乐|稳台|"
+    r"推广bc|专业引流|广告代发|飞机全行业|一比一假钞|假钞出售|假钞|半价烟|"
+    r"点头像|点我头像|看简介|看我简介|看签名|看我签名|看主页|看我主页|看煮叶|看竹页|"
+    r"日入\d|日赚\d|日争\d|一天\d{3,}|一天\d+千|一天\d+k|一天一万|兼职日结)"
+)
+_JOIN_NAME_URL_RE = re.compile(r"(?:https?://|t\.me/|telegram\.me/)", re.I)
+_JOIN_NAME_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([A-Za-z][A-Za-z0-9_]{2,31})\b")
+_JOIN_NAME_SPLIT_HINT_RE = re.compile(
+    r"(?:包养|学生|萝莉|御姐|代收|洗钱|洗米|赚|日入|微支|头像|简介|签名|主页|约炮|假钞|转u|红单|引流|代发)"
+)
+# 仅针对 @username 中极其明确的中文黑灰产/赌博/色情拼音，不拦截随机英文字母
+_JOIN_USERNAME_HARD_AD_RE = re.compile(
+    r"(?:jiachao|baoyang|daishou|paofen|bocai|hongdan|kanpian|luoli|yuepao|daifa|yinliu|"
+    r"zhuanyu|daou|heiu|kahaoshang|daobi|zuqiu\d{3,}|baijiale|xiumi|xiqian|shoumi)",
+    re.I,
 )
 
 
@@ -211,6 +235,104 @@ def _match_custom_patterns(raw: str, normalized: str, patterns: list[str]) -> st
             if p_low in raw_low or (p_norm and p_norm in normalized):
                 return cleaned
     return ""
+
+
+def evaluate_join_profile_spam(
+    *,
+    display_name: str = "",
+    username: str = "",
+    is_scam: bool = False,
+    is_fake: bool = False,
+    custom_blacklist: list[str] | None = None,
+    custom_whitelist: list[str] | None = None,
+) -> dict[str, Any]:
+    """针对新入群成员的昵称与 @用户名 做高确定性广告判定（宁漏勿错，拿不准一律放行等发消息）。"""
+    raw_name = str(display_name or "").strip()
+    clean_username = str(username or "").strip().lstrip("@")
+    norm_name = normalize_spam_text(raw_name)
+    combined_raw = " ".join(part for part in (raw_name, f"@{clean_username}" if clean_username else "") if part).strip()
+    combined_norm = normalize_spam_text(combined_raw)
+
+    # 1) 自定义正常词白名单优先豁免
+    wl_hit = _match_custom_patterns(combined_raw, combined_norm, custom_whitelist or [])
+    if wl_hit:
+        return {
+            "is_spam": False,
+            "score": 0.0,
+            "category": "白名单放行",
+            "reason": f"命中白名单：{wl_hit}",
+            "reasons": [f"命中白名单：{wl_hit}"],
+            "normalized_text": norm_name,
+        }
+
+    # 2) 自定义黑名单词条（对昵称或用户名命中即高确定性）
+    bl_hit = _match_custom_patterns(combined_raw, combined_norm, custom_blacklist or [])
+    if bl_hit:
+        return {
+            "is_spam": True,
+            "score": 0.96,
+            "category": "入群广告昵称",
+            "reason": f"入群昵称/用户名命中黑名单：{bl_hit}",
+            "reasons": [f"命中黑名单规则：{bl_hit}"],
+            "normalized_text": norm_name,
+        }
+
+    reasons: list[str] = []
+    score = 0.0
+    category = "入群广告昵称"
+
+    # 3) Telegram 官方标记的 Scam / Fake 账号
+    if is_scam or is_fake:
+        flag = "Scam" if is_scam else "Fake"
+        score = max(score, 0.98)
+        reasons.append(f"Telegram 官方标记为 {flag} 风险账号")
+
+    # 4) 昵称命中明确硬广告词（已反混淆归一化）
+    if norm_name and _JOIN_NAME_HARD_AD_RE.search(norm_name):
+        score = max(score, 0.95)
+        reasons.append("昵称包含明确广告/灰产引导词")
+        if re.search(r"(?:看片|呦女|萝莉|包养|约炮|上门|外围|嫩妹|丝足|自慰)", norm_name):
+            category = "色情引流昵称"
+        elif re.search(r"(?:洗钱|洗米|洗资|代收|跑分|微支码|转u|盗u|假u|黑u|trx|假钞)", norm_name):
+            category = "洗钱/欺诈昵称"
+        elif re.search(r"(?:红单|百家乐|稳台|推广bc|引流|代发|卡号商|号商)", norm_name):
+            category = "引流/黑产昵称"
+
+    # 5) 昵称夹带外链（t.me / http）或夹带他人 @引流号（排除仅把自己的 @username 写进昵称）
+    if raw_name and _JOIN_NAME_URL_RE.search(raw_name):
+        score = max(score, 0.94)
+        reasons.append("昵称夹带站外链接/群链")
+    elif raw_name:
+        mentions = _JOIN_NAME_MENTION_RE.findall(raw_name)
+        foreign_mentions = [m for m in mentions if not clean_username or m.lower() != clean_username.lower()]
+        if foreign_mentions:
+            score = max(score, 0.93)
+            reasons.append(f"昵称夹带引流账号 @{foreign_mentions[0]}")
+
+    # 6) 昵称密集拆字穿插 + 广告词根（如 大.学/生/bao/养. / 萝-莉-学-生-御-姐）
+    if raw_name and len(raw_name) <= 60:
+        sep_pairs = len(_SPLIT_SEP_PAIR_RE.findall(raw_name))
+        if sep_pairs >= 3 and norm_name and _JOIN_NAME_SPLIT_HINT_RE.search(norm_name):
+            score = max(score, 0.94)
+            reasons.append(f"昵称密集拆字伪装({sep_pairs}处)")
+        if len(_ZERO_WIDTH_OBFUS_RE.findall(raw_name)) >= 3:
+            score = max(score, 0.92)
+            reasons.append("昵称包含异常零宽隐藏字符")
+
+    # 7) @username 本身包含极其明确的中文黑灰产/色情/赌博拼音
+    if clean_username and _JOIN_USERNAME_HARD_AD_RE.search(clean_username):
+        score = max(score, 0.92)
+        reasons.append(f"用户名 @{clean_username} 含明确广告特征")
+
+    is_spam = score >= 0.90
+    return {
+        "is_spam": is_spam,
+        "score": round(min(1.0, score), 4),
+        "category": category if is_spam else "正常入群",
+        "reason": "；".join(reasons[:3]) if reasons else "昵称与用户名无明确广告特征",
+        "reasons": reasons,
+        "normalized_text": norm_name,
+    }
 
 
 def evaluate_local_rules(

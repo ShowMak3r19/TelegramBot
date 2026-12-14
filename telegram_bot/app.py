@@ -84,6 +84,7 @@ class TelegramBotApplication:
             self._on_telegram_message,
             proxy_config=config.proxy,
             deleted_callback=self._on_telegram_deleted,
+            chat_action_callback=self._on_telegram_chat_action,
         )
         self.telegram.add_authorized_listener(self._on_telegram_authorized)
         self.chat_history_backfill = ChatHistoryBackfillJob(
@@ -248,6 +249,15 @@ class TelegramBotApplication:
             await module.handle_deleted_event(event)
         except Exception:
             logger.exception("Failed to record deleted Telegram message")
+
+    async def _on_telegram_chat_action(self, event: Any) -> None:
+        module = self.modules.get("group_moderation")
+        if module is None or not module.card.enabled or not hasattr(module, "handle_chat_action"):
+            return
+        try:
+            await module.handle_chat_action(event)
+        except Exception:
+            logger.exception("Failed to handle group moderation join event")
 
     async def _on_telegram_message(self, event: Any) -> None:
         self.metrics.messages_seen += 1
@@ -740,14 +750,29 @@ class TelegramBotApplication:
         meta = module.retrain_local_model()
         return {"ok": True, "local_model": meta}
 
-    def test_group_moderation_message(self, *, text: str, sender_name: str = "") -> dict[str, Any]:
+    def test_group_moderation_message(
+        self,
+        *,
+        text: str = "",
+        sender_name: str = "",
+        username: str = "",
+    ) -> dict[str, Any]:
         module = self.modules.get("group_moderation")
         if module is None or not hasattr(module, "evaluate_test_message"):
             return {"ok": False, "error": "群组管理模块不可用"}
-        cleaned = str(text or "").strip()
-        if not cleaned:
-            return {"ok": False, "error": "请输入需要测试的消息内容"}
-        return {"ok": True, "result": module.evaluate_test_message(cleaned, sender_name=sender_name)}
+        cleaned_text = str(text or "").strip()
+        cleaned_name = str(sender_name or "").strip()
+        cleaned_user = str(username or "").strip().lstrip("@")
+        if not cleaned_text and not cleaned_name and not cleaned_user:
+            return {"ok": False, "error": "请输入测试消息内容或入群昵称/用户名"}
+        return {
+            "ok": True,
+            "result": module.evaluate_test_message(
+                cleaned_text,
+                sender_name=cleaned_name,
+                username=cleaned_user,
+            ),
+        }
 
     def import_group_moderation_corpus(
         self,
