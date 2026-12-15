@@ -30,6 +30,10 @@ const state = {
   dirtyViews: new Set(),
   currentView: "dashboard",
   imageSettingsBaseline: null,
+  aiModelPickers: {
+    reply_provider: { models: [], loading: false, open: false, query: "", error: "", fetched: false, reqSeq: 0 },
+    image_provider: { models: [], loading: false, open: false, query: "", error: "", fetched: false, reqSeq: 0 },
+  },
   groupNameCache: loadGroupNameCache(),
   notifications: {
     total_count: 0,
@@ -411,6 +415,7 @@ document.getElementById("refreshUsage").addEventListener("click", refreshAiUsage
 document.getElementById("usageRange").addEventListener("change", refreshAiUsage);
 renderStaticIcons();
 initSecretInputs();
+initAiModelPickers();
 initThemeControls();
 
 function currentTheme() {
@@ -814,7 +819,7 @@ function renderDashboardKpis(data) {
     window.uiStudio?.onSettingsUpdated?.(tg.monitored_groups || []);
   }
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.10.3";
+    const versionText = project.version ? `v${project.version}` : "v1.10.4";
     const versionTextEl = document.getElementById("topbarVersionText");
     if (versionTextEl) {
       versionTextEl.textContent = versionText;
@@ -1393,12 +1398,319 @@ async function refreshAi() {
 
 function fillProviderForm(providerName, provider) {
   const form = document.querySelector(`.service-form[data-provider="${providerName}"]`);
+  const nextType = normalizeProviderType(providerName, provider.provider_type);
+  const nextBaseUrl = provider.base_url || "";
+  const connectionChanged = form.elements.provider_type.value !== nextType || form.elements.base_url.value !== nextBaseUrl;
   form.elements.name.value = provider.name || "";
-  form.elements.provider_type.value = normalizeProviderType(providerName, provider.provider_type);
-  form.elements.base_url.value = provider.base_url || "";
+  form.elements.provider_type.value = nextType;
+  form.elements.base_url.value = nextBaseUrl;
   form.elements.api_key.value = "";
   resetSecretInput(form.elements.api_key);
   form.elements.model.value = provider.model || "";
+  if (connectionChanged) {
+    resetAiModelPicker(providerName);
+  } else {
+    renderAiModelPicker(providerName);
+  }
+}
+
+function getAiModelPickerState(providerName) {
+  if (!state.aiModelPickers[providerName]) {
+    state.aiModelPickers[providerName] = {
+      models: [],
+      loading: false,
+      open: false,
+      query: "",
+      error: "",
+      fetched: false,
+      reqSeq: 0,
+    };
+  }
+  return state.aiModelPickers[providerName];
+}
+
+function resetAiModelPicker(providerName) {
+  const picker = getAiModelPickerState(providerName);
+  picker.reqSeq += 1;
+  picker.models = [];
+  picker.loading = false;
+  picker.open = false;
+  picker.query = "";
+  picker.error = "";
+  picker.fetched = false;
+  const field = document.querySelector(`[data-model-picker="${providerName}"]`);
+  const searchInput = field?.querySelector("[data-model-search]");
+  if (searchInput) searchInput.value = "";
+  renderAiModelPicker(providerName);
+}
+
+function initAiModelPickers() {
+  document.querySelectorAll(".service-form[data-provider]").forEach((form) => {
+    const providerName = form.dataset.provider;
+    if (!providerName) return;
+    form.addEventListener("submit", (event) => event.preventDefault());
+
+    const field = form.querySelector(`[data-model-picker="${providerName}"]`);
+    if (!field) return;
+    const fetchBtn = field.querySelector("[data-fetch-models]");
+    const toggleBtn = field.querySelector("[data-model-toggle]");
+    const closeBtn = field.querySelector("[data-model-close]");
+    const searchInput = field.querySelector("[data-model-search]");
+    const listEl = field.querySelector("[data-model-list]");
+    const modelInput = form.elements.model;
+
+    fetchBtn?.addEventListener("click", () => {
+      void fetchProviderModels(providerName);
+    });
+
+    toggleBtn?.addEventListener("click", () => {
+      const picker = getAiModelPickerState(providerName);
+      if (picker.loading) return;
+      if (!picker.fetched || !picker.models.length) {
+        void fetchProviderModels(providerName);
+        return;
+      }
+      picker.open = !picker.open;
+      renderAiModelPicker(providerName, { scrollSelected: picker.open });
+    });
+
+    closeBtn?.addEventListener("click", () => {
+      const picker = getAiModelPickerState(providerName);
+      picker.open = false;
+      renderAiModelPicker(providerName);
+    });
+
+    searchInput?.addEventListener("input", () => {
+      const picker = getAiModelPickerState(providerName);
+      picker.query = searchInput.value;
+      renderAiModelPicker(providerName);
+    });
+
+    searchInput?.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        const picker = getAiModelPickerState(providerName);
+        picker.open = false;
+        renderAiModelPicker(providerName);
+        modelInput?.focus();
+      } else if (event.key === "Enter") {
+        event.preventDefault();
+        const firstOption = listEl?.querySelector(".model-picker-option[data-model-id]");
+        if (firstOption) {
+          selectProviderModel(providerName, firstOption.dataset.modelId || "");
+        }
+      }
+    });
+
+    listEl?.addEventListener("click", (event) => {
+      const option = event.target.closest(".model-picker-option[data-model-id]");
+      if (!option) return;
+      selectProviderModel(providerName, option.dataset.modelId || "");
+    });
+
+    modelInput?.addEventListener("input", () => {
+      const picker = getAiModelPickerState(providerName);
+      if (picker.open) {
+        renderAiModelPicker(providerName);
+      }
+    });
+
+    form.elements.provider_type?.addEventListener("change", () => {
+      resetAiModelPicker(providerName);
+    });
+    form.elements.base_url?.addEventListener("change", () => {
+      resetAiModelPicker(providerName);
+    });
+
+    renderAiModelPicker(providerName);
+  });
+}
+
+function selectProviderModel(providerName, modelId) {
+  const form = document.querySelector(`.service-form[data-provider="${providerName}"]`);
+  const input = form?.elements?.model;
+  if (!input || !modelId) return;
+  const changed = input.value !== modelId;
+  input.value = modelId;
+  const picker = getAiModelPickerState(providerName);
+  picker.open = false;
+  renderAiModelPicker(providerName);
+  if (changed) {
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  input.focus();
+}
+
+function filterProviderModels(models, rawQuery, currentModel) {
+  const tokens = String(rawQuery || "")
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  let matched = models;
+  if (tokens.length) {
+    matched = models.filter((item) => {
+      const haystack = `${item.id || ""} ${item.display_name || ""} ${item.owned_by || ""}`.toLowerCase();
+      return tokens.every((token) => haystack.includes(token));
+    });
+  }
+  const active = String(currentModel || "").trim();
+  if (!active || tokens.length) return matched;
+  const selectedIndex = matched.findIndex((item) => item.id === active);
+  if (selectedIndex <= 0) return matched;
+  return [matched[selectedIndex], ...matched.slice(0, selectedIndex), ...matched.slice(selectedIndex + 1)];
+}
+
+function renderAiModelPicker(providerName, options = {}) {
+  const form = document.querySelector(`.service-form[data-provider="${providerName}"]`);
+  const field = form?.querySelector(`[data-model-picker="${providerName}"]`);
+  if (!form || !field) return;
+
+  const picker = getAiModelPickerState(providerName);
+  const fetchBtn = field.querySelector("[data-fetch-models]");
+  const toggleBtn = field.querySelector("[data-model-toggle]");
+  const metaEl = field.querySelector("[data-model-meta]");
+  const panel = field.querySelector("[data-model-panel]");
+  const countEl = field.querySelector("[data-model-count]");
+  const listEl = field.querySelector("[data-model-list]");
+
+  if (fetchBtn) {
+    fetchBtn.disabled = picker.loading;
+    fetchBtn.textContent = picker.loading ? "拉取中..." : (picker.fetched ? "刷新模型" : "拉取模型");
+  }
+  if (toggleBtn) {
+    toggleBtn.disabled = picker.loading;
+    toggleBtn.classList.toggle("is-open", picker.open);
+    toggleBtn.setAttribute("aria-expanded", String(picker.open));
+    toggleBtn.title = picker.fetched
+      ? (picker.open ? "收起模型列表" : `展开已拉取的 ${picker.models.length} 个模型`)
+      : "点击拉取可选模型列表";
+  }
+  if (metaEl) {
+    metaEl.classList.remove("is-error", "is-ready", "is-loading");
+    if (picker.loading) {
+      metaEl.textContent = "正在拉取模型列表…";
+      metaEl.classList.add("is-loading");
+    } else if (picker.error) {
+      metaEl.textContent = picker.error;
+      metaEl.classList.add("is-error");
+    } else if (picker.fetched) {
+      metaEl.textContent = `已拉取 ${picker.models.length} 个模型`;
+      metaEl.classList.add("is-ready");
+    } else {
+      metaEl.textContent = "";
+    }
+  }
+  if (!panel || !listEl) return;
+
+  panel.classList.toggle("hidden", !picker.open);
+  if (!picker.open) return;
+
+  const currentModel = String(form.elements.model?.value || "").trim();
+  const filtered = filterProviderModels(picker.models, picker.query, currentModel);
+  if (countEl) {
+    countEl.textContent = filtered.length === picker.models.length
+      ? `共 ${picker.models.length} 个`
+      : `${filtered.length} / ${picker.models.length}`;
+  }
+
+  if (!filtered.length) {
+    listEl.innerHTML = '<div class="model-picker-empty">未匹配到相关模型，可直接在上方的输入框中手动填写。</div>';
+    return;
+  }
+
+  listEl.innerHTML = filtered.map((item) => {
+    const id = String(item.id || "");
+    const displayName = item.display_name && item.display_name !== id ? String(item.display_name) : "";
+    const owner = item.owned_by ? String(item.owned_by) : "";
+    const selected = Boolean(currentModel && id === currentModel);
+    return `
+      <button type="button" class="model-picker-option${selected ? " is-selected" : ""}" role="option" aria-selected="${selected ? "true" : "false"}" data-model-id="${escapeAttr(id)}">
+        <span class="model-picker-option-main">
+          <span class="model-picker-option-id">${escapeHtml(id)}</span>
+          ${displayName ? `<span class="model-picker-option-sub">${escapeHtml(displayName)}</span>` : ""}
+        </span>
+        <span class="model-picker-option-side">
+          ${owner ? `<span class="model-picker-owner">${escapeHtml(owner)}</span>` : ""}
+          ${selected ? '<span class="model-picker-check" aria-hidden="true">✓</span>' : ""}
+        </span>
+      </button>
+    `;
+  }).join("");
+
+  if (options.scrollSelected) {
+    const selectedEl = listEl.querySelector(".model-picker-option.is-selected");
+    if (selectedEl) {
+      selectedEl.scrollIntoView({ block: "nearest" });
+    } else {
+      listEl.scrollTop = 0;
+    }
+  }
+}
+
+async function fetchProviderModels(providerName) {
+  const form = document.querySelector(`.service-form[data-provider="${providerName}"]`);
+  if (!form) return;
+  const picker = getAiModelPickerState(providerName);
+  if (picker.loading) return;
+
+  const seq = picker.reqSeq + 1;
+  picker.reqSeq = seq;
+  picker.loading = true;
+  picker.error = "";
+  renderAiModelPicker(providerName);
+
+  const payload = {
+    provider: providerName,
+    provider_type: form.elements.provider_type.value,
+    base_url: form.elements.base_url.value.trim(),
+    api_key: form.elements.api_key.value.trim(),
+  };
+  if (providerName === "image_provider") {
+    const replyForm = document.querySelector('.service-form[data-provider="reply_provider"]');
+    if (replyForm) {
+      payload.fallback_base_url = replyForm.elements.base_url.value.trim();
+      payload.fallback_api_key = replyForm.elements.api_key.value.trim();
+    }
+  }
+
+  try {
+    const res = await postJson("/api/ai/models", payload);
+    if (picker.reqSeq !== seq) return;
+    picker.loading = false;
+    if (res.ok && Array.isArray(res.models) && res.models.length) {
+      picker.models = res.models;
+      picker.fetched = true;
+      picker.error = "";
+      picker.query = "";
+      picker.open = true;
+      const field = form.querySelector(`[data-model-picker="${providerName}"]`);
+      const searchInput = field?.querySelector("[data-model-search]");
+      if (searchInput) searchInput.value = "";
+      renderAiModelPicker(providerName, { scrollSelected: true });
+      const panel = field?.querySelector("[data-model-panel]");
+      panel?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      showToast(`已拉取 ${res.models.length} 个可用模型`, "success");
+    } else {
+      picker.error = res.error || "未能拉取到可用模型，请检查配置或手动输入模型名";
+      picker.open = false;
+      renderAiModelPicker(providerName);
+      showToast(picker.error, "error");
+    }
+  } catch (error) {
+    if (picker.reqSeq !== seq) return;
+    picker.loading = false;
+    picker.error = error.message || "拉取模型列表失败";
+    picker.open = false;
+    renderAiModelPicker(providerName);
+    showToast(picker.error, "error");
+  } finally {
+    if (picker.reqSeq === seq && picker.loading) {
+      picker.loading = false;
+      renderAiModelPicker(providerName);
+    }
+  }
 }
 
 function normalizeProviderType(providerName, providerType) {
@@ -4193,7 +4505,7 @@ function renderTopbarVersionUpdateIndicator() {
 
   const project = state.status?.project || {};
   const update = state.imageUpdate || changelogState.data?.update || null;
-  const versionText = project.version ? `v${project.version}` : "v1.10.3";
+  const versionText = project.version ? `v${project.version}` : "v1.10.4";
   const hasUpdate = Boolean(update?.update_available && update?.latest_tag);
 
   topbarVersion.classList.toggle("has-update", hasUpdate);
@@ -4394,9 +4706,9 @@ function renderChangelogDialog() {
 
   const data = changelogState.data;
   const update = state.imageUpdate || data?.update || null;
-  const fallbackVersion = String(state.status?.project?.version || "1.10.3").replace(/^v/i, "");
+  const fallbackVersion = String(state.status?.project?.version || "1.10.4").replace(/^v/i, "");
   const currentVersion = String(data?.current_version || fallbackVersion).replace(/^v/i, "");
-  const currentTag = currentVersion ? `v${currentVersion}` : "v1.10.3";
+  const currentTag = currentVersion ? `v${currentVersion}` : "v1.10.4";
   if (badgeEl) badgeEl.textContent = `当前 ${currentTag}`;
   if (subtitleEl && data?.intro) subtitleEl.textContent = data.intro;
   if (refreshBtn) {

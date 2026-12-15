@@ -24,6 +24,7 @@ from .notifications import NotificationCenter
 from .persistence import ChatHistoryStore
 from .runtime import RuntimeMetrics, ensure_runtime_dirs, system_snapshot
 from .shared.ai_messages import aclose_pooled_anthropic_clients
+from .shared.ai_models import fetch_ai_models as fetch_provider_ai_models
 from .shared.ai_responses import aclose_pooled_openai_clients
 from .shared.net import (
     normalize_proxy_scheme,
@@ -436,6 +437,53 @@ class TelegramBotApplication:
 
     def update_ai_config(self, values: dict[str, Any]) -> dict[str, Any]:
         return self._call_on_loop(lambda: self._update_ai_config_sync(values))
+
+    def fetch_ai_models(self, values: dict[str, Any] | None = None) -> dict[str, Any]:
+        payload = values if isinstance(values, dict) else {}
+        provider_key = str(payload.get("provider") or "reply_provider").strip().lower()
+        if provider_key in {"reply", "reply_provider"}:
+            saved_provider = self.config.ai.reply_provider
+            is_image_provider = False
+        elif provider_key in {"image", "image_provider"}:
+            saved_provider = self.config.ai.image_provider
+            is_image_provider = True
+        else:
+            raise ValueError("不支持的 AI 服务标识，仅支持 reply_provider 或 image_provider。")
+
+        provider_type = str(payload.get("provider_type") or saved_provider.provider_type or "openai").strip()
+        if "base_url" in payload:
+            base_url = str(payload.get("base_url") or "").strip()
+        else:
+            base_url = str(saved_provider.base_url or "").strip()
+        if is_image_provider and not base_url:
+            if "fallback_base_url" in payload:
+                base_url = str(payload.get("fallback_base_url") or "").strip()
+            else:
+                base_url = str(self.config.ai.reply_provider.base_url or "").strip()
+
+        api_key = self._resolve_provider_api_key(payload.get("api_key"), saved_provider.api_key)
+        if is_image_provider and not api_key:
+            api_key = self._resolve_provider_api_key(
+                payload.get("fallback_api_key"),
+                self.config.ai.reply_provider.api_key,
+            )
+
+        return fetch_provider_ai_models(
+            provider_type=provider_type,
+            base_url=base_url,
+            api_key=api_key,
+        )
+
+    @staticmethod
+    def _resolve_provider_api_key(raw_value: Any, saved_value: str) -> str:
+        raw = str(raw_value or "").strip()
+        saved = str(saved_value or "").strip()
+        if not raw:
+            return saved
+        masked = _mask_secret(saved) if saved else ""
+        if masked and raw == masked:
+            return saved
+        return raw
 
     def _update_ai_config_sync(self, values: dict[str, Any]) -> dict[str, Any]:
         ai = values.get("ai", values)

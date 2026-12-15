@@ -91,8 +91,8 @@
                 <span id="sidebarTgDot" class="pulse-dot" aria-hidden="true"></span>
                 <span id="sidebarTgState">连接中</span>
               </button>
-              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.10.3，点击查看更新日志" aria-haspopup="dialog">
-                <span id="topbarVersionText">v1.10.3</span>
+              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.10.4，点击查看更新日志" aria-haspopup="dialog">
+                <span id="topbarVersionText">v1.10.4</span>
                 <span id="topbarVersionBadge" class="version-update-badge hidden" aria-hidden="true">新</span>
               </button>
               <div class="service-cluster">
@@ -1971,7 +1971,27 @@
                 <label class="field"><span>提供商类型</span><select name="provider_type"><option value="openai">OpenAI（Responses）</option><option value="claude">Claude / Anthropic（Messages）</option><option value="openai-compatible">OpenAI-Compatible（Responses）</option><option value="openai-compatible-chat">OpenAI-Compatible（Chat Completions）</option></select></label>
                 <label class="field"><span>URL</span><input name="base_url" type="text" class="mono-input" placeholder="https://api.openai.com/v1" /></label>
                 <label class="field secret-field"><span>API Key</span><span class="secret-input"><input name="api_key" type="password" data-secret-input placeholder="留空则保持原值" /><button type="button" class="secret-toggle" data-secret-toggle aria-pressed="false">显示</button></span></label>
-                <label class="field"><span>模型</span><input name="model" type="text" class="mono-input" placeholder="gpt-5.5" /></label>
+                <div class="field model-picker-field" data-model-picker="reply_provider">
+                  <div class="model-field-head">
+                    <label for="replyProviderModelInput">模型</label>
+                    <span class="model-picker-meta" data-model-meta></span>
+                  </div>
+                  <div class="model-picker-row">
+                    <div class="model-picker-input-wrap">
+                      <input id="replyProviderModelInput" name="model" type="text" class="mono-input" autocomplete="off" placeholder="gpt-5.5（或点击右侧拉取选择）" />
+                      <button type="button" class="model-picker-toggle" data-model-toggle aria-expanded="false" aria-label="展开或收起可选模型列表" title="展开/收起模型列表">▾</button>
+                    </div>
+                    <button type="button" class="ghost-btn compact-btn model-fetch-btn" data-fetch-models>拉取模型</button>
+                  </div>
+                  <div class="model-picker-panel hidden" data-model-panel data-no-dirty>
+                    <div class="model-picker-toolbar">
+                      <input type="search" class="model-picker-search" data-model-search data-no-dirty autocomplete="off" placeholder="输入关键词筛选模型..." />
+                      <span class="model-picker-count" data-model-count></span>
+                      <button type="button" class="model-picker-close" data-model-close aria-label="收起模型列表">收起</button>
+                    </div>
+                    <div class="model-picker-list" data-model-list role="listbox" aria-label="回复与视觉服务可选模型"></div>
+                  </div>
+                </div>
               </form>
             </section>
 
@@ -1988,7 +2008,27 @@
                 <label class="field"><span>提供商类型</span><select name="provider_type"><option value="openai">OpenAI（Responses）</option><option value="claude">Claude / Anthropic（Messages）</option><option value="openai-compatible">OpenAI-Compatible（Responses）</option><option value="openai-compatible-chat">OpenAI-Compatible（Chat Completions）</option><option value="xai-imagine">xAI-Compatible（Imagine Images）</option></select></label>
                 <label class="field"><span>URL</span><input name="base_url" type="text" class="mono-input" placeholder="https://api.openai.com/v1" /></label>
                 <label class="field secret-field"><span>API Key</span><span class="secret-input"><input name="api_key" type="password" data-secret-input placeholder="留空保持原值；未单独配置时沿用回复 Key" /><button type="button" class="secret-toggle" data-secret-toggle aria-pressed="false">显示</button></span></label>
-                <label class="field"><span>模型</span><input name="model" type="text" class="mono-input" placeholder="gpt-image-2" /></label>
+                <div class="field model-picker-field" data-model-picker="image_provider">
+                  <div class="model-field-head">
+                    <label for="imageProviderModelInput">模型</label>
+                    <span class="model-picker-meta" data-model-meta></span>
+                  </div>
+                  <div class="model-picker-row">
+                    <div class="model-picker-input-wrap">
+                      <input id="imageProviderModelInput" name="model" type="text" class="mono-input" autocomplete="off" placeholder="gpt-image-2（或点击右侧拉取选择）" />
+                      <button type="button" class="model-picker-toggle" data-model-toggle aria-expanded="false" aria-label="展开或收起可选模型列表" title="展开/收起模型列表">▾</button>
+                    </div>
+                    <button type="button" class="ghost-btn compact-btn model-fetch-btn" data-fetch-models>拉取模型</button>
+                  </div>
+                  <div class="model-picker-panel hidden" data-model-panel data-no-dirty>
+                    <div class="model-picker-toolbar">
+                      <input type="search" class="model-picker-search" data-model-search data-no-dirty autocomplete="off" placeholder="输入关键词筛选模型..." />
+                      <span class="model-picker-count" data-model-count></span>
+                      <button type="button" class="model-picker-close" data-model-close aria-label="收起模型列表">收起</button>
+                    </div>
+                    <div class="model-picker-list" data-model-list role="listbox" aria-label="生图专用服务可选模型"></div>
+                  </div>
+                </div>
               </form>
             </section>
           </div>
@@ -2942,7 +2982,7 @@
             <div>
               <div class="changelog-head-row">
                 <h2 id="changelogDialogTitle">版本更新日志</h2>
-                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.10.3</span>
+                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.10.4</span>
                 <span id="changelogUpdateHeaderBadge" class="changelog-update-pill hidden"></span>
               </div>
               <p id="changelogDialogSubtitle">记录 Telebot 各版本的功能更新、问题修复与架构演进</p>

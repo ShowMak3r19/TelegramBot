@@ -573,6 +573,10 @@ class AdminServer:
                         body = self._body_json()
                         result = app.test_proxy(body.get("proxy", body) if isinstance(body, dict) else {})
                         self._json(result)
+                    elif parsed.path == "/api/ai/models":
+                        body = self._body_json()
+                        result = app.fetch_ai_models(body if isinstance(body, dict) else {})
+                        self._json(result)
                     elif parsed.path == "/api/modules/export":
                         body = self._body_json()
                         raw_modules = body.get("modules")
