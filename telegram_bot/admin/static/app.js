@@ -833,7 +833,7 @@ function renderDashboardKpis(data) {
     window.uiStudio?.onSettingsUpdated?.(tg.monitored_groups || []);
   }
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.11.0";
+    const versionText = project.version ? `v${project.version}` : "v1.11.1";
     const versionTextEl = document.getElementById("topbarVersionText");
     if (versionTextEl) {
       versionTextEl.textContent = versionText;
@@ -2076,7 +2076,7 @@ function fillDeepReportSettings(module, notice = "") {
   form.elements.delete_command.checked = config.delete_command !== false;
   setFormValue(form, "model", config.model || "");
   setFormValue(form, "timeout_seconds", config.timeout_seconds ?? 240);
-  setFormValue(form, "max_tokens", config.max_tokens ?? 10000);
+  setFormValue(form, "max_tokens", config.max_tokens ?? 24000);
   setFormValue(form, "admin_base_url", config.admin_base_url || "");
   const stateTag = document.getElementById("deepReportModuleState");
   if (stateTag) {
@@ -2102,7 +2102,7 @@ function collectDeepReportSettings() {
     delete_command: Boolean(form.elements.delete_command.checked),
     model: form.elements.model.value.trim(),
     timeout_seconds: Number(form.elements.timeout_seconds.value || 240),
-    max_tokens: Number(form.elements.max_tokens.value || 10000),
+    max_tokens: Number(form.elements.max_tokens.value || 24000),
     admin_base_url: form.elements.admin_base_url.value.trim(),
   };
 }
@@ -4898,7 +4898,7 @@ function renderTopbarVersionUpdateIndicator() {
 
   const project = state.status?.project || {};
   const update = state.imageUpdate || changelogState.data?.update || null;
-  const versionText = project.version ? `v${project.version}` : "v1.11.0";
+  const versionText = project.version ? `v${project.version}` : "v1.11.1";
   const hasUpdate = Boolean(update?.update_available && update?.latest_tag);
 
   topbarVersion.classList.toggle("has-update", hasUpdate);
@@ -5099,9 +5099,9 @@ function renderChangelogDialog() {
 
   const data = changelogState.data;
   const update = state.imageUpdate || data?.update || null;
-  const fallbackVersion = String(state.status?.project?.version || "1.11.0").replace(/^v/i, "");
+  const fallbackVersion = String(state.status?.project?.version || "1.11.1").replace(/^v/i, "");
   const currentVersion = String(data?.current_version || fallbackVersion).replace(/^v/i, "");
-  const currentTag = currentVersion ? `v${currentVersion}` : "v1.11.0";
+  const currentTag = currentVersion ? `v${currentVersion}` : "v1.11.1";
   if (badgeEl) badgeEl.textContent = `当前 ${currentTag}`;
   if (subtitleEl && data?.intro) subtitleEl.textContent = data.intro;
   if (refreshBtn) {

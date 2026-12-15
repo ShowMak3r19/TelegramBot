@@ -33,6 +33,7 @@ from telegram_bot.modules.deep_report import (
     build_telegram_caption,
     extract_deep_report_command,
     normalize_deep_report_data,
+    parse_report_json,
     validate_report_id,
 )
 from telegram_bot.modules.deep_report_analytics import (
@@ -456,7 +457,7 @@ def test_module_stealth_delivery_to_saved_messages_and_admin_endpoints(tmp_path:
         chat_summary_config=ChatSummaryConfig(),
     )
 
-    async def _fake_ai_json(prompt: str, system_prompt: str) -> tuple[dict[str, Any], int]:
+    async def _fake_ai_json(prompt: str, system_prompt: str, **kwargs: Any) -> tuple[dict[str, Any], int]:
         return _sample_ai_json(), 4321
 
     module._call_ai_json_with_timeout = _fake_ai_json  # type: ignore[method-assign]
@@ -564,3 +565,146 @@ def test_deep_report_config_clamping() -> None:
     assert cfg.timeout_seconds == 15.0
     assert cfg.max_tokens == 2048
     assert cfg.admin_base_url == "https://bot.example.com"
+    assert deep_report_config_from_dict({"max_tokens": 90000}).max_tokens == 65536
+
+
+def test_parse_report_json_tolerates_prose_fences_and_trailing_commas() -> None:
+    raw = '分析完毕，以下为结构化结果：\n```json\n{"title": "测试", "items": [1, 2,],}\n```\n注：以上仅供参考。'
+    parsed = parse_report_json(raw)
+    assert parsed["title"] == "测试"
+    assert parsed["items"] == [1, 2]
+
+
+def test_reasoning_exhaustion_triggers_auto_retry_and_succeeds(tmp_path: Path) -> None:
+    cfg = DeepReportConfig(max_tokens=10000, reports_dir=str(tmp_path / "reports"))
+    ai_cfg = AIConfig(reply_provider=AIProviderConfig(enabled=True, api_key="sk-test", model="claude-opus-test"))
+    module = DeepReportModule(
+        ModuleCard(id="deep_report", name="深度报告", description="desc", category="ai", enabled=True),
+        cfg,
+        ai_cfg,
+        project_root=tmp_path,
+    )
+    calls: list[tuple[int | None, str]] = []
+
+    async def _fake_responses(
+        prompt: str,
+        system_prompt: str,
+        model: str,
+        *,
+        max_tokens: int | None = None,
+        reasoning_effort: str = "",
+    ) -> dict[str, Any]:
+        calls.append((max_tokens, reasoning_effort))
+        if len(calls) == 1:
+            return {
+                "status": "incomplete",
+                "incomplete_details": {"reason": "max_output_tokens"},
+                "output_text": "",
+                "usage": {
+                    "input_tokens": 5000,
+                    "output_tokens": 10000,
+                    "total_tokens": 15000,
+                    "output_tokens_details": {"reasoning_tokens": 10000},
+                },
+            }
+        return {
+            "status": "completed",
+            "output_text": json.dumps({"title": "重试成功", "verdict": "OK"}, ensure_ascii=False),
+            "usage": {
+                "input_tokens": 5000,
+                "output_tokens": 2200,
+                "total_tokens": 7200,
+                "output_tokens_details": {"reasoning_tokens": 800},
+            },
+        }
+
+    module._call_openai_responses = _fake_responses  # type: ignore[method-assign]
+    parsed, total_tokens = asyncio.run(module._call_ai_json("prompt", "sys", reasoning_effort="medium"))
+    assert parsed["title"] == "重试成功"
+    assert total_tokens == 22200
+    assert calls == [(10000, "medium"), (32000, "low")]
+
+
+def test_reasoning_exhaustion_reports_clear_chinese_reason(tmp_path: Path) -> None:
+    cfg = DeepReportConfig(max_tokens=10000, reports_dir=str(tmp_path / "reports"))
+    ai_cfg = AIConfig(reply_provider=AIProviderConfig(enabled=True, api_key="sk-test", model="claude-opus-test"))
+    module = DeepReportModule(
+        ModuleCard(id="deep_report", name="深度报告", description="desc", category="ai", enabled=True),
+        cfg,
+        ai_cfg,
+        project_root=tmp_path,
+    )
+
+    async def _always_exhausted(*args: Any, max_tokens: int | None = None, **kwargs: Any) -> dict[str, Any]:
+        cap = int(max_tokens or 10000)
+        return {
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output_text": "",
+            "usage": {
+                "input_tokens": 5000,
+                "output_tokens": cap,
+                "total_tokens": 5000 + cap,
+                "output_tokens_details": {"reasoning_tokens": cap},
+            },
+        }
+
+    module._call_openai_responses = _always_exhausted  # type: ignore[method-assign]
+    try:
+        asyncio.run(module._call_ai_json("prompt", "sys", reasoning_effort="medium"))
+        assert False, "expected ValueError"
+    except ValueError as exc:
+        assert "内部思考耗尽" in str(exc)
+
+
+def test_map_stage_partial_failure_still_completes(tmp_path: Path) -> None:
+    cfg = DeepReportConfig(reports_dir=str(tmp_path / "reports"))
+    ai_cfg = AIConfig(reply_provider=AIProviderConfig(enabled=True, api_key="sk-test", model="gpt-test"))
+    module = DeepReportModule(
+        ModuleCard(id="deep_report", name="深度报告", description="desc", category="ai", enabled=True),
+        cfg,
+        ai_cfg,
+        project_root=tmp_path,
+    )
+    messages = _make_sample_messages()
+    analytics = compute_deep_report_analytics(
+        messages,
+        mode="group",
+        chat_id=-100123456,
+        chat_title="测试群",
+        scope_label="最近 3 天",
+    )
+    # 制造超过 160k 的长记录触发 3 段 Map-Reduce
+    long_lines = [f"[12-11 10:00 #{i}] Alice: " + ("内容" * 180) for i in range(1, 520)]
+    long_text = "\n".join(long_lines)
+    assert len(long_text) > 160_000
+
+    map_calls = 0
+
+    async def _fake_call(prompt: str, system_prompt: str, *, reasoning_effort: str = "medium") -> tuple[dict[str, Any], int]:
+        nonlocal map_calls
+        if reasoning_effort == "low":
+            map_calls += 1
+            if map_calls == 1:
+                raise ValueError("单段临时解析失败")
+            return {"period": f"段{map_calls}", "observations": ["有效证据"]}, 100
+        return _sample_ai_json(), 500
+
+    module._call_ai_json_with_timeout = _fake_call  # type: ignore[method-assign]
+
+    async def _noop(stage: str, detail: str = "") -> None:
+        return None
+
+    result, used = asyncio.run(
+        module._run_ai_synthesis(
+            analytics=analytics,
+            transcript_lines=long_lines,
+            transcript_text=long_text,
+            question="",
+            progress_cb=_noop,
+        )
+    )
+    assert result["title"] == _sample_ai_json()["title"]
+    assert map_calls >= 2
+    assert used >= 600
+

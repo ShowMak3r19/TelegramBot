@@ -2369,7 +2369,7 @@
               pillKind: "accent",
               chips: [
                 `超时 ${formVal("deepReportSettingsForm", "timeout_seconds") || 240}s`,
-                `Tokens ${formVal("deepReportSettingsForm", "max_tokens") || 10000}`,
+                `Tokens ${formVal("deepReportSettingsForm", "max_tokens") || 24000}`,
               ],
               sectionIdx: 1,
             })}

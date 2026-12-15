@@ -454,7 +454,7 @@ class DeepReportConfig:
     delete_command: bool = True
     model: str = ""
     timeout_seconds: float = 240.0
-    max_tokens: int = 10000
+    max_tokens: int = 24000
     max_saved_reports: int = 100
     reports_dir: str = "runtime/data/deep_reports"
     admin_base_url: str = ""
@@ -1369,7 +1369,7 @@ def deep_report_config_from_dict(data: Any) -> DeepReportConfig:
         delete_command=bool(data.get("delete_command", defaults.delete_command)),
         model=str(data.get("model") or "").strip(),
         timeout_seconds=timeout_seconds,
-        max_tokens=_clamped_int(data.get("max_tokens"), defaults.max_tokens, 2048, 32000),
+        max_tokens=_clamped_int(data.get("max_tokens"), defaults.max_tokens, 2048, 65536),
         max_saved_reports=_clamped_int(data.get("max_saved_reports"), defaults.max_saved_reports, 10, 1000),
         reports_dir=str(data.get("reports_dir") or defaults.reports_dir).strip() or defaults.reports_dir,
         admin_base_url=str(data.get("admin_base_url") or "").strip().rstrip("/"),

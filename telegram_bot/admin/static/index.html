@@ -91,8 +91,8 @@
                 <span id="sidebarTgDot" class="pulse-dot" aria-hidden="true"></span>
                 <span id="sidebarTgState">连接中</span>
               </button>
-              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.11.0，点击查看更新日志" aria-haspopup="dialog">
-                <span id="topbarVersionText">v1.11.0</span>
+              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.11.1，点击查看更新日志" aria-haspopup="dialog">
+                <span id="topbarVersionText">v1.11.1</span>
                 <span id="topbarVersionBadge" class="version-update-badge hidden" aria-hidden="true">新</span>
               </button>
               <div class="service-cluster">
@@ -707,7 +707,7 @@
                         <input name="model" type="text" class="mono-input" placeholder="例如 claude-sonnet-4-6 / gpt-5.4 / gemini-2.5-pro" />
                       </label>
                       <label class="field"><span>单次推理超时秒数</span><input name="timeout_seconds" type="number" min="15" max="900" step="10" /></label>
-                      <label class="field"><span>最大输出 Tokens</span><input name="max_tokens" type="number" min="2048" max="32000" step="512" /></label>
+                      <label class="field"><span>最大输出 Tokens</span><input name="max_tokens" type="number" min="2048" max="65536" step="1024" /></label>
                       <label class="field span-all">
                         <span>管理后台访问基础地址（可选，用于附带手机端在线查看链接）</span>
                         <input name="admin_base_url" type="text" class="mono-input" placeholder="例如 https://telebot.example.com（末尾不带斜杠）" />
@@ -3178,7 +3178,7 @@
             <div>
               <div class="changelog-head-row">
                 <h2 id="changelogDialogTitle">版本更新日志</h2>
-                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.11.0</span>
+                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.11.1</span>
                 <span id="changelogUpdateHeaderBadge" class="changelog-update-pill hidden"></span>
               </div>
               <p id="changelogDialogSubtitle">记录 Telebot 各版本的功能更新、问题修复与架构演进</p>

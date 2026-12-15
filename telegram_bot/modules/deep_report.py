@@ -91,13 +91,15 @@ _DELIVERY_CURRENT_TOKENS = frozenset({"here", "public", "群发", "发群"})
 _DELIVERY_SAVED_TOKENS = frozenset({"me", "saved", "收藏夹", "私发"})
 _DELIVERY_ADMIN_TOKENS = frozenset({"web", "admin", "仅后台"})
 
-_DIRECT_MAX_CHARS = 85_000
-_CHUNK_MAX_CHARS = 55_000
-_MAX_MAP_CHUNKS = 12
+_DIRECT_MAX_CHARS = 160_000
+_CHUNK_MAX_CHARS = 80_000
+_MAX_MAP_CHUNKS = 10
 _CHUNK_CONCURRENCY = 3
 _SINGLE_LINE_TEXT_LIMIT = 460
 _MAX_LIVE_ENTITY_LOOKUPS = 12
 _MAX_JOBS_KEPT = 30
+_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+_FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
 
 _SENSITIVE_OUTPUT_PATTERNS = tuple(
     re.compile(pattern, re.IGNORECASE)
@@ -1113,7 +1115,11 @@ class DeepReportModule:
                 transcript_text=transcript_text,
                 question=question,
             )
-            parsed, used_tokens = await self._call_ai_json_with_timeout(prompt, _REDUCE_SYSTEM_PROMPT)
+            parsed, used_tokens = await self._call_ai_json_with_timeout(
+                prompt,
+                _REDUCE_SYSTEM_PROMPT,
+                reasoning_effort="medium",
+            )
             return parsed, used_tokens
 
         chunks = _split_lines_to_chunks(transcript_lines, _CHUNK_MAX_CHARS, max_chunks=_MAX_MAP_CHUNKS)
@@ -1122,8 +1128,9 @@ class DeepReportModule:
             f"已自动提取 {len(analytics.burst_windows)} 个多方互动窗口",
         )
         semaphore = asyncio.Semaphore(_CHUNK_CONCURRENCY)
-        chunk_cards: list[dict[str, Any]] = [{} for _ in chunks]
+        chunk_cards: list[dict[str, Any] | None] = [None] * len(chunks)
         chunk_tokens: list[int] = [0] * len(chunks)
+        chunk_errors: list[Exception] = []
 
         async def _map_chunk(index: int, chunk_text: str) -> None:
             map_prompt = _build_map_prompt(
@@ -1134,29 +1141,60 @@ class DeepReportModule:
                 question=question,
             )
             async with semaphore:
-                parsed, used_tokens = await self._call_ai_json_with_timeout(map_prompt, _MAP_SYSTEM_PROMPT)
-            chunk_cards[index] = parsed
-            chunk_tokens[index] = used_tokens
+                try:
+                    parsed, used_tokens = await self._call_ai_json_with_timeout(
+                        map_prompt,
+                        _MAP_SYSTEM_PROMPT,
+                        reasoning_effort="low",
+                    )
+                    chunk_cards[index] = parsed
+                    chunk_tokens[index] = used_tokens
+                except Exception as exc:
+                    logger.warning(
+                        "Deep report map chunk %s/%s failed: %s",
+                        index + 1,
+                        len(chunks),
+                        exc,
+                    )
+                    chunk_errors.append(exc)
 
         await asyncio.gather(*(_map_chunk(idx, text) for idx, text in enumerate(chunks)))
 
+        valid_cards = [card for card in chunk_cards if isinstance(card, dict) and card]
+        if not valid_cards:
+            if chunk_errors:
+                raise chunk_errors[0]
+            raise ValueError("分段提取均未产出有效证据卡片，请检查模型配置后重试。")
+
         await progress_cb(
-            f"④ 已完成 {len(chunks)} 段证据提取，正在全局综合生成深度报告……",
+            f"④ 已完成 {len(valid_cards)}/{len(chunks)} 段证据提取，正在全局综合生成深度报告……",
             "正在汇总事实核查、争论复盘与五维画像",
         )
         reduce_prompt = _build_reduce_report_prompt(
             analytics=analytics,
             analytics_block=analytics_block,
-            chunk_cards=chunk_cards,
+            chunk_cards=valid_cards,
             question=question,
         )
-        final_parsed, final_tokens = await self._call_ai_json_with_timeout(reduce_prompt, _REDUCE_SYSTEM_PROMPT)
+        final_parsed, final_tokens = await self._call_ai_json_with_timeout(
+            reduce_prompt,
+            _REDUCE_SYSTEM_PROMPT,
+            reasoning_effort="medium",
+        )
         return final_parsed, sum(chunk_tokens) + final_tokens
 
-    async def _call_ai_json_with_timeout(self, prompt: str, system_prompt: str) -> tuple[dict[str, Any], int]:
+    async def _call_ai_json_with_timeout(
+        self,
+        prompt: str,
+        system_prompt: str,
+        *,
+        reasoning_effort: str = "medium",
+    ) -> tuple[dict[str, Any], int]:
         timeout_seconds = max(15.0, float(self.config.timeout_seconds))
         started_at = time.monotonic()
-        task = asyncio.create_task(self._call_ai_json(prompt, system_prompt))
+        task = asyncio.create_task(
+            self._call_ai_json(prompt, system_prompt, reasoning_effort=reasoning_effort)
+        )
         self._active_tasks.add(task)
         try:
             done, _ = await asyncio.wait({task}, timeout=timeout_seconds)
@@ -1179,7 +1217,13 @@ class DeepReportModule:
         self._record_ai_usage(self._protocol_name(), self._effective_model(), False, started_at, error=error)
         raise TimeoutError(error)
 
-    async def _call_ai_json(self, prompt: str, system_prompt: str) -> tuple[dict[str, Any], int]:
+    async def _call_ai_json(
+        self,
+        prompt: str,
+        system_prompt: str,
+        *,
+        reasoning_effort: str = "medium",
+    ) -> tuple[dict[str, Any], int]:
         provider = self.ai_config.reply_provider
         model = self._effective_model()
         if not provider.api_key:
@@ -1187,64 +1231,172 @@ class DeepReportModule:
         if not model:
             raise ValueError("请先在「AI 服务配置」中填写默认模型，或在「深度报告」中指定独立模型。")
 
-        started_at = time.monotonic()
         use_anthropic = is_anthropic_provider(provider.provider_type)
         use_chat_completions = is_chat_completions_provider(provider.provider_type)
         protocol = self._protocol_name()
-        response: Any = None
-        logger.info(
-            "Deep report AI request started: protocol=%s model=%s max_tokens=%s prompt_chars=%s",
-            protocol,
-            model,
-            self.config.max_tokens,
-            len(prompt),
-        )
-        try:
-            if use_anthropic:
-                response = await self._call_anthropic(prompt, system_prompt, model)
-                answer, _ = collect_anthropic_text_and_sources(response)
-            elif use_chat_completions:
-                response = await self._call_openai_chat_completions(prompt, system_prompt, model)
-                answer, _ = collect_chat_completions_text_and_sources(response)
-            else:
-                response = await self._call_openai_responses(prompt, system_prompt, model)
-                answer, _ = collect_response_text_and_sources(response)
+        base_max_tokens = max(2048, int(self.config.max_tokens or 24000))
 
-            parsed = parse_report_json(answer)
-            counts = extract_usage_counts(response)
-            self._record_ai_usage(protocol, model, True, started_at, response)
-            return parsed, counts["total_tokens"]
-        except Exception as exc:
-            self._record_ai_usage(protocol, model, False, started_at, response, str(exc))
-            raise
+        # 若首轮因深度思考耗尽输出上限或 JSON 截断，自动降思考强度并扩容重试一次
+        attempts: list[tuple[int, str]] = [
+            (base_max_tokens, reasoning_effort),
+            (min(65536, max(base_max_tokens * 2, 32000)), "low"),
+        ]
+        total_used_tokens = 0
 
-    async def _call_openai_responses(self, prompt: str, system_prompt: str, model: str) -> Any:
+        for attempt_idx, (eff_max_tokens, eff_effort) in enumerate(attempts):
+            started_at = time.monotonic()
+            response: Any = None
+            logger.info(
+                "Deep report AI request started: attempt=%s protocol=%s model=%s max_tokens=%s effort=%s prompt_chars=%s",
+                attempt_idx + 1,
+                protocol,
+                model,
+                eff_max_tokens,
+                eff_effort or "default",
+                len(prompt),
+            )
+            try:
+                if use_anthropic:
+                    response = await self._call_anthropic(prompt, system_prompt, model, max_tokens=eff_max_tokens)
+                    answer, _ = collect_anthropic_text_and_sources(response)
+                elif use_chat_completions:
+                    response = await self._call_openai_chat_completions(
+                        prompt,
+                        system_prompt,
+                        model,
+                        max_tokens=eff_max_tokens,
+                    )
+                    answer, _ = collect_chat_completions_text_and_sources(response)
+                else:
+                    response = await self._call_openai_responses(
+                        prompt,
+                        system_prompt,
+                        model,
+                        max_tokens=eff_max_tokens,
+                        reasoning_effort=eff_effort,
+                    )
+                    answer, _ = collect_response_text_and_sources(response)
+
+                counts = extract_usage_counts(response)
+                total_used_tokens += counts["total_tokens"]
+                truncated, trunc_reason = _inspect_truncation(response, protocol)
+                reasoning_tokens = counts.get("reasoning_tokens", 0)
+                output_tokens = counts.get("output_tokens", 0)
+                reasoning_exhausted = (
+                    not (answer or "").strip()
+                    and output_tokens > 0
+                    and reasoning_tokens >= int(output_tokens * 0.8)
+                )
+
+                try:
+                    parsed = parse_report_json(answer)
+                    self._record_ai_usage(protocol, model, True, started_at, response)
+                    logger.info(
+                        "Deep report AI request completed: attempt=%s model=%s latency_ms=%s output_tokens=%s reasoning_tokens=%s answer_chars=%s",
+                        attempt_idx + 1,
+                        model,
+                        int((time.monotonic() - started_at) * 1000),
+                        output_tokens,
+                        reasoning_tokens,
+                        len(answer or ""),
+                    )
+                    return parsed, total_used_tokens
+                except ValueError as parse_exc:
+                    if reasoning_exhausted:
+                        friendly = ValueError(
+                            f"模型内部思考耗尽了输出上限（思考 {reasoning_tokens:,} / 上限 {eff_max_tokens:,} tokens），"
+                            "未返回正文。请在「深度报告」配置中调高「最大输出 Tokens」或换用思考消耗更低的模型。"
+                        )
+                    elif truncated:
+                        friendly = ValueError(
+                            f"模型输出达到最大 Tokens 上限（{eff_max_tokens:,}，原因：{trunc_reason or 'max_tokens'}，思考占 {reasoning_tokens:,} tokens），"
+                            "导致 JSON 被截断。请调高「最大输出 Tokens」后重试。"
+                        )
+                    else:
+                        friendly = parse_exc
+
+                    self._record_ai_usage(protocol, model, False, started_at, response, str(friendly))
+                    logger.warning(
+                        "Deep report JSON parse failed: attempt=%s model=%s output_tokens=%s reasoning_tokens=%s truncated=%s answer_preview=%r error=%s",
+                        attempt_idx + 1,
+                        model,
+                        output_tokens,
+                        reasoning_tokens,
+                        truncated,
+                        truncate_text((answer or "").strip(), 160),
+                        friendly,
+                    )
+                    if attempt_idx + 1 < len(attempts):
+                        continue
+                    raise friendly from parse_exc
+            except ValueError:
+                raise
+            except Exception as exc:
+                self._record_ai_usage(protocol, model, False, started_at, response, str(exc))
+                raise
+
+        raise ValueError("AI 未返回可解析的深度报告 JSON。")
+
+    async def _call_openai_responses(
+        self,
+        prompt: str,
+        system_prompt: str,
+        model: str,
+        *,
+        max_tokens: int | None = None,
+        reasoning_effort: str = "",
+    ) -> Any:
         if AsyncOpenAI is None:
             raise RuntimeError("缺少 openai 依赖，请重新安装 requirements.txt。")
         provider = self.ai_config.reply_provider
+        eff_max_tokens = max(2048, int(max_tokens or self.config.max_tokens or 24000))
         client, http_client, pooled = acquire_async_openai_client(
             AsyncOpenAI,
             api_key=provider.api_key,
             base_url=provider.base_url,
             timeout=self.config.timeout_seconds,
         )
+        base_kwargs: dict[str, Any] = {
+            "model": model,
+            "input": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": prompt},
+            ],
+            "store": False,
+            "max_output_tokens": eff_max_tokens,
+        }
         try:
-            return await client.responses.create(
-                model=model,
-                input=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": prompt},
-                ],
-                store=False,
-                max_output_tokens=self.config.max_tokens,
-            )
+            if reasoning_effort:
+                try:
+                    return await client.responses.create(
+                        **base_kwargs,
+                        reasoning={"effort": reasoning_effort},
+                    )
+                except Exception as exc:
+                    if _should_retry_without_reasoning_param(exc):
+                        logger.info(
+                            "Deep report responses API rejected reasoning parameter; retrying without it: model=%s error=%s",
+                            model,
+                            truncate_text(str(exc), 160),
+                        )
+                        return await client.responses.create(**base_kwargs)
+                    raise
+            return await client.responses.create(**base_kwargs)
         finally:
             await release_async_openai_client(client, http_client, pooled=pooled)
 
-    async def _call_openai_chat_completions(self, prompt: str, system_prompt: str, model: str) -> Any:
+    async def _call_openai_chat_completions(
+        self,
+        prompt: str,
+        system_prompt: str,
+        model: str,
+        *,
+        max_tokens: int | None = None,
+    ) -> Any:
         if AsyncOpenAI is None:
             raise RuntimeError("缺少 openai 依赖，请重新安装 requirements.txt。")
         provider = self.ai_config.reply_provider
+        eff_max_tokens = max(2048, int(max_tokens or self.config.max_tokens or 24000))
         client, http_client, pooled = acquire_async_openai_client(
             AsyncOpenAI,
             api_key=provider.api_key,
@@ -1255,20 +1407,28 @@ class DeepReportModule:
             return await client.chat.completions.create(
                 model=model,
                 messages=build_openai_chat_messages(prompt, [], "", system_prompt=system_prompt),
-                max_tokens=self.config.max_tokens,
+                max_tokens=eff_max_tokens,
             )
         finally:
             await release_async_openai_client(client, http_client, pooled=pooled)
 
-    async def _call_anthropic(self, prompt: str, system_prompt: str, model: str) -> Any:
+    async def _call_anthropic(
+        self,
+        prompt: str,
+        system_prompt: str,
+        model: str,
+        *,
+        max_tokens: int | None = None,
+    ) -> Any:
         provider = self.ai_config.reply_provider
+        eff_max_tokens = max(2048, int(max_tokens or self.config.max_tokens or 24000))
         client = make_async_anthropic_client(provider.api_key, provider.base_url, self.config.timeout_seconds)
         try:
             return await anthropic_create_message(
                 client,
                 {
                     "model": model,
-                    "max_tokens": self.config.max_tokens,
+                    "max_tokens": eff_max_tokens,
                     "system": system_prompt,
                     "messages": [{"role": "user", "content": prompt}],
                 },
@@ -1777,22 +1937,76 @@ def _build_reduce_report_prompt(
     )
 
 
+def _inspect_truncation(response: Any, protocol: str) -> tuple[bool, str]:
+    if response is None:
+        return False, ""
+    if protocol == "messages":
+        stop_reason = str(obj_get(response, "stop_reason", "") or "").lower()
+        return stop_reason == "max_tokens", stop_reason
+    if protocol == "chat_completions":
+        choices = obj_get(response, "choices", []) or []
+        finish_reason = str(obj_get(choices[0] if choices else {}, "finish_reason", "") or "").lower()
+        return finish_reason in {"length", "max_tokens"}, finish_reason
+    status = str(obj_get(response, "status", "") or "").lower()
+    incomplete = obj_get(response, "incomplete_details", {}) or {}
+    reason = str(obj_get(incomplete, "reason", "") or "").lower()
+    return (status == "incomplete" or reason in {"max_output_tokens", "max_tokens"}), reason
+
+
+def _should_retry_without_reasoning_param(exc: Exception) -> bool:
+    if isinstance(exc, TypeError):
+        return "reasoning" in str(exc).lower()
+    status_code = getattr(exc, "status_code", None)
+    text = str(exc).lower()
+    if status_code == 400 or "400" in text:
+        return any(
+            marker in text
+            for marker in ("reasoning", "effort", "unknown parameter", "unrecognized", "unsupported", "invalid_request")
+        )
+    return False
+
+
 def parse_report_json(raw_text: str) -> dict[str, Any]:
     text = (raw_text or "").strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
-        text = re.sub(r"\s*```$", "", text)
-    start = text.find("{")
-    end = text.rfind("}")
-    if start < 0 or end <= start:
+    if not text:
         raise ValueError("AI 未返回可解析的深度报告 JSON。")
-    try:
-        parsed = json.loads(text[start : end + 1])
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"AI 返回的深度报告 JSON 格式无效：{exc.msg}") from exc
-    if not isinstance(parsed, dict):
-        raise ValueError("AI 返回的深度报告结构无效。")
-    return parsed
+
+    candidates: list[str] = []
+    fenced = _FENCED_JSON_RE.findall(text)
+    if fenced:
+        candidates.extend(reversed(fenced))
+
+    stripped = text
+    if stripped.startswith("```"):
+        stripped = re.sub(r"^```(?:json)?\s*", "", stripped, flags=re.IGNORECASE)
+        stripped = re.sub(r"\s*```$", "", stripped)
+    start = stripped.find("{")
+    end = stripped.rfind("}")
+    if start >= 0 and end > start:
+        candidates.append(stripped[start : end + 1])
+
+    if not candidates:
+        raise ValueError("AI 未返回可解析的深度报告 JSON。")
+
+    last_error: json.JSONDecodeError | None = None
+    decoder = json.JSONDecoder()
+    for cand in candidates:
+        for variant in (cand, _TRAILING_COMMA_RE.sub(r"\1", cand)):
+            try:
+                parsed = json.loads(variant)
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError as exc:
+                last_error = exc
+            try:
+                parsed, _ = decoder.raw_decode(variant.lstrip())
+                if isinstance(parsed, dict):
+                    return parsed
+            except json.JSONDecodeError as exc:
+                last_error = exc
+
+    msg = last_error.msg if last_error is not None else "未知语法错误"
+    raise ValueError(f"AI 返回的深度报告 JSON 格式无效：{msg}")
 
 
 def normalize_deep_report_data(
