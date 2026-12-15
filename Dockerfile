@@ -18,9 +18,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     tzdata \
     ffmpeg \
-    tesseract-ocr \
-    tesseract-ocr-chi-sim \
-    tesseract-ocr-eng \
     fontconfig \
     fonts-wqy-microhei \
     fonts-noto-color-emoji \

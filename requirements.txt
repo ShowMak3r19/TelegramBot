@@ -9,7 +9,6 @@ anthropic>=0.40.0
 # magnet_import 的 AVDB 资源包解密（scripts/avdb/resource_to_csv.sh 用 AES-256-GCM）。
 cryptography>=42.0.0
 pillow>=10.0.0
-pytesseract>=0.3.10
 # 后台 Telegram 扫码登录离线二维码渲染。
 qrcode>=7.4.2
 # 可选：rlottie-python 用于语录贴纸(quote)的 TGS 动态贴纸媒体，缺失时自动跳过。

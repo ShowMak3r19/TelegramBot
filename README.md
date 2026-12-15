@@ -29,7 +29,7 @@
 
 ## Docker Compose 部署（推荐，免编译直拉镜像）
 
-镜像通过 GitHub Actions 自动构建并发布至 GitHub Container Registry（支持 `linux/amd64` 与 `linux/arm64`，内置 Python 3.11、FFmpeg、Tesseract OCR 与中文/Emoji 字体）：
+镜像通过 GitHub Actions 自动构建并发布至 GitHub Container Registry（支持 `linux/amd64` 与 `linux/arm64`，内置 Python 3.11、FFmpeg 与中文/Emoji 字体）：
 
 ```text
 ghcr.io/showmak3r19/telegrambot:latest
@@ -108,7 +108,7 @@ python -m telegram_bot --config config.json
 
 首次 Telegram 登录请在交互式终端完成。直接运行 Python 时后台默认监听 `127.0.0.1:8088`；局域网访问可将 `admin.host` 改为 `0.0.0.0`，但请务必仅限个人内网使用。
 
-GIF 等媒体功能需要系统安装 FFmpeg；OCR 需要 Tesseract；中文词云和图谜需要可用的中文字体。Docker 镜像与 Conda 部署文件已包含这些依赖。
+GIF 等媒体功能需要系统安装 FFmpeg；中文词云和图谜需要可用的中文字体。Docker 镜像与 Conda 部署文件已包含这些依赖。
 
 ## Linux / NAS Conda 部署
 

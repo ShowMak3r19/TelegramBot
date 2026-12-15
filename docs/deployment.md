@@ -7,7 +7,7 @@
 
 ## Docker Compose 部署（推荐，直拉预构建镜像）
 
-预构建镜像托管在 GHCR：`ghcr.io/showmak3r19/telegrambot:latest`（基于 `python:3.11-slim`，支持 `linux/amd64` 与 `linux/arm64`，内置 FFmpeg、Tesseract OCR 简中/英文包及中文/Emoji 字体）。
+预构建镜像托管在 GHCR：`ghcr.io/showmak3r19/telegrambot:latest`（基于 `python:3.11-slim`，支持 `linux/amd64` 与 `linux/arm64`，内置 FFmpeg 及中文/Emoji 字体）。
 
 ### 1. 创建 `docker-compose.yml` 并首次启动
 

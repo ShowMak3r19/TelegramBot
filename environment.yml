@@ -7,9 +7,7 @@ dependencies:
   - ca-certificates
   - tzdata
   - ffmpeg
-  - tesseract
   - pillow>=10.0.0
-  - pytesseract>=0.3.10
   - pip:
       - telethon>=1.44.0
       - python-socks[asyncio]>=2.5.0
