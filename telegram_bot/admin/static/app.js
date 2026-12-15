@@ -814,7 +814,7 @@ function renderDashboardKpis(data) {
     window.uiStudio?.onSettingsUpdated?.(tg.monitored_groups || []);
   }
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.10.2";
+    const versionText = project.version ? `v${project.version}` : "v1.10.3";
     const versionTextEl = document.getElementById("topbarVersionText");
     if (versionTextEl) {
       versionTextEl.textContent = versionText;
@@ -2436,6 +2436,12 @@ function renderGroupModerationMessagesDrawer(actionId) {
       const fwdTag = msg.is_forward
         ? `<span class="tag">转发${msg.forward_from ? ` · ${escapeHtml(msg.forward_from)}` : ""}</span>`
         : "";
+      const extReplyTag = msg.raw_meta?.external_reply
+        ? `<span class="tag warn">跨群外部引用${msg.raw_meta?.external_reply_from ? ` · ${escapeHtml(msg.raw_meta.external_reply_from)}` : ""}</span>`
+        : "";
+      const excludedTrainTag = msg.raw_meta?.exclude_text_from_training
+        ? `<span class="tag">已排除正文训练</span>`
+        : "";
       const triggerTag = msg.is_trigger ? `<span class="tag warn">触发消息</span>` : "";
       const sourceLabel =
         msg.raw_meta?.source === "local_chat_history"
@@ -2455,6 +2461,21 @@ function renderGroupModerationMessagesDrawer(actionId) {
         ? `[仅媒体：${msg.media_type || "media"}${extraMediaParts.length ? ` · ${extraMediaParts.join(" / ")}` : ""}]`
         : "[空文本]";
       const content = String(msg.text || "").trim() || fallbackMedia;
+      const extQuoteParts = [];
+      if (msg.raw_meta?.external_reply_text) extQuoteParts.push(String(msg.raw_meta.external_reply_text).trim());
+      if (msg.raw_meta?.external_reply_webpage_title || msg.raw_meta?.external_reply_webpage_description) {
+        extQuoteParts.push(
+          [msg.raw_meta.external_reply_webpage_title, msg.raw_meta.external_reply_webpage_description]
+            .filter(Boolean)
+            .join(" - ")
+        );
+      }
+      if (!extQuoteParts.length && msg.raw_meta?.external_reply_media_type) {
+        extQuoteParts.push(`[引用媒体：${msg.raw_meta.external_reply_media_type}]`);
+      }
+      const extQuoteHtml = msg.raw_meta?.external_reply && extQuoteParts.length
+        ? `<p class="mod-audit-quote">引用主体：${escapeHtml(extQuoteParts.join("\n"))}</p>`
+        : "";
       return `
         <div class="mod-msg-row">
           <div class="mod-msg-meta">
@@ -2463,9 +2484,12 @@ function renderGroupModerationMessagesDrawer(actionId) {
             ${msg.message_id ? `<span>#${escapeHtml(String(msg.message_id))}</span>` : ""}
             ${mediaTag}
             ${fwdTag}
+            ${extReplyTag}
+            ${excludedTrainTag}
             <span>${escapeHtml(sourceLabel)}</span>
           </div>
           <p class="mod-msg-text">${escapeHtml(content)}</p>
+          ${extQuoteHtml}
           ${linkHtml}
         </div>
       `;
@@ -4169,7 +4193,7 @@ function renderTopbarVersionUpdateIndicator() {
 
   const project = state.status?.project || {};
   const update = state.imageUpdate || changelogState.data?.update || null;
-  const versionText = project.version ? `v${project.version}` : "v1.10.2";
+  const versionText = project.version ? `v${project.version}` : "v1.10.3";
   const hasUpdate = Boolean(update?.update_available && update?.latest_tag);
 
   topbarVersion.classList.toggle("has-update", hasUpdate);
@@ -4370,9 +4394,9 @@ function renderChangelogDialog() {
 
   const data = changelogState.data;
   const update = state.imageUpdate || data?.update || null;
-  const fallbackVersion = String(state.status?.project?.version || "1.10.2").replace(/^v/i, "");
+  const fallbackVersion = String(state.status?.project?.version || "1.10.3").replace(/^v/i, "");
   const currentVersion = String(data?.current_version || fallbackVersion).replace(/^v/i, "");
-  const currentTag = currentVersion ? `v${currentVersion}` : "v1.10.2";
+  const currentTag = currentVersion ? `v${currentVersion}` : "v1.10.3";
   if (badgeEl) badgeEl.textContent = `当前 ${currentTag}`;
   if (subtitleEl && data?.intro) subtitleEl.textContent = data.intro;
   if (refreshBtn) {

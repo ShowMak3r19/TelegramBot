@@ -252,7 +252,314 @@ def _detect_media_type(message: Any) -> tuple[str, bool]:
     return "none", False
 
 
-def _extract_links_and_meta(message: Any, text: str) -> tuple[list[str], dict[str, Any]]:
+def _detect_raw_media_type(media: Any) -> str:
+    if media is None:
+        return ""
+    if getattr(media, "webpage", None) is not None:
+        return "webpage"
+    if getattr(media, "phone_number", None) is not None or "contact" in type(media).__name__.lower():
+        return "contact"
+    doc_obj = getattr(media, "document", None)
+    if doc_obj is not None:
+        attrs = getattr(doc_obj, "attributes", None) or []
+        if any("sticker" in type(attr).__name__.lower() for attr in attrs):
+            return "sticker"
+        return "document"
+    cls_name = type(media).__name__.lower()
+    for key in ("photo", "document", "webpage", "poll", "contact", "geo", "dice", "invoice", "game"):
+        if key in cls_name:
+            return key
+    return cls_name or "media"
+
+
+def _extract_webpage_info(source_obj: Any) -> dict[str, str]:
+    if source_obj is None:
+        return {}
+    webpage = getattr(source_obj, "web_preview", None)
+    if webpage is None:
+        webpage = getattr(source_obj, "webpage", None)
+    if webpage is None:
+        media = getattr(source_obj, "media", None)
+        webpage = getattr(media, "webpage", None)
+    if webpage is None:
+        return {}
+    info: dict[str, str] = {}
+    url = str(getattr(webpage, "url", "") or "").strip()
+    title = str(getattr(webpage, "title", "") or "").strip()[:160]
+    desc = str(getattr(webpage, "description", "") or "").strip()[:500]
+    site = str(getattr(webpage, "site_name", "") or "").strip()[:80]
+    if url:
+        info["url"] = url
+    if title:
+        info["title"] = title
+    if desc:
+        info["description"] = desc
+    if site:
+        info["site_name"] = site
+    return info
+
+
+def _extract_sticker_and_contact_meta(source_obj: Any) -> dict[str, Any]:
+    if source_obj is None:
+        return {}
+    meta: dict[str, Any] = {}
+    sticker_doc = getattr(source_obj, "sticker", None)
+    if sticker_doc is None:
+        media_obj = getattr(source_obj, "media", None)
+        doc_obj = getattr(media_obj, "document", None) if media_obj is not None else getattr(source_obj, "document", None)
+        if doc_obj is not None:
+            attrs = getattr(doc_obj, "attributes", None) or []
+            if any("sticker" in type(attr).__name__.lower() for attr in attrs):
+                sticker_doc = doc_obj
+    if sticker_doc is not None:
+        doc_id = getattr(sticker_doc, "id", None)
+        if doc_id is not None:
+            meta["sticker_document_id"] = str(doc_id)
+        for attr in getattr(sticker_doc, "attributes", None) or []:
+            alt = str(getattr(attr, "alt", "") or "").strip()
+            if alt and "sticker_emoji" not in meta:
+                meta["sticker_emoji"] = alt[:32]
+            sset = getattr(attr, "stickerset", None)
+            if sset is not None:
+                sset_id = getattr(sset, "id", None)
+                if sset_id is not None:
+                    meta["sticker_set_id"] = str(sset_id)
+                short_name = str(getattr(sset, "short_name", "") or "").strip()
+                if short_name:
+                    meta["sticker_set_short_name"] = short_name[:120]
+
+    contact_obj = getattr(source_obj, "contact", None)
+    if contact_obj is None:
+        candidate = getattr(source_obj, "media", None) or source_obj
+        if candidate is not None and (
+            getattr(candidate, "phone_number", None) is not None
+            or "contact" in type(candidate).__name__.lower()
+        ):
+            contact_obj = candidate
+    if contact_obj is not None:
+        c_phone = str(getattr(contact_obj, "phone_number", "") or "").strip()
+        c_first = str(getattr(contact_obj, "first_name", "") or "").strip()
+        c_last = str(getattr(contact_obj, "last_name", "") or "").strip()
+        c_name = " ".join(part for part in (c_first, c_last) if part).strip()
+        c_uid = getattr(contact_obj, "user_id", None)
+        if c_phone:
+            meta["contact_phone"] = c_phone[:40]
+        if c_name:
+            meta["contact_name"] = c_name[:120]
+        if c_uid is not None:
+            meta["contact_user_id"] = str(c_uid)
+    return meta
+
+
+def _extract_readable_entity_label(entity: Any) -> str:
+    if entity is None:
+        return ""
+    title = str(getattr(entity, "title", "") or "").strip()
+    first = str(getattr(entity, "first_name", "") or "").strip()
+    last = str(getattr(entity, "last_name", "") or "").strip()
+    full_name = " ".join(part for part in (first, last) if part).strip() or title
+    username = str(getattr(entity, "username", "") or "").strip().lstrip("@")
+    if full_name:
+        return full_name[:120]
+    if username:
+        return f"@{username}"[:120]
+    return ""
+
+
+def _extract_external_reply_info(message: Any, *, current_chat_id: Any = "") -> dict[str, Any]:
+    """识别并提取跨群/跨频道外部引用（External Reply），严格排除本群普通回复。"""
+    if message is None:
+        return {}
+    reply_header = getattr(message, "reply_to", None)
+    if reply_header is None:
+        return {}
+
+    chat_id_str = str(current_chat_id or getattr(message, "chat_id", "") or "").strip()
+    reply_to_peer_id = getattr(reply_header, "reply_to_peer_id", None)
+    reply_peer_id_str = _extract_peer_id_from_tl(reply_to_peer_id)
+    reply_from = getattr(reply_header, "reply_from", None)
+    reply_media = getattr(reply_header, "reply_media", None)
+    reply_to_chat = getattr(message, "reply_to_chat", None)
+    reply_to_sender = getattr(message, "reply_to_sender", None)
+    reply_to_chat_id = _extract_peer_id_from_tl(reply_to_chat)
+
+    same_chat_peer = bool(reply_peer_id_str and chat_id_str and _same_peer_id(reply_peer_id_str, chat_id_str))
+    same_chat_obj = bool(reply_to_chat_id and chat_id_str and _same_peer_id(reply_to_chat_id, chat_id_str))
+    has_external_peer = bool(reply_peer_id_str and not same_chat_peer)
+    has_external_chat = bool(reply_to_chat is not None and not same_chat_obj)
+    is_external = (
+        has_external_peer
+        or has_external_chat
+        or reply_from is not None
+        or reply_media is not None
+        or reply_to_sender is not None
+    )
+    if not is_external:
+        return {}
+
+    info: dict[str, Any] = {"external_reply": True}
+    reply_msg_id = int(getattr(reply_header, "reply_to_msg_id", 0) or 0)
+    if reply_msg_id > 0:
+        info["external_reply_msg_id"] = reply_msg_id
+    peer_id_for_audit = (
+        reply_peer_id_str
+        or _extract_peer_id_from_tl(getattr(reply_from, "from_id", None))
+        or (reply_to_chat_id if not same_chat_obj else "")
+    )
+    if peer_id_for_audit:
+        info["external_reply_peer_id"] = peer_id_for_audit
+
+    from_parts: list[str] = []
+
+    def _add_from(label: str) -> None:
+        cleaned = str(label or "").strip()
+        if not cleaned or _looks_like_int(cleaned) or cleaned in from_parts:
+            return
+        from_parts.append(cleaned)
+
+    if reply_from is not None:
+        _add_from(str(getattr(reply_from, "from_name", "") or ""))
+        _add_from(str(getattr(reply_from, "post_author", "") or ""))
+    _add_from(_extract_readable_entity_label(reply_to_chat))
+    _add_from(_extract_readable_entity_label(reply_to_sender))
+    if from_parts:
+        info["external_reply_from"] = " / ".join(from_parts)[:200]
+
+    quote_text = str(getattr(reply_header, "quote_text", "") or "").strip()
+    if quote_text:
+        info["external_reply_text"] = quote_text[:2000]
+
+    ext_links: list[str] = []
+    seen_links: set[str] = set()
+
+    def _add_link(item: str) -> None:
+        cleaned = str(item or "").strip().rstrip(".,;:!?)]}，。；：！？】）")
+        if not cleaned or cleaned in seen_links:
+            return
+        seen_links.add(cleaned)
+        ext_links.append(cleaned)
+
+    for match in _URL_RE.findall(quote_text):
+        _add_link(match)
+    for match in _MENTION_RE.findall(quote_text):
+        _add_link(match)
+    for ent in getattr(reply_header, "quote_entities", None) or []:
+        ent_url = getattr(ent, "url", None)
+        if ent_url:
+            _add_link(str(ent_url))
+    for ent_obj in (reply_to_chat, reply_to_sender):
+        uname = str(getattr(ent_obj, "username", "") or "").strip().lstrip("@")
+        if uname:
+            _add_link(f"@{uname}")
+
+    if reply_media is not None:
+        rm_type = _detect_raw_media_type(reply_media)
+        if rm_type:
+            info["external_reply_media_type"] = rm_type
+        wp = _extract_webpage_info(reply_media)
+        if wp.get("url"):
+            _add_link(wp["url"])
+        if wp.get("title"):
+            info["external_reply_webpage_title"] = wp["title"]
+        if wp.get("description"):
+            info["external_reply_webpage_description"] = wp["description"]
+        if wp.get("site_name"):
+            info["external_reply_webpage_site_name"] = wp["site_name"]
+        rm_extra = _extract_sticker_and_contact_meta(reply_media)
+        if rm_extra:
+            info["_reply_media_meta"] = rm_extra
+
+    if ext_links:
+        info["external_reply_links"] = ext_links[:30]
+    return info
+
+
+def _compose_external_reply_text(raw_meta: dict[str, Any] | None) -> str:
+    if not isinstance(raw_meta, dict) or not raw_meta.get("external_reply"):
+        return ""
+    parts: list[str] = []
+    for key in (
+        "external_reply_from",
+        "external_reply_text",
+        "external_reply_webpage_title",
+        "external_reply_webpage_description",
+    ):
+        val = str(raw_meta.get(key) or "").strip()
+        if not val or _looks_like_int(val):
+            continue
+        if any(val in existing for existing in parts):
+            continue
+        parts.append(val)
+    return "\n".join(parts)
+
+
+def _compose_moderation_eval_text(text: str, raw_meta: dict[str, Any] | None) -> str:
+    parts: list[str] = []
+    body = str(text or "").strip()
+    if body:
+        parts.append(body)
+    if isinstance(raw_meta, dict):
+        for key in ("webpage_title", "webpage_description"):
+            val = str(raw_meta.get(key) or "").strip()
+            if val and not any(val in existing for existing in parts):
+                parts.append(val)
+        ext_text = _compose_external_reply_text(raw_meta)
+        if ext_text and not any(ext_text in existing for existing in parts):
+            parts.append(ext_text)
+    return "\n".join(parts)
+
+
+def _format_trigger_preview(text: str, raw_meta: dict[str, Any] | None) -> str:
+    body = str(text or "").strip()
+    if not isinstance(raw_meta, dict) or not raw_meta.get("external_reply"):
+        return body
+    ext_from = str(raw_meta.get("external_reply_from") or "").strip()
+    ext_body = str(raw_meta.get("external_reply_text") or "").strip()
+    if not ext_body:
+        wp_parts = [
+            str(raw_meta.get("external_reply_webpage_title") or "").strip(),
+            str(raw_meta.get("external_reply_webpage_description") or "").strip(),
+        ]
+        ext_body = " - ".join(p for p in wp_parts if p)
+    if not ext_body and raw_meta.get("external_reply_media_type"):
+        ext_body = f"[{raw_meta['external_reply_media_type']}]"
+    label = f"外部引用 · {ext_from}" if ext_from else "外部引用"
+    ext_line = f"[{label}] {ext_body}" if ext_body else f"[{label}]"
+    if body:
+        return f"{body}\n{ext_line}"[:2000]
+    return ext_line[:2000]
+
+
+def _extract_training_texts_from_row(row: dict[str, Any]) -> list[str]:
+    """选择可用于广告指纹和本地模型训练的干净文本，避免外部引用广告的掩护正文污染模型。"""
+    meta = row.get("raw_meta") if isinstance(row.get("raw_meta"), dict) else {}
+    if meta.get("exclude_text_from_training"):
+        return []
+    body_text = str(row.get("text") or "").strip()
+    if meta.get("external_reply"):
+        candidates: list[str] = []
+
+        def _push(val: str) -> None:
+            cleaned = str(val or "").strip()
+            if cleaned and cleaned not in candidates:
+                candidates.append(cleaned)
+
+        _push(str(meta.get("external_reply_text") or ""))
+        _push(_compose_external_reply_text(meta))
+        # 仅当掩护正文自身也具有明显广告特征时才并入训练，绝不将“牛啊”“不错”等正常短语训为垃圾样本
+        if body_text and evaluate_local_rules(body_text)["score"] >= 0.45:
+            _push(body_text)
+        return candidates
+    return [body_text] if body_text else []
+
+
+def _extract_links_and_meta(
+    message: Any,
+    text: str,
+    *,
+    chat_id: Any = "",
+    external_reply_override: dict[str, Any] | None = None,
+) -> tuple[list[str], dict[str, Any]]:
     links: list[str] = []
     seen: set[str] = set()
 
@@ -294,15 +601,9 @@ def _extract_links_and_meta(message: Any, text: str) -> tuple[list[str], dict[st
                     button_urls.append(str(btn_url))
                     _add(str(btn_url))
 
-    webpage = getattr(message, "web_preview", None)
-    if webpage is None:
-        media = getattr(message, "media", None)
-        webpage = getattr(media, "webpage", None)
-    webpage_url = str(getattr(webpage, "url", "") or "").strip()
-    webpage_title = str(getattr(webpage, "title", "") or "").strip()[:160]
-    webpage_site = str(getattr(webpage, "site_name", "") or "").strip()[:80]
-    if webpage_url:
-        _add(webpage_url)
+    wp_info = _extract_webpage_info(message)
+    if wp_info.get("url"):
+        _add(wp_info["url"])
 
     meta: dict[str, Any] = {
         "text_length": len(text or ""),
@@ -311,61 +612,34 @@ def _extract_links_and_meta(message: Any, text: str) -> tuple[list[str], dict[st
     }
     if button_urls:
         meta["button_urls"] = button_urls[:20]
-    if webpage_title:
-        meta["webpage_title"] = webpage_title
-    if webpage_site:
-        meta["webpage_site_name"] = webpage_site
+    if wp_info.get("title"):
+        meta["webpage_title"] = wp_info["title"]
+    if wp_info.get("description"):
+        meta["webpage_description"] = wp_info["description"]
+    if wp_info.get("site_name"):
+        meta["webpage_site_name"] = wp_info["site_name"]
     via_bot_id = getattr(message, "via_bot_id", None)
     if via_bot_id is not None:
         meta["via_bot_id"] = str(via_bot_id)
 
-    # 补充采集贴纸包与贴纸文档 ID（供后续贴纸广告指纹识别）
-    sticker_doc = getattr(message, "sticker", None)
-    if sticker_doc is None and message is not None:
-        media_obj = getattr(message, "media", None)
-        doc_obj = getattr(media_obj, "document", None)
-        if doc_obj is not None:
-            attrs = getattr(doc_obj, "attributes", None) or []
-            if any("sticker" in type(attr).__name__.lower() for attr in attrs):
-                sticker_doc = doc_obj
-    if sticker_doc is not None:
-        doc_id = getattr(sticker_doc, "id", None)
-        if doc_id is not None:
-            meta["sticker_document_id"] = str(doc_id)
-        for attr in getattr(sticker_doc, "attributes", None) or []:
-            alt = str(getattr(attr, "alt", "") or "").strip()
-            if alt and "sticker_emoji" not in meta:
-                meta["sticker_emoji"] = alt[:32]
-            sset = getattr(attr, "stickerset", None)
-            if sset is not None:
-                sset_id = getattr(sset, "id", None)
-                if sset_id is not None:
-                    meta["sticker_set_id"] = str(sset_id)
-                short_name = str(getattr(sset, "short_name", "") or "").strip()
-                if short_name:
-                    meta["sticker_set_short_name"] = short_name[:120]
+    meta.update(_extract_sticker_and_contact_meta(message))
 
-    # 补充采集名片/联系人广告特征
-    contact_obj = getattr(message, "contact", None)
-    if contact_obj is None and message is not None:
-        media_obj = getattr(message, "media", None)
-        if media_obj is not None and (
-            getattr(media_obj, "phone_number", None) is not None
-            or "contact" in type(media_obj).__name__.lower()
-        ):
-            contact_obj = media_obj
-    if contact_obj is not None:
-        c_phone = str(getattr(contact_obj, "phone_number", "") or "").strip()
-        c_first = str(getattr(contact_obj, "first_name", "") or "").strip()
-        c_last = str(getattr(contact_obj, "last_name", "") or "").strip()
-        c_name = " ".join(part for part in (c_first, c_last) if part).strip()
-        c_uid = getattr(contact_obj, "user_id", None)
-        if c_phone:
-            meta["contact_phone"] = c_phone[:40]
-        if c_name:
-            meta["contact_name"] = c_name[:120]
-        if c_uid is not None:
-            meta["contact_user_id"] = str(c_uid)
+    ext_info = (
+        dict(external_reply_override)
+        if external_reply_override is not None
+        else _extract_external_reply_info(message, current_chat_id=chat_id)
+    )
+    if ext_info.get("external_reply"):
+        rm_extra = ext_info.pop("_reply_media_meta", None)
+        for key, val in ext_info.items():
+            if not key.startswith("_"):
+                meta[key] = val
+        for lk in ext_info.get("external_reply_links") or []:
+            _add(str(lk))
+        if isinstance(rm_extra, dict):
+            for key, val in rm_extra.items():
+                if key not in meta:
+                    meta[key] = val
 
     return links[:50], meta
 
@@ -934,25 +1208,29 @@ class GroupModerationModule:
         seen_few_shot: set[str] = set()
 
         for row in confirmed:
-            text = str(row.get("text") or "").strip()
             meta = row.get("raw_meta") if isinstance(row.get("raw_meta"), dict) else {}
             s_doc_id = str(meta.get("sticker_document_id") or "").strip()
             if s_doc_id:
                 sticker_doc_ids.add(s_doc_id)
-            if not text:
-                continue
-            norm = normalize_spam_text(text)
-            if norm and norm not in excluded_norms:
-                if len(norm) >= 4 and _count_letters_or_cjk(norm) >= 3:
-                    exact_norms.add(norm)
-                tmpl = spam_text_template(norm)
-                if tmpl and "#" in tmpl and tmpl not in excluded_templates and len(tmpl) >= 5 and _count_letters_or_cjk(tmpl) >= 4:
-                    templates.add(tmpl)
-            if norm and norm not in seen_few_shot:
-                seen_few_shot.add(norm)
-                compact_line = " ".join(text.split())[:120]
-                if compact_line:
-                    few_shot_samples.append(compact_line)
+            for text in _extract_training_texts_from_row(row):
+                norm = normalize_spam_text(text)
+                if norm and norm not in excluded_norms:
+                    if len(norm) >= 4 and _count_letters_or_cjk(norm) >= 3:
+                        exact_norms.add(norm)
+                    tmpl = spam_text_template(norm)
+                    if (
+                        tmpl
+                        and "#" in tmpl
+                        and tmpl not in excluded_templates
+                        and len(tmpl) >= 5
+                        and _count_letters_or_cjk(tmpl) >= 4
+                    ):
+                        templates.add(tmpl)
+                if norm and norm not in seen_few_shot:
+                    seen_few_shot.add(norm)
+                    compact_line = " ".join(text.split())[:120]
+                    if compact_line:
+                        few_shot_samples.append(compact_line)
 
         self._fingerprint_cache = {
             "exact_norms": exact_norms,
@@ -983,6 +1261,111 @@ class GroupModerationModule:
         dq.append((now_ts, target_id))
         return len({uid for _, uid in dq if uid})
 
+    async def _enrich_external_reply_info(
+        self,
+        client: Any,
+        message: Any,
+        chat_id_str: str,
+    ) -> dict[str, Any]:
+        """对跨群外部引用尽力补全来源名称或原帖内容（带短超时保护，失败静默跳过）。"""
+        ext = _extract_external_reply_info(message, current_chat_id=chat_id_str)
+        if not ext or client is None:
+            return ext
+
+        reply_header = getattr(message, "reply_to", None)
+        ext_links = list(ext.get("external_reply_links") or [])
+        seen_links = set(ext_links)
+
+        def _append_link(raw_val: str) -> None:
+            cleaned = str(raw_val or "").strip().rstrip(".,;:!?)]}，。；：！？】）")
+            if cleaned and cleaned not in seen_links:
+                seen_links.add(cleaned)
+                ext_links.append(cleaned)
+
+        # 1) 若缺少可读来源名，尝试解析外部 peer 实体标题/用户名
+        if not ext.get("external_reply_from") and reply_header is not None and hasattr(client, "get_entity"):
+            peer_candidate = getattr(reply_header, "reply_to_peer_id", None) or getattr(
+                getattr(reply_header, "reply_from", None),
+                "from_id",
+                None,
+            )
+            if peer_candidate is not None:
+                try:
+                    entity = await asyncio.wait_for(client.get_entity(peer_candidate), timeout=1.5)
+                except Exception:
+                    entity = None
+                if entity is not None:
+                    label = _extract_readable_entity_label(entity)
+                    if label:
+                        ext["external_reply_from"] = label[:200]
+                    uname = str(getattr(entity, "username", "") or "").strip().lstrip("@")
+                    if uname:
+                        _append_link(f"@{uname}")
+
+        # 2) 若外部引用未内联 quote_text 且无网页卡片文案，尝试拉取公开外部原消息
+        if (
+            not ext.get("external_reply_text")
+            and not ext.get("external_reply_webpage_title")
+            and not ext.get("external_reply_webpage_description")
+            and ext.get("external_reply_msg_id")
+            and hasattr(client, "get_messages")
+        ):
+            target_peer = getattr(message, "reply_to_chat", None) or (
+                getattr(reply_header, "reply_to_peer_id", None) if reply_header is not None else None
+            )
+            if target_peer is not None:
+                try:
+                    fetched = await asyncio.wait_for(
+                        client.get_messages(target_peer, ids=int(ext["external_reply_msg_id"])),
+                        timeout=2.0,
+                    )
+                except Exception:
+                    fetched = None
+                if isinstance(fetched, (list, tuple)):
+                    fetched = next((item for item in fetched if item is not None), None)
+                if fetched is not None:
+                    fetched_text = message_text(fetched)
+                    if fetched_text:
+                        ext["external_reply_text"] = fetched_text[:2000]
+                    fetched_links, fetched_meta = _extract_links_and_meta(
+                        fetched,
+                        fetched_text,
+                        chat_id="",
+                        external_reply_override={},
+                    )
+                    for lk in fetched_links:
+                        _append_link(lk)
+                    if fetched_meta.get("webpage_title") and not ext.get("external_reply_webpage_title"):
+                        ext["external_reply_webpage_title"] = fetched_meta["webpage_title"]
+                    if fetched_meta.get("webpage_description") and not ext.get("external_reply_webpage_description"):
+                        ext["external_reply_webpage_description"] = fetched_meta["webpage_description"]
+                    if fetched_meta.get("webpage_site_name") and not ext.get("external_reply_webpage_site_name"):
+                        ext["external_reply_webpage_site_name"] = fetched_meta["webpage_site_name"]
+                    rm_meta = dict(ext.get("_reply_media_meta") or {})
+                    for key in (
+                        "sticker_document_id",
+                        "sticker_emoji",
+                        "sticker_set_id",
+                        "sticker_set_short_name",
+                        "contact_phone",
+                        "contact_name",
+                        "contact_user_id",
+                    ):
+                        if key in fetched_meta and key not in rm_meta:
+                            rm_meta[key] = fetched_meta[key]
+                    if rm_meta:
+                        ext["_reply_media_meta"] = rm_meta
+                    if not ext.get("external_reply_from"):
+                        for ent_obj in (getattr(fetched, "chat", None), getattr(fetched, "sender", None)):
+                            label = _extract_readable_entity_label(ent_obj)
+                            if label:
+                                ext["external_reply_from"] = label[:200]
+                                break
+
+        if ext_links:
+            ext["external_reply_links"] = ext_links[:30]
+        return ext
+
     def _build_single_message_record(
         self,
         msg_obj: Any,
@@ -991,11 +1374,17 @@ class GroupModerationModule:
         chat_title: str,
         target_info: dict[str, Any],
         source: str,
+        external_reply: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         text = message_text(msg_obj)
         media_type, has_media = _detect_media_type(msg_obj)
         is_forward, forward_from = _extract_forward_info(msg_obj)
-        links, raw_meta = _extract_links_and_meta(msg_obj, text)
+        links, raw_meta = _extract_links_and_meta(
+            msg_obj,
+            text,
+            chat_id=chat_id,
+            external_reply_override=external_reply,
+        )
         raw_meta["source"] = source
         raw_meta["target_is_bot"] = bool(target_info.get("target_is_bot"))
         raw_meta["target_is_scam"] = bool(target_info.get("target_is_scam"))
@@ -1147,7 +1536,11 @@ class GroupModerationModule:
             limit=2500,
         )
         # 本群真实封禁给 3 倍权重、本群正常聊天给 2 倍权重，确保始终贴合本群语境
-        weighted_own_spam = [{**item, "weight": 3} for item in confirmed]
+        # 对外部引用广告优先使用外部引用主体训练，避免“牛啊”等掩护正文污染模型
+        weighted_own_spam: list[dict[str, Any]] = []
+        for item in confirmed:
+            for train_text in _extract_training_texts_from_row(item):
+                weighted_own_spam.append({**item, "text": train_text, "weight": 3})
         weighted_own_ham = [{**item, "weight": 2} for item in own_ham]
         ext_spam, ext_ham = load_external_corpus_jsonl(self._resolve_external_corpus_path())
         meta = self.local_model.train(
@@ -1292,40 +1685,54 @@ class GroupModerationModule:
                     "ml_contribution": 0.0,
                     "ml_matched_features": [],
                 }
-            if norm and norm in cache["exact_norms"]:
-                return {
-                    "is_spam": True,
-                    "score": 0.99,
-                    "high_confidence": True,
-                    "detector": "fingerprint",
-                    "category": "已知广告文案",
-                    "reason": "命中已封禁广告文案指纹",
-                    "reasons": ["命中已封禁广告文案指纹"],
-                    "normalized_text": norm,
-                    "burst_accounts": burst_accounts,
-                    "fingerprint_hit": True,
-                    "rule_score": rule_res["score"] if self.config.enable_local_rules else 0.0,
-                    "ml_prob": 0.0,
-                    "ml_contribution": 0.0,
-                    "ml_matched_features": [],
-                }
-            if tmpl and "#" in tmpl and tmpl in cache["templates"]:
-                return {
-                    "is_spam": True,
-                    "score": 0.98,
-                    "high_confidence": True,
-                    "detector": "fingerprint",
-                    "category": "已知广告模板",
-                    "reason": "命中已封禁广告数字变体模板",
-                    "reasons": ["命中已封禁广告数字变体模板"],
-                    "normalized_text": norm,
-                    "burst_accounts": burst_accounts,
-                    "fingerprint_hit": True,
-                    "rule_score": rule_res["score"] if self.config.enable_local_rules else 0.0,
-                    "ml_prob": 0.0,
-                    "ml_contribution": 0.0,
-                    "ml_matched_features": [],
-                }
+            fp_candidates: list[tuple[str, str]] = []
+            if norm:
+                fp_candidates.append((norm, tmpl))
+            if raw_meta.get("external_reply"):
+                for ext_raw in (
+                    str(raw_meta.get("external_reply_text") or "").strip(),
+                    _compose_external_reply_text(raw_meta),
+                ):
+                    ext_norm = normalize_spam_text(ext_raw)
+                    if ext_norm and all(ext_norm != existing[0] for existing in fp_candidates):
+                        fp_candidates.append((ext_norm, spam_text_template(ext_norm)))
+
+            for cand_norm, _ in fp_candidates:
+                if cand_norm in cache["exact_norms"]:
+                    return {
+                        "is_spam": True,
+                        "score": 0.99,
+                        "high_confidence": True,
+                        "detector": "fingerprint",
+                        "category": "已知广告文案",
+                        "reason": "命中已封禁广告文案指纹",
+                        "reasons": ["命中已封禁广告文案指纹"],
+                        "normalized_text": cand_norm,
+                        "burst_accounts": burst_accounts,
+                        "fingerprint_hit": True,
+                        "rule_score": rule_res["score"] if self.config.enable_local_rules else 0.0,
+                        "ml_prob": 0.0,
+                        "ml_contribution": 0.0,
+                        "ml_matched_features": [],
+                    }
+            for cand_norm, cand_tmpl in fp_candidates:
+                if cand_tmpl and "#" in cand_tmpl and cand_tmpl in cache["templates"]:
+                    return {
+                        "is_spam": True,
+                        "score": 0.98,
+                        "high_confidence": True,
+                        "detector": "fingerprint",
+                        "category": "已知广告模板",
+                        "reason": "命中已封禁广告数字变体模板",
+                        "reasons": ["命中已封禁广告数字变体模板"],
+                        "normalized_text": cand_norm,
+                        "burst_accounts": burst_accounts,
+                        "fingerprint_hit": True,
+                        "rule_score": rule_res["score"] if self.config.enable_local_rules else 0.0,
+                        "ml_prob": 0.0,
+                        "ml_contribution": 0.0,
+                        "ml_matched_features": [],
+                    }
 
         # 第二层：纯本地反混淆特征与黑灰产意图规则打分
         if self.config.enable_local_rules:
@@ -1365,7 +1772,15 @@ class GroupModerationModule:
                 burst_boost = 0.58
                 reasons.append(f"多号密集同文案刷屏({burst_accounts}个账号)")
 
-        total_score = round(min(1.0, rule_score + ml_contribution + burst_boost), 4)
+        # 跨群外部引用轻度加权：仅当已命中实质广告规则或本地模型风险时加分，避免误杀正常跨群引用
+        external_reply_boost = 0.0
+        if raw_meta.get("external_reply") and (rule_score >= 0.25 or ml_prob >= 0.65 or ml_contribution >= 0.15):
+            external_reply_boost = 0.18
+            reasons.append("跨群外部引用夹带广告内容")
+            if category == "广告推广":
+                category = "外部引用广告"
+
+        total_score = round(min(1.0, rule_score + ml_contribution + burst_boost + external_reply_boost), 4)
         warn_th = float(self.config.warn_score_threshold)
         direct_th = float(self.config.direct_ban_score_threshold)
         is_spam = total_score >= warn_th
@@ -1731,9 +2146,13 @@ class GroupModerationModule:
         history_count: int,
     ) -> dict[str, Any] | None:
         """纯本地三层识别（指纹快筛 + 反混淆意图规则 + 本地自学习模型 + 多号复读），零外部 AI 调用。"""
-        norm = normalize_spam_text(text)
-        tmpl = spam_text_template(norm)
-        burst_key = tmpl if (tmpl and "#" in tmpl) else norm
+        eval_text = _compose_moderation_eval_text(text, raw_meta)
+        ext_text = _compose_external_reply_text(raw_meta)
+        norm = normalize_spam_text(eval_text)
+        burst_source = ext_text if (raw_meta.get("external_reply") and ext_text) else eval_text
+        burst_norm = normalize_spam_text(burst_source)
+        burst_tmpl = spam_text_template(burst_norm)
+        burst_key = burst_tmpl if (burst_tmpl and "#" in burst_tmpl) else burst_norm
         burst_accounts = self._record_and_count_burst(
             chat_id_str,
             burst_key,
@@ -1742,13 +2161,14 @@ class GroupModerationModule:
         )
         has_contact_info = bool(raw_meta.get("contact_phone") or raw_meta.get("contact_name"))
         has_sticker_id = bool(raw_meta.get("sticker_document_id"))
-        if not text and not has_contact_info and not has_sticker_id:
+        has_external_signal = bool(raw_meta.get("external_reply") and (ext_text or links or has_contact_info or has_sticker_id))
+        if not eval_text and not has_contact_info and not has_sticker_id:
             return None
-        if not has_contact_info and not has_sticker_id and not links and len(norm) <= 2:
+        if not has_contact_info and not has_sticker_id and not links and not has_external_signal and len(norm) <= 2:
             return None
 
         evaluated = self._evaluate_local_spam_pipeline(
-            text=text,
+            text=eval_text,
             sender_name=str(target_info.get("target_name") or ""),
             links=links,
             raw_meta=raw_meta,
@@ -1800,8 +2220,9 @@ class GroupModerationModule:
 
         text = message_text(message)
         media_type, has_media = _detect_media_type(message)
+        has_external_reply_hint = bool(_extract_external_reply_info(message, current_chat_id=chat_id))
         # 跳过纯入群/改群名等空系统服务消息
-        if not text and not has_media:
+        if not text and not has_media and not has_external_reply_hint:
             return HandlerResult.ignored(self.card.id)
 
         chat_id_str = str(chat_id or "")
@@ -1845,7 +2266,18 @@ class GroupModerationModule:
 
         chat_title = str(getattr(chat, "title", "") or getattr(chat, "username", "") or chat_id_str).strip()
         chat_username = str(getattr(chat, "username", "") or "").strip().lstrip("@")
-        links, raw_meta = _extract_links_and_meta(message, text)
+        external_reply_info = (
+            await self._enrich_external_reply_info(client, message, chat_id_str)
+            if has_external_reply_hint
+            else {}
+        )
+        links, raw_meta = _extract_links_and_meta(
+            message,
+            text,
+            chat_id=chat_id_str,
+            external_reply_override=external_reply_info,
+        )
+        trigger_preview = _format_trigger_preview(text, raw_meta)
 
         target_lock = self._get_target_lock(chat_id_str, target_info["target_id"])
         async with target_lock:
@@ -1879,6 +2311,7 @@ class GroupModerationModule:
                 chat_title=chat_title,
                 target_info=target_info,
                 source="auto_trigger",
+                external_reply=external_reply_info,
             )
 
             # 1) 观察模式：只记录判定结果与原消息，绝不删消息、不发警告、不封禁
@@ -1909,7 +2342,7 @@ class GroupModerationModule:
                         "target_is_scam": target_info["target_is_scam"],
                         "target_is_fake": target_info["target_is_fake"],
                         "trigger_message_id": msg_id,
-                        "trigger_text": text,
+                        "trigger_text": trigger_preview,
                         "reason": verdict["reason"],
                         "detail": detail_text,
                         "confidence": verdict["confidence"],
@@ -1951,6 +2384,7 @@ class GroupModerationModule:
                     warn_limit=warn_limit,
                     warn_window_days=warn_window_days,
                     is_direct_ban=should_direct_ban,
+                    trigger_external_reply=external_reply_info,
                 )
 
             # 3) 删除消息 + 发送警告（warn_only 模式，或 enforce 模式下尚未满警告上限）
@@ -1988,7 +2422,10 @@ class GroupModerationModule:
         mode: str,
     ) -> HandlerResult:
         msg_id = int(getattr(trigger_message, "id", 0) or 0)
-        text = message_text(trigger_message)
+        text = _format_trigger_preview(
+            message_text(trigger_message),
+            trigger_record.get("raw_meta") if isinstance(trigger_record, dict) else None,
+        )
         deleted = False
         delete_err = ""
         if msg_id > 0 and hasattr(client, "delete_messages"):
@@ -2145,9 +2582,10 @@ class GroupModerationModule:
         warn_limit: int,
         warn_window_days: int,
         is_direct_ban: bool,
+        trigger_external_reply: dict[str, Any] | None = None,
     ) -> HandlerResult:
         trigger_msg_id = int(getattr(trigger_message, "id", 0) or 0)
-        trigger_text = message_text(trigger_message)
+        trigger_raw_text = message_text(trigger_message)
         target_peer = target_info.get("entity") or target_info.get("peer") or (
             int(target_info["target_id"]) if _looks_like_int(target_info["target_id"]) else target_info["target_id"]
         )
@@ -2166,6 +2604,12 @@ class GroupModerationModule:
             chat_title,
             target_info,
             trigger_message,
+            trigger_external_reply=trigger_external_reply,
+        )
+        trigger_cap = next((item for item in captured_messages if item.get("is_trigger")), None)
+        trigger_text = _format_trigger_preview(
+            trigger_raw_text,
+            trigger_cap.get("raw_meta") if isinstance(trigger_cap, dict) else trigger_external_reply,
         )
         captured_msg_ids = [
             int(item["message_id"]) for item in captured_messages if int(item.get("message_id") or 0) > 0
@@ -2526,6 +2970,8 @@ class GroupModerationModule:
         chat_title: str,
         target_info: dict[str, Any],
         replied: Any | None,
+        *,
+        trigger_external_reply: dict[str, Any] | None = None,
     ) -> tuple[list[dict[str, Any]], list[int]]:
         """在删消息前尽量抓全目标账号在本群的发言，供审计复查与未来自动禁言训练使用。"""
         captured_at = _now_str()
@@ -2537,11 +2983,22 @@ class GroupModerationModule:
         if replied_msg_id > 0:
             album_ids.add(replied_msg_id)
 
-        def _build_record(msg_obj: Any, *, is_trigger: bool, source: str) -> dict[str, Any]:
+        def _build_record(
+            msg_obj: Any,
+            *,
+            is_trigger: bool,
+            source: str,
+            external_reply: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
             text = message_text(msg_obj)
             media_type, has_media = _detect_media_type(msg_obj)
             is_forward, forward_from = _extract_forward_info(msg_obj)
-            links, raw_meta = _extract_links_and_meta(msg_obj, text)
+            links, raw_meta = _extract_links_and_meta(
+                msg_obj,
+                text,
+                chat_id=chat_id,
+                external_reply_override=external_reply,
+            )
             raw_meta["source"] = source
             raw_meta["target_is_bot"] = bool(target_info.get("target_is_bot"))
             raw_meta["target_is_scam"] = bool(target_info.get("target_is_scam"))
@@ -2589,9 +3046,23 @@ class GroupModerationModule:
                 existing["is_trigger"] = True
             if not existing.get("text") and rec.get("text"):
                 existing["text"] = rec["text"]
+            existing_meta = existing.get("raw_meta")
+            rec_meta = rec.get("raw_meta")
+            if isinstance(existing_meta, dict) and isinstance(rec_meta, dict):
+                if rec_meta.get("external_reply") and not existing_meta.get("external_reply"):
+                    for k, v in rec_meta.items():
+                        if k != "source" and k not in existing_meta:
+                            existing_meta[k] = v
+                    if rec.get("extracted_links") and not existing.get("extracted_links"):
+                        existing["extracted_links"] = list(rec["extracted_links"])
 
         if replied is not None:
-            _merge(_build_record(replied, is_trigger=True, source="trigger"))
+            replied_ext = (
+                trigger_external_reply
+                if trigger_external_reply is not None
+                else await self._enrich_external_reply_info(client, replied, chat_id)
+            )
+            _merge(_build_record(replied, is_trigger=True, source="trigger", external_reply=replied_ext))
 
         limit = max(1, int(self.config.capture_history_limit))
         if hasattr(client, "iter_messages"):
@@ -2602,11 +3073,18 @@ class GroupModerationModule:
             async def _fetch_live() -> None:
                 async for msg in client.iter_messages(chat_peer, from_user=target_lookup, limit=limit):
                     msg_id = int(getattr(msg, "id", 0) or 0)
+                    is_trig = replied_msg_id > 0 and msg_id == replied_msg_id
+                    msg_ext: dict[str, Any] | None = None
+                    if is_trig and trigger_external_reply is not None:
+                        msg_ext = trigger_external_reply
+                    elif _extract_external_reply_info(msg, current_chat_id=chat_id):
+                        msg_ext = await self._enrich_external_reply_info(client, msg, chat_id)
                     _merge(
                         _build_record(
                             msg,
-                            is_trigger=(replied_msg_id > 0 and msg_id == replied_msg_id),
+                            is_trigger=is_trig,
                             source="telegram_history",
+                            external_reply=msg_ext,
                         )
                     )
 
@@ -3255,8 +3733,15 @@ class GroupModerationModule:
         trigger_msg_id = replied_msg_id if replied is not None else (
             captured_msg_ids[0] if captured_msg_ids else 0
         )
-        trigger_text = message_text(replied) if replied is not None else (
-            str(captured_messages[0].get("text") or "") if captured_messages else ""
+        trigger_cap = next((item for item in captured_messages if item.get("is_trigger")), None)
+        if trigger_cap is None and captured_messages:
+            trigger_cap = captured_messages[0]
+        base_trigger_text = message_text(replied) if replied is not None else (
+            str(trigger_cap.get("text") or "") if isinstance(trigger_cap, dict) else ""
+        )
+        trigger_text = _format_trigger_preview(
+            base_trigger_text,
+            trigger_cap.get("raw_meta") if isinstance(trigger_cap, dict) else None,
         )
 
         reported_spam = False

@@ -55,6 +55,10 @@ class FakeMessage:
         grouped_id: int | None = None,
         sticker: Any = None,
         contact: Any = None,
+        reply_to: Any = None,
+        reply_to_chat: Any = None,
+        reply_to_sender: Any = None,
+        web_preview: Any = None,
     ) -> None:
         self.id = msg_id
         self.chat_id = chat_id
@@ -66,7 +70,11 @@ class FakeMessage:
         self.sender = sender
         self.from_id = from_id
         self._reply = reply_message
-        self.is_reply = reply_message is not None
+        self.is_reply = reply_message is not None or reply_to is not None
+        self.reply_to = reply_to
+        self.reply_to_chat = reply_to_chat
+        self.reply_to_sender = reply_to_sender
+        self.web_preview = web_preview
         self.chat = chat
         self.date = date or datetime(2026, 12, 8, 10, 0, 0, tzinfo=timezone.utc)
         self.entities = entities or []
@@ -1686,3 +1694,316 @@ def test_auto_ban_failure_deletes_trigger_message_and_humanizes_entity_error(
         assert "已兜底删除" not in act2["detail"]
     finally:
         mod2.store.close()
+
+
+def test_external_reply_ad_detected_while_normal_and_ingroup_replies_pass(tmp_path: Path) -> None:
+    chat_id = -1009876543220
+    chat = SimpleNamespace(id=9876543220, title="交流群", username="chat_demo", megagroup=True)
+    mod = _make_module(tmp_path, allowed_groups=[str(chat_id)], auto_moderation_mode="enforce")
+    try:
+        client = FakeTelegramClient()
+
+        # 1) 广告号发 2 字掩护词“牛啊”，实际通过跨群外部引用夹带广告正文与链接 -> 直接封禁
+        spammer = SimpleNamespace(id=8811223301, first_name="demo_spammer", username="")
+        ext_ad_header = SimpleNamespace(
+            reply_to_msg_id=130666,
+            reply_to_peer_id=SimpleNamespace(channel_id=555555),
+            reply_from=SimpleNamespace(from_name="靠谱渠道", from_id=None, post_author=""),
+            reply_media=None,
+            quote=True,
+            quote_text="微信代收日赚8000，靠谱私聊",
+            quote_entities=[SimpleNamespace(url="https://t.me/ad_team_demo")],
+        )
+        ad_msg = FakeMessage(
+            msg_id=308782,
+            chat_id=chat_id,
+            text="牛啊",
+            sender_id=spammer.id,
+            sender=spammer,
+            chat=chat,
+            reply_to=ext_ad_header,
+        )
+        res_ad = asyncio.run(mod.handle_message(FakeEvent(ad_msg, client, chat=chat)))
+        assert res_ad.status == "handled"
+        latest = mod.store.latest_action()
+        assert latest is not None
+        assert latest["action"] == "auto_ban"
+        assert "[外部引用 · 靠谱渠道]" in latest["trigger_text"]
+        assert "微信代收日赚8000" in latest["trigger_text"]
+        msgs = mod.store.get_action_messages(latest["id"])
+        assert msgs and msgs[0]["text"] == "牛啊"
+        assert msgs[0]["raw_meta"]["external_reply"] is True
+        assert msgs[0]["raw_meta"]["external_reply_text"] == "微信代收日赚8000，靠谱私聊"
+        assert "https://t.me/ad_team_demo" in msgs[0]["extracted_links"]
+
+        # 2) 同一外部来源 ID 换完全正常的非广告引用内容 -> 不按来源 ID 拦截，安全放行
+        normal_user1 = SimpleNamespace(id=770001, first_name="普通群友A", username="")
+        same_peer_normal = SimpleNamespace(
+            reply_to_msg_id=130667,
+            reply_to_peer_id=SimpleNamespace(channel_id=555555),
+            reply_from=SimpleNamespace(from_name="技术日报", from_id=None, post_author=""),
+            reply_media=None,
+            quote=True,
+            quote_text="Python 3.14 正式发布，带来性能提升 https://python.org",
+            quote_entities=[],
+        )
+        normal_ext_msg = FakeMessage(
+            msg_id=308783,
+            chat_id=chat_id,
+            text="牛啊",
+            sender_id=normal_user1.id,
+            sender=normal_user1,
+            chat=chat,
+            reply_to=same_peer_normal,
+        )
+        res_norm = asyncio.run(mod.handle_message(FakeEvent(normal_ext_msg, client, chat=chat)))
+        assert res_norm.status == "ignored"
+
+        # 3) 本群内普通回复/局部引用（reply_to_peer_id 为空或指向本群）吐槽广告 -> 绝不误杀
+        normal_user2 = SimpleNamespace(id=770002, first_name="普通群友B", username="")
+        ingroup_quote = SimpleNamespace(
+            reply_to_msg_id=308780,
+            reply_to_peer_id=SimpleNamespace(channel_id=9876543220),
+            reply_from=None,
+            reply_media=None,
+            quote=True,
+            quote_text="微信代收日赚8000，靠谱私聊",
+            quote_entities=[],
+        )
+        ingroup_msg = FakeMessage(
+            msg_id=308784,
+            chat_id=chat_id,
+            text="这是骗子大家别信",
+            sender_id=normal_user2.id,
+            sender=normal_user2,
+            chat=chat,
+            reply_to=ingroup_quote,
+        )
+        res_ingroup = asyncio.run(mod.handle_message(FakeEvent(ingroup_msg, client, chat=chat)))
+        assert res_ingroup.status == "ignored"
+    finally:
+        mod.store.close()
+
+
+def test_external_reply_ban_prevents_cover_text_pollution_and_trains_quote(tmp_path: Path) -> None:
+    chat_id = -1009876543221
+    chat = SimpleNamespace(id=9876543221, title="交流群", username="chat_demo", megagroup=True)
+    mod = _make_module(tmp_path, allowed_groups=[str(chat_id)], auto_moderation_mode="enforce")
+    try:
+        client = FakeTelegramClient()
+        spammer1 = SimpleNamespace(id=880001, first_name="广告号1", username="")
+        ad_msg = FakeMessage(
+            msg_id=400001,
+            chat_id=chat_id,
+            text="这个确实挺不错的",
+            sender_id=spammer1.id,
+            sender=spammer1,
+            chat=chat,
+            reply_to=SimpleNamespace(
+                reply_to_msg_id=99001,
+                reply_to_peer_id=SimpleNamespace(channel_id=777777),
+                reply_from=SimpleNamespace(from_name="渠道播报", from_id=None, post_author=""),
+                reply_media=None,
+                quote=True,
+                quote_text="独家内部福利通道日赚8500欢迎咨询",
+                quote_entities=[],
+            ),
+        )
+        cmd_msg = FakeMessage(
+            msg_id=400002,
+            chat_id=chat_id,
+            text="/kick",
+            out=True,
+            reply_message=ad_msg,
+            chat=chat,
+        )
+        kick_res = asyncio.run(mod.handle_message(FakeEvent(cmd_msg, client, chat=chat)))
+        assert kick_res.status == "handled"
+
+        # 确认指纹库学到的是外部引用文案与数字模板，而没有把掩护正文“这个确实挺不错的”写进指纹库
+        cache = mod._load_fingerprint_cache()
+        assert normalize_spam_text("这个确实挺不错的") not in cache["exact_norms"]
+        assert normalize_spam_text("独家内部福利通道日赚8500欢迎咨询") in cache["exact_norms"]
+        assert spam_text_template(normalize_spam_text("独家内部福利通道日赚8500欢迎咨询")) in cache["templates"]
+
+        # 普通新人发同样的掩护词“这个确实挺不错的”不会误封
+        normal_user = SimpleNamespace(id=880002, first_name="正常新人", username="")
+        normal_msg = FakeMessage(
+            msg_id=400003,
+            chat_id=chat_id,
+            text="这个确实挺不错的",
+            sender_id=normal_user.id,
+            sender=normal_user,
+            chat=chat,
+        )
+        res_normal = asyncio.run(mod.handle_message(FakeEvent(normal_msg, client, chat=chat)))
+        assert res_normal.status == "ignored"
+
+        # 另一个广告号换掩护词“666”并改数字为 9200 跨群引用同类广告 -> 直接命中第一层模板指纹直封
+        spammer2 = SimpleNamespace(id=880003, first_name="广告号2", username="")
+        variant_msg = FakeMessage(
+            msg_id=400004,
+            chat_id=chat_id,
+            text="666",
+            sender_id=spammer2.id,
+            sender=spammer2,
+            chat=chat,
+            reply_to=SimpleNamespace(
+                reply_to_msg_id=99002,
+                reply_to_peer_id=SimpleNamespace(channel_id=777778),
+                reply_from=SimpleNamespace(from_name="渠道播报2", from_id=None, post_author=""),
+                reply_media=None,
+                quote=True,
+                quote_text="独家内部福利通道日赚9200欢迎咨询",
+                quote_entities=[],
+            ),
+        )
+        res_variant = asyncio.run(mod.handle_message(FakeEvent(variant_msg, client, chat=chat)))
+        assert res_variant.status == "handled"
+        latest = mod.store.latest_action()
+        assert latest is not None and latest["action"] == "auto_ban"
+        assert latest["detector"] == "fingerprint"
+
+        # 验证历史样本标记 exclude_text_from_training=True 时不进入指纹库与训练样本
+        mod.store.record_action(
+            {
+                "created_at": "2026-12-15 12:54:38",
+                "action": "kick",
+                "status": "success",
+                "source": "command",
+                "chat_id": str(chat_id),
+                "chat_title": "交流群",
+                "target_id": "880099",
+                "target_name": "old_spammer",
+                "trigger_message_id": 400099,
+                "trigger_text": "历史测试掩护句",
+                "detector": "manual",
+            },
+            [
+                {
+                    "captured_at": "2026-12-15 12:54:38",
+                    "chat_id": str(chat_id),
+                    "chat_title": "交流群",
+                    "target_id": "880099",
+                    "target_kind": "user",
+                    "target_name": "old_spammer",
+                    "target_username": "",
+                    "message_id": 400099,
+                    "message_date": "2026-12-15 12:54:38",
+                    "is_trigger": True,
+                    "text": "历史测试掩护句",
+                    "media_type": "none",
+                    "has_media": False,
+                    "is_forward": False,
+                    "forward_from": "",
+                    "extracted_links": [],
+                    "reply_to_msg_id": 130666,
+                    "grouped_id": "",
+                    "raw_meta": {"exclude_text_from_training": True},
+                }
+            ],
+        )
+        mod._invalidate_fingerprint_cache()
+        cache2 = mod._load_fingerprint_cache()
+        assert normalize_spam_text("历史测试掩护句") not in cache2["exact_norms"]
+    finally:
+        mod.store.close()
+
+
+def test_external_reply_fallback_fetch_channel_name_and_webpage_description(tmp_path: Path) -> None:
+    chat_id = -1009876543222
+    chat = SimpleNamespace(id=9876543222, title="交流群", username="chat_demo", megagroup=True)
+    mod = _make_module(tmp_path, allowed_groups=[str(chat_id)], auto_moderation_mode="enforce")
+    try:
+        external_channel = SimpleNamespace(id=999888, title="外部广告频道", username="ext_ad_ch")
+        external_post = FakeMessage(
+            msg_id=130666,
+            chat_id=-100999888,
+            text="小额/洗米 一天83o0 稳定回U",
+            chat=external_channel,
+        )
+
+        class FetchableClient(FakeTelegramClient):
+            async def get_messages(self, peer: Any, ids: int = 0) -> Any:
+                if ids == 130666:
+                    return external_post
+                return None
+
+        client = FetchableClient(entities={})
+
+        # 1) 无内联 quote_text 的跨公开频道引用 -> 通过 get_messages 补拉原帖并自动封禁
+        spammer1 = SimpleNamespace(id=900001, first_name="新人1", username="")
+        msg1 = FakeMessage(
+            msg_id=500001,
+            chat_id=chat_id,
+            text="好",
+            sender_id=spammer1.id,
+            sender=spammer1,
+            chat=chat,
+            reply_to=SimpleNamespace(
+                reply_to_msg_id=130666,
+                reply_to_peer_id=SimpleNamespace(channel_id=999888),
+                reply_from=None,
+                reply_media=None,
+                quote=False,
+                quote_text="",
+                quote_entities=[],
+            ),
+            reply_to_chat=external_channel,
+        )
+        res1 = asyncio.run(mod.handle_message(FakeEvent(msg1, client, chat=chat)))
+        assert res1.status == "handled"
+        act1 = mod.store.latest_action()
+        assert act1 is not None and act1["action"] == "auto_ban"
+        assert "小额/洗米" in act1["trigger_text"]
+
+        # 2) 外部引用来源名本身为广告引导（“点我头像看简介”）+ 隐藏超链 -> 触发警告或封禁
+        spammer2 = SimpleNamespace(id=900002, first_name="新人2", username="")
+        msg2 = FakeMessage(
+            msg_id=500002,
+            chat_id=chat_id,
+            text="牛啊",
+            sender_id=spammer2.id,
+            sender=spammer2,
+            chat=chat,
+            reply_to=SimpleNamespace(
+                reply_to_msg_id=130668,
+                reply_to_peer_id=SimpleNamespace(channel_id=999889),
+                reply_from=SimpleNamespace(from_name="点我头像看简介", from_id=None, post_author=""),
+                reply_media=None,
+                quote=True,
+                quote_text="进来看详情",
+                quote_entities=[SimpleNamespace(url="https://t.me/some_promo_ch")],
+            ),
+        )
+        res2 = asyncio.run(mod.handle_message(FakeEvent(msg2, client, chat=chat)))
+        assert res2.status == "handled"
+        act2 = mod.store.latest_action()
+        assert act2 is not None and act2["action"] in {"auto_warn", "auto_ban"}
+
+        # 验证管理员将外部引用记录标为误判后，外部引用正文能进入误判排除表
+        fp_res = mod.mark_action_false_positive(act2["id"], reason="测试误判排除")
+        assert fp_res["ok"] is True
+        fp_list = mod.store.list_false_positive_texts()
+        assert "进来看详情" in fp_list
+
+        # 3) 普通消息自带网页预览卡片描述藏有硬广告 -> 触发拦截
+        spammer3 = SimpleNamespace(id=900003, first_name="新人3", username="")
+        msg3 = FakeMessage(
+            msg_id=500003,
+            chat_id=chat_id,
+            text="看看这个",
+            sender_id=spammer3.id,
+            sender=spammer3,
+            chat=chat,
+            web_preview=SimpleNamespace(
+                url="https://example.invalid/promo",
+                title="内部渠道",
+                description="微信代收日赚8000，跑分车队稳定日结",
+                site_name="PromoSite",
+            ),
+        )
+        res3 = asyncio.run(mod.handle_message(FakeEvent(msg3, client, chat=chat)))
+        assert res3.status == "handled"
+    finally:
+        mod.store.close()

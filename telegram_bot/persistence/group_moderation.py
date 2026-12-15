@@ -801,10 +801,10 @@ class GroupModerationStore:
         """拉取近期被管理员标记为误判的正常发言，用于指纹排除与 AI 反例纠偏。"""
         safe_limit = max(1, min(_to_int(limit, 30), 200))
         cleaned_chat = str(chat_id or "").strip()
-        where_parts = ["false_positive = 1", "trigger_text != ''"]
+        where_parts = ["a.false_positive = 1", "(a.trigger_text != '' OR m.raw_meta != '{}')"]
         params: list[Any] = []
         if cleaned_chat:
-            where_parts.append("chat_id = ?")
+            where_parts.append("a.chat_id = ?")
             params.append(cleaned_chat)
         where_sql = "WHERE " + " AND ".join(where_parts)
         with self._lock:
@@ -812,18 +812,34 @@ class GroupModerationStore:
                 return []
             with self._connection() as conn:
                 rows = conn.execute(
-                    f"SELECT trigger_text FROM moderation_actions {where_sql} ORDER BY id DESC LIMIT ?",
+                    f"""
+                    SELECT a.trigger_text, m.text AS msg_text, m.raw_meta AS msg_raw_meta
+                    FROM moderation_actions a
+                    LEFT JOIN banned_user_messages m
+                      ON m.action_id = a.id AND m.is_trigger = 1
+                    {where_sql}
+                    ORDER BY a.id DESC
+                    LIMIT ?
+                    """,
                     [*params, safe_limit * 2],
                 ).fetchall()
         seen: set[str] = set()
         texts: list[str] = []
-        for row in rows:
-            txt = str(row["trigger_text"] or "").strip()
+
+        def _append_candidate(raw_val: Any) -> bool:
+            txt = str(raw_val or "").strip()
             if not txt or txt in seen:
-                continue
+                return False
             seen.add(txt)
             texts.append(txt)
-            if len(texts) >= safe_limit:
+            return len(texts) >= safe_limit
+
+        for row in rows:
+            meta = _json_loads(row["msg_raw_meta"], {})
+            ext_txt = str(meta.get("external_reply_text") or "").strip() if isinstance(meta, dict) else ""
+            if ext_txt and _append_candidate(ext_txt):
+                break
+            if _append_candidate(row["trigger_text"]):
                 break
         return texts
 

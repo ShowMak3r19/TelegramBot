@@ -422,11 +422,16 @@ def evaluate_local_rules(
         reasons.append("黑产短广告")
         category = category or "灰产卖号"
 
-    # 6) 昵称/名片广告信号
+    # 6) 昵称/外部引用来源/名片广告信号
     if name_norm and _SENDER_NAME_SPAM_RE.search(name_norm):
         score += 0.45
         reasons.append("发送者昵称含广告引导")
         category = category or "广告引流"
+    ext_from_norm = normalize_spam_text(str(meta.get("external_reply_from") or ""))
+    if ext_from_norm and _SENDER_NAME_SPAM_RE.search(ext_from_norm):
+        score += 0.45
+        reasons.append("外部引用来源名称含广告引导")
+        category = category or "外部引用广告"
     if meta.get("contact_phone") or meta.get("contact_name"):
         contact_norm = normalize_spam_text(f"{meta.get('contact_name', '')} {meta.get('contact_phone', '')}")
         if _SENDER_NAME_SPAM_RE.search(contact_norm) or _MONEY_STRONG_RE.search(contact_norm) or _ADULT_STRONG_RE.search(contact_norm):
