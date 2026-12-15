@@ -1267,3 +1267,422 @@ def test_admin_test_message_endpoint_join_profile_only(tmp_path: Path) -> None:
     finally:
         app.admin.stop()
         module.store.close()
+
+
+def _install_fake_telethon_tl(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any]:
+    """在无 Telethon 依赖的本地单测环境中注入与 Telethon 1.46 同结构的 TL 类型与请求。"""
+    import telegram_bot.modules.group_moderation as gm
+
+    class InputPeerChannel:
+        SUBCLASS_OF_ID = 0xC91C90B6
+
+        def __init__(self, channel_id: int, access_hash: int) -> None:
+            self.channel_id = channel_id
+            self.access_hash = access_hash
+
+    class InputPeerUser:
+        SUBCLASS_OF_ID = 0xC91C90B6
+
+        def __init__(self, user_id: int, access_hash: int) -> None:
+            self.user_id = user_id
+            self.access_hash = access_hash
+
+    class InputPeerUserFromMessage:
+        SUBCLASS_OF_ID = 0xC91C90B6
+
+        def __init__(self, peer: Any, msg_id: int, user_id: int) -> None:
+            self.peer = peer
+            self.msg_id = msg_id
+            self.user_id = user_id
+
+    class InputUserFromMessage:
+        SUBCLASS_OF_ID = 0xE669BF46
+
+        def __init__(self, peer: Any, msg_id: int, user_id: int) -> None:
+            self.peer = peer
+            self.msg_id = msg_id
+            self.user_id = user_id
+
+    class InputPeerChannelFromMessage:
+        SUBCLASS_OF_ID = 0xC91C90B6
+
+        def __init__(self, peer: Any, msg_id: int, channel_id: int) -> None:
+            self.peer = peer
+            self.msg_id = msg_id
+            self.channel_id = channel_id
+
+    class InputChannelFromMessage:
+        SUBCLASS_OF_ID = 0x40F202FD
+
+        def __init__(self, peer: Any, msg_id: int, channel_id: int) -> None:
+            self.peer = peer
+            self.msg_id = msg_id
+            self.channel_id = channel_id
+
+    class User:
+        def __init__(
+            self,
+            id: int,
+            *,
+            first_name: str = "",
+            last_name: str = "",
+            username: str = "",
+            access_hash: int | None = None,
+            min: bool = False,
+        ) -> None:
+            self.id = id
+            self.first_name = first_name
+            self.last_name = last_name
+            self.username = username
+            self.access_hash = access_hash
+            self.min = min
+            self.bot = False
+            self.scam = False
+            self.fake = False
+
+    class ChatBannedRights:
+        def __init__(self, *, until_date: Any = None, view_messages: bool = False) -> None:
+            self.until_date = until_date
+            self.view_messages = view_messages
+
+    class ChannelParticipantsSearch:
+        def __init__(self, q: str) -> None:
+            self.q = q
+
+    class ChannelParticipantsRecent:
+        pass
+
+    class ChannelParticipantsKicked:
+        def __init__(self, q: str = "") -> None:
+            self.q = q
+
+    class GetUsersRequest:
+        def __init__(self, id: list[Any]) -> None:
+            self.id = id
+
+    class GetParticipantRequest:
+        def __init__(self, *, channel: Any, participant: Any) -> None:
+            self.channel = channel
+            self.participant = participant
+
+    class GetChannelsRequest:
+        def __init__(self, id: list[Any]) -> None:
+            self.id = id
+
+    class EditBannedRequest:
+        def __init__(self, *, channel: Any, participant: Any, banned_rights: Any) -> None:
+            self.channel = channel
+            self.participant = participant
+            self.banned_rights = banned_rights
+
+    class DeleteParticipantHistoryRequest:
+        def __init__(self, *, channel: Any, participant: Any) -> None:
+            self.channel = channel
+            self.participant = participant
+
+    fake_types = SimpleNamespace(
+        InputPeerChannel=InputPeerChannel,
+        InputPeerUser=InputPeerUser,
+        InputPeerUserFromMessage=InputPeerUserFromMessage,
+        InputUserFromMessage=InputUserFromMessage,
+        InputPeerChannelFromMessage=InputPeerChannelFromMessage,
+        InputChannelFromMessage=InputChannelFromMessage,
+        User=User,
+        ChatBannedRights=ChatBannedRights,
+        ChannelParticipantsSearch=ChannelParticipantsSearch,
+        ChannelParticipantsRecent=ChannelParticipantsRecent,
+        ChannelParticipantsKicked=ChannelParticipantsKicked,
+    )
+    fake_functions = SimpleNamespace(
+        users=SimpleNamespace(GetUsersRequest=GetUsersRequest),
+        channels=SimpleNamespace(
+            GetParticipantRequest=GetParticipantRequest,
+            GetChannelsRequest=GetChannelsRequest,
+            EditBannedRequest=EditBannedRequest,
+            DeleteParticipantHistoryRequest=DeleteParticipantHistoryRequest,
+        ),
+    )
+    monkeypatch.setattr(gm, "tl_types", fake_types)
+    monkeypatch.setattr(gm, "tl_functions", fake_functions)
+    return fake_types, fake_functions
+
+
+class FakeMTProtoClient:
+    """模拟真实 Telethon 客户端：拒绝 min=True 实体直转，支持 *FromMessage 与成员列表回查。"""
+
+    def __init__(
+        self,
+        *,
+        chat_input_peer: Any,
+        me_id: int = 10001,
+        upgrade_user: Any = None,
+        participants: list[Any] | None = None,
+        fail_from_message_ban: Exception | None = None,
+        always_fail_ban: Exception | None = None,
+    ) -> None:
+        self.me = SimpleNamespace(id=me_id, first_name="AdminMe", username="admin_me")
+        self.chat_input_peer = chat_input_peer
+        self.upgrade_user = upgrade_user
+        self.participants = list(participants or [])
+        self.fail_from_message_ban = fail_from_message_ban
+        self.always_fail_ban = always_fail_ban
+        self.calls: list[tuple[str, Any]] = []
+
+    async def get_me(self) -> Any:
+        return self.me
+
+    async def get_permissions(self, chat: Any, user: Any) -> Any:
+        uid = getattr(user, "id", user)
+        if uid == self.me.id:
+            return SimpleNamespace(is_creator=False, is_admin=True, ban_users=True, delete_messages=True)
+        if getattr(user, "min", False):
+            raise ValueError(f"Could not find the input entity for PeerUser(user_id={uid}) (PeerUser).")
+        return SimpleNamespace(is_creator=False, is_admin=False, ban_users=False, delete_messages=False)
+
+    async def get_input_entity(self, target: Any) -> Any:
+        if getattr(target, "SUBCLASS_OF_ID", None) == 0xC91C90B6:
+            return target
+        if getattr(target, "megagroup", False) or str(target).startswith("-100"):
+            return self.chat_input_peer
+        uid = getattr(target, "id", target)
+        raise ValueError(f"Could not find the input entity for PeerUser(user_id={uid}) (PeerUser).")
+
+    async def iter_messages(self, chat: Any, *, from_user: Any = None, limit: int = 100):
+        self.calls.append(("iter_messages", type(from_user).__name__))
+        if False:
+            yield None
+
+    async def iter_participants(self, chat: Any, *, filter: Any = None, limit: int = 100):
+        self.calls.append(("iter_participants", type(filter).__name__))
+        for item in self.participants[:limit]:
+            yield item
+
+    async def delete_messages(self, chat: Any, ids: list[int], revoke: bool = True) -> None:
+        self.calls.append(("delete_messages", list(ids)))
+
+    async def __call__(self, request: Any) -> Any:
+        req_name = type(request).__name__
+        if req_name == "GetUsersRequest":
+            self.calls.append((req_name, type(request.id[0]).__name__))
+            return [self.upgrade_user] if self.upgrade_user is not None else []
+        if req_name == "GetParticipantRequest":
+            self.calls.append((req_name, type(request.participant).__name__))
+            return SimpleNamespace(users=[])
+        if req_name == "EditBannedRequest":
+            part_type = type(request.participant).__name__
+            self.calls.append((req_name, part_type))
+            if self.always_fail_ban is not None:
+                raise self.always_fail_ban
+            if self.fail_from_message_ban is not None and part_type == "InputPeerUserFromMessage":
+                raise self.fail_from_message_ban
+            return SimpleNamespace(users=[])
+        if req_name == "DeleteParticipantHistoryRequest":
+            self.calls.append((req_name, type(request.participant).__name__))
+            return SimpleNamespace(offset=0)
+        raise AssertionError(f"Unexpected request: {req_name}")
+
+
+def test_auto_ban_resolves_min_user_via_from_message_and_deletes_history_first(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tl_types, _ = _install_fake_telethon_tl(monkeypatch)
+    chat_id = -1009876543210
+    chat = SimpleNamespace(id=9876543210, title="测试超级群", username="test_sg", megagroup=True)
+    chat_input = tl_types.InputPeerChannel(9876543210, 778899)
+    min_spammer = tl_types.User(
+        id=8811223344,
+        first_name="2免.税手.机.6.折.起 e",
+        username="",
+        access_hash=12345,
+        min=True,
+    )
+    full_spammer = tl_types.User(
+        id=8811223344,
+        first_name="2免.税手.机.6.折.起 e",
+        username="",
+        access_hash=999888777,
+        min=False,
+    )
+
+    # 1) 通过 GetUsersRequest([InputUserFromMessage]) 升级为正式 InputPeerUser 后封禁并清空历史
+    mod1 = _make_module(tmp_path / "m1", allowed_groups=[str(chat_id)], auto_moderation_mode="enforce")
+    try:
+        client1 = FakeMTProtoClient(chat_input_peer=chat_input, upgrade_user=full_spammer)
+        msg1 = FakeMessage(
+            msg_id=308778,
+            chat_id=chat_id,
+            text="小额洗米 一天6OOO",
+            sender_id=min_spammer.id,
+            sender=min_spammer,
+            chat=chat,
+        )
+        res1 = asyncio.run(mod1.handle_message(FakeEvent(msg1, client1, chat=chat)))
+        assert res1.status == "handled"
+        assert ("GetUsersRequest", "InputUserFromMessage") in client1.calls
+        assert ("EditBannedRequest", "InputPeerUser") in client1.calls
+        assert ("DeleteParticipantHistoryRequest", "InputPeerUser") in client1.calls
+        call_names1 = [name for name, _ in client1.calls]
+        assert call_names1.index("DeleteParticipantHistoryRequest") < call_names1.index("delete_messages")
+        act1 = mod1.store.latest_action()
+        assert act1 is not None and act1["status"] == "success" and act1["deleted_all_history"] is True
+    finally:
+        mod1.store.close()
+
+    # 2) 若 GetUsersRequest 仍无法升级为非 min 用户，则直接使用 InputPeerUserFromMessage 封禁与清空全历史
+    mod2 = _make_module(tmp_path / "m2", allowed_groups=[str(chat_id)], auto_moderation_mode="enforce")
+    try:
+        client2 = FakeMTProtoClient(chat_input_peer=chat_input, upgrade_user=None)
+        msg2 = FakeMessage(
+            msg_id=308779,
+            chat_id=chat_id,
+            text="小额洗米 一天850o",
+            sender_id=min_spammer.id,
+            sender=min_spammer,
+            chat=chat,
+        )
+        res2 = asyncio.run(mod2.handle_message(FakeEvent(msg2, client2, chat=chat)))
+        assert res2.status == "handled"
+        assert ("EditBannedRequest", "InputPeerUserFromMessage") in client2.calls
+        assert ("DeleteParticipantHistoryRequest", "InputPeerUserFromMessage") in client2.calls
+        call_names2 = [name for name, _ in client2.calls]
+        assert call_names2.index("DeleteParticipantHistoryRequest") < call_names2.index("delete_messages")
+        act2 = mod2.store.latest_action()
+        assert act2 is not None and act2["status"] == "success" and act2["deleted_all_history"] is True
+    finally:
+        mod2.store.close()
+
+
+def test_min_user_ban_falls_back_to_participant_lookup_for_message_and_join(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tl_types, _ = _install_fake_telethon_tl(monkeypatch)
+    chat_id = -1009876543211
+    chat = SimpleNamespace(id=9876543211, title="测试超级群", username="test_sg", megagroup=True)
+    chat_input = tl_types.InputPeerChannel(9876543211, 778899)
+    min_spammer = tl_types.User(
+        id=8811223355,
+        first_name="萝-莉-学-生-御-姐",
+        last_name="｛点·頭·像｝",
+        username="",
+        access_hash=111,
+        min=True,
+    )
+    full_spammer = tl_types.User(
+        id=8811223355,
+        first_name="萝-莉-学-生-御-姐",
+        last_name="｛点·頭·像｝",
+        username="",
+        access_hash=555666777,
+        min=False,
+    )
+
+    # 1) 触发消息被其他机器人抢删导致 InputPeerUserFromMessage 报 MessageIdInvalidError -> 自动回查群成员重试封禁
+    mod1 = _make_module(tmp_path / "p1", allowed_groups=[str(chat_id)], auto_moderation_mode="enforce")
+    try:
+        client1 = FakeMTProtoClient(
+            chat_input_peer=chat_input,
+            upgrade_user=None,
+            participants=[full_spammer],
+            fail_from_message_ban=RuntimeError("MessageIdInvalidError: message deleted"),
+        )
+        msg1 = FakeMessage(
+            msg_id=308780,
+            chat_id=chat_id,
+            text="小额洗米 一天92OO",
+            sender_id=min_spammer.id,
+            sender=min_spammer,
+            chat=chat,
+        )
+        res1 = asyncio.run(mod1.handle_message(FakeEvent(msg1, client1, chat=chat)))
+        assert res1.status == "handled"
+        assert ("EditBannedRequest", "InputPeerUserFromMessage") in client1.calls
+        assert ("EditBannedRequest", "InputPeerUser") in client1.calls
+        assert any(name == "iter_participants" for name, _ in client1.calls)
+    finally:
+        mod1.store.close()
+
+    # 2) 入群事件无入群系统消息（action_message=None）且用户为 min=True -> 通过成员列表回查并完成入群封禁
+    mod2 = _make_module(
+        tmp_path / "p2",
+        allowed_groups=[str(chat_id)],
+        auto_moderation_mode="enforce",
+        auto_kick_ad_username_on_join=True,
+    )
+    try:
+        client2 = FakeMTProtoClient(chat_input_peer=chat_input, participants=[full_spammer])
+        join_ev = FakeChatActionEvent(
+            chat_id=chat_id,
+            client=client2,
+            users=[min_spammer],
+            chat=chat,
+            action_message=None,
+        )
+        res2 = asyncio.run(mod2.handle_chat_action(join_ev))
+        assert res2.status == "handled"
+        assert ("EditBannedRequest", "InputPeerUser") in client2.calls
+    finally:
+        mod2.store.close()
+
+
+def test_auto_ban_failure_deletes_trigger_message_and_humanizes_entity_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tl_types, _ = _install_fake_telethon_tl(monkeypatch)
+    chat_id = -1009876543212
+    chat = SimpleNamespace(id=9876543212, title="测试超级群", username="test_sg", megagroup=True)
+    chat_input = tl_types.InputPeerChannel(9876543212, 778899)
+    min_spammer = tl_types.User(id=8811223366, first_name="广告号", username="", min=True)
+
+    # 1) 极端情况下封禁仍失败：兜底删除触发消息并输出中文错误提示
+    mod1 = _make_module(tmp_path / "f1", allowed_groups=[str(chat_id)], auto_moderation_mode="enforce")
+    try:
+        client1 = FakeMTProtoClient(
+            chat_input_peer=chat_input,
+            always_fail_ban=ValueError(
+                "Could not find the input entity for PeerUser(user_id=8811223366) (PeerUser)."
+            ),
+        )
+        msg1 = FakeMessage(
+            msg_id=308781,
+            chat_id=chat_id,
+            text="小额洗米 一天6OOO",
+            sender_id=min_spammer.id,
+            sender=min_spammer,
+            chat=chat,
+        )
+        res1 = asyncio.run(mod1.handle_message(FakeEvent(msg1, client1, chat=chat)))
+        assert res1.status == "failed"
+        assert ("delete_messages", [308781]) in client1.calls
+        act1 = mod1.store.latest_action()
+        assert act1 is not None and act1["status"] == "failed"
+        assert "未找到目标用户或频道马甲" in act1["detail"]
+        assert "已兜底删除触发消息" in act1["detail"]
+    finally:
+        mod1.store.close()
+
+    # 2) 若失败原因为目标为群主/管理员（UserAdminInvalid），绝不兜底删消息
+    mod2 = _make_module(tmp_path / "f2", allowed_groups=[str(chat_id)], auto_moderation_mode="enforce")
+    try:
+        client2 = FakeMTProtoClient(
+            chat_input_peer=chat_input,
+            always_fail_ban=RuntimeError("UserAdminInvalidError: cannot ban admin"),
+        )
+        msg2 = FakeMessage(
+            msg_id=308782,
+            chat_id=chat_id,
+            text="小额洗米 一天6OOO",
+            sender_id=min_spammer.id,
+            sender=min_spammer,
+            chat=chat,
+        )
+        res2 = asyncio.run(mod2.handle_message(FakeEvent(msg2, client2, chat=chat)))
+        assert res2.status == "failed"
+        assert not any(name == "delete_messages" for name, _ in client2.calls)
+        act2 = mod2.store.latest_action()
+        assert act2 is not None and "无法操作群主或其他管理员" in act2["detail"]
+        assert "已兜底删除" not in act2["detail"]
+    finally:
+        mod2.store.close()

@@ -454,6 +454,83 @@ def _build_target_info(
     }
 
 
+def _extract_bare_channel_id(value: Any) -> int | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if text.startswith("-100") and text[4:].isdigit():
+        val = int(text[4:])
+        return val if val > 0 else None
+    if _looks_like_int(text):
+        val = abs(int(text))
+        return val if val > 0 else None
+    return None
+
+
+def _is_input_peer(value: Any) -> bool:
+    if value is None:
+        return False
+    if getattr(value, "SUBCLASS_OF_ID", None) == 0xC91C90B6:
+        return True
+    return type(value).__name__.startswith("InputPeer")
+
+
+def _is_from_message_input_peer(value: Any) -> bool:
+    return type(value).__name__ in {
+        "InputPeerUserFromMessage",
+        "InputPeerChannelFromMessage",
+        "InputUserFromMessage",
+        "InputChannelFromMessage",
+    }
+
+
+def _to_input_peer_from_entity(entity: Any) -> Any | None:
+    if entity is None:
+        return None
+    if _is_input_peer(entity):
+        return entity
+    if tl_types is None or getattr(entity, "min", False):
+        return None
+    access_hash = getattr(entity, "access_hash", None)
+    eid = getattr(entity, "id", None)
+    if access_hash is None or eid is None:
+        return None
+    cls_name = type(entity).__name__
+    if cls_name == "User" and hasattr(tl_types, "InputPeerUser"):
+        return tl_types.InputPeerUser(int(eid), int(access_hash))
+    if cls_name in {"Channel", "ChannelForbidden"} and hasattr(tl_types, "InputPeerChannel"):
+        return tl_types.InputPeerChannel(int(eid), int(access_hash))
+    return None
+
+
+def _extract_non_min_input_peer_from_result(result: Any, target_id: str, *, is_channel: bool) -> Any | None:
+    """从 Telethon 返回的 Updates/User/Channel 对象中提取非 min 的正式 InputPeer。"""
+    if result is None or not target_id:
+        return None
+    candidates: list[Any] = []
+    if isinstance(result, (list, tuple)):
+        candidates.extend(result)
+    else:
+        candidates.append(result)
+        for attr in ("users", "chats"):
+            items = getattr(result, attr, None)
+            if isinstance(items, (list, tuple)):
+                candidates.extend(items)
+    for item in candidates:
+        item_id = getattr(item, "id", None)
+        if item_id is None:
+            continue
+        item_is_channel = _peer_is_channel(None, item)
+        if is_channel != item_is_channel:
+            continue
+        if not _same_peer_id(item_id, target_id):
+            continue
+        peer = _to_input_peer_from_entity(item)
+        if peer is not None:
+            return peer
+    return None
+
+
 def _humanize_telegram_error(exc: Exception) -> str:
     cls_name = type(exc).__name__
     text = str(exc or "").strip()
@@ -464,7 +541,12 @@ def _humanize_telegram_error(exc: Exception) -> str:
         return "无法操作群主或其他管理员"
     if "channelprivate" in lowered:
         return "无权访问该群组或已被移出群组"
-    if "useridinvalid" in lowered or "peeridinvalid" in lowered or "cannot find any entity" in lowered:
+    if (
+        "useridinvalid" in lowered
+        or "peeridinvalid" in lowered
+        or "cannot find any entity" in lowered
+        or "could not find the input entity" in lowered
+    ):
         return "未找到目标用户或频道马甲"
     if "messageidinvalid" in lowered or "messagedeleteforbidden" in lowered:
         return "目标消息已不存在或无权删除"
@@ -961,7 +1043,7 @@ class GroupModerationModule:
         cached = self._target_admin_cache.get(cache_key)
         if cached is not None and (now_m - cached[1]) < _ADMIN_CACHE_TTL_SECONDS:
             return cached[0]
-        target_lookup = target_info.get("entity") or target_info.get("peer") or (
+        target_lookup = target_info.get("input_peer") or target_info.get("entity") or target_info.get("peer") or (
             int(target_id) if _looks_like_int(target_id) else target_id
         )
         is_admin = False
@@ -1544,6 +1626,8 @@ class GroupModerationModule:
                     chat_id,
                     target_peer,
                     revoke_basic_history=self.config.delete_all_messages,
+                    target_info=target_info,
+                    trigger_msg_id=action_msg_id,
                 )
             except Exception as exc:
                 err_msg = _humanize_telegram_error(exc)
@@ -2062,6 +2146,19 @@ class GroupModerationModule:
         warn_window_days: int,
         is_direct_ban: bool,
     ) -> HandlerResult:
+        trigger_msg_id = int(getattr(trigger_message, "id", 0) or 0)
+        trigger_text = message_text(trigger_message)
+        target_peer = target_info.get("entity") or target_info.get("peer") or (
+            int(target_info["target_id"]) if _looks_like_int(target_info["target_id"]) else target_info["target_id"]
+        )
+        # 提前解析输入实体，确保 min=True 用户在抓历史、举报、封禁与清空全历史各步骤都可用
+        input_chat, input_target = await self._resolve_input_entities(
+            client,
+            chat_peer,
+            target_peer,
+            target_info=target_info,
+            trigger_msg_id=trigger_msg_id,
+        )
         captured_messages, album_ids = await self._capture_target_messages(
             client,
             chat_peer,
@@ -2073,14 +2170,8 @@ class GroupModerationModule:
         captured_msg_ids = [
             int(item["message_id"]) for item in captured_messages if int(item.get("message_id") or 0) > 0
         ]
-        trigger_msg_id = int(getattr(trigger_message, "id", 0) or 0)
-        trigger_text = message_text(trigger_message)
-        target_peer = target_info.get("entity") or target_info.get("peer") or (
-            int(target_info["target_id"]) if _looks_like_int(target_info["target_id"]) else target_info["target_id"]
-        )
         reported_spam = False
         if self.config.report_spam and _is_supergroup(chat, chat_id) and captured_msg_ids:
-            input_chat, input_target = await self._resolve_input_entities(client, chat_peer, target_peer)
             reported_spam = await self._execute_report_spam(client, input_chat, input_target, captured_msg_ids)
 
         try:
@@ -2091,6 +2182,8 @@ class GroupModerationModule:
                 chat_id,
                 target_peer,
                 revoke_basic_history=self.config.delete_all_messages,
+                target_info=target_info,
+                trigger_msg_id=trigger_msg_id,
             )
         except Exception as exc:
             err_msg = _humanize_telegram_error(exc)
@@ -2099,6 +2192,33 @@ class GroupModerationModule:
                 chat_id_str,
                 target_info["target_id"],
                 exc,
+            )
+            # 封禁失败时（非管理员权限保护）兜底删除触发广告消息，避免广告残留在群里
+            fallback_deleted = False
+            exc_low = f"{type(exc).__name__} {exc}".lower()
+            if "useradmininvalid" not in exc_low:
+                fallback_ids = list(album_ids) if album_ids else ([trigger_msg_id] if trigger_msg_id > 0 else [])
+                if fallback_ids and hasattr(client, "delete_messages"):
+                    try:
+                        await client.delete_messages(chat_peer, fallback_ids, revoke=True)
+                        fallback_deleted = True
+                    except TypeError:
+                        try:
+                            await client.delete_messages(chat_peer, fallback_ids)
+                            fallback_deleted = True
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
+                if not fallback_deleted and trigger_message is not None:
+                    fallback_deleted = await safe_delete_message(
+                        trigger_message,
+                        "auto_moderation_ban_failed_fallback_delete",
+                    )
+            fail_detail = (
+                f"自动封禁失败：{err_msg}（已兜底删除触发消息）"
+                if fallback_deleted
+                else f"自动封禁失败：{err_msg}"
             )
             self.store.record_action(
                 {
@@ -2122,7 +2242,7 @@ class GroupModerationModule:
                     "trigger_text": trigger_text,
                     "reported_spam": reported_spam,
                     "reason": verdict["reason"],
-                    "detail": f"自动封禁失败：{err_msg}",
+                    "detail": fail_detail,
                     "confidence": verdict["confidence"],
                     "detector": verdict["detector"],
                     "category": verdict["category"],
@@ -2139,6 +2259,8 @@ class GroupModerationModule:
             target_peer,
             album_ids=album_ids,
             captured_ids=captured_msg_ids,
+            target_info=target_info,
+            trigger_msg_id=trigger_msg_id,
         )
         status = "partial" if delete_note and "失败" in delete_note else "success"
         trigger_mode_desc = (
@@ -2330,6 +2452,9 @@ class GroupModerationModule:
                 sender = None
 
         target_info = _build_target_info(sender, peer=from_id, fallback_id=raw_sender_id)
+        input_sender = getattr(replied, "input_sender", None)
+        if _is_input_peer(input_sender):
+            target_info["input_peer"] = input_sender
         if not target_info["target_id"]:
             return None, "未能识别被回复消息的发送者"
         if _same_peer_id(target_info["target_id"], chat_id):
@@ -2369,7 +2494,7 @@ class GroupModerationModule:
         if me is not None and _same_peer_id(getattr(me, "id", ""), target_id):
             return "不能封禁当前登录账号自己"
 
-        target_lookup = target_info.get("entity") or target_info.get("peer") or (
+        target_lookup = target_info.get("input_peer") or target_info.get("entity") or target_info.get("peer") or (
             int(target_id) if _looks_like_int(target_id) else target_id
         )
         if target_info.get("target_kind") == "user" and hasattr(client, "get_permissions"):
@@ -2470,7 +2595,7 @@ class GroupModerationModule:
 
         limit = max(1, int(self.config.capture_history_limit))
         if hasattr(client, "iter_messages"):
-            target_lookup = target_info.get("entity") or target_info.get("peer") or (
+            target_lookup = target_info.get("input_peer") or target_info.get("entity") or target_info.get("peer") or (
                 int(target_info["target_id"]) if _looks_like_int(target_info["target_id"]) else target_info["target_id"]
             )
 
@@ -2575,23 +2700,232 @@ class GroupModerationModule:
                 pass
         return candidates[0] if candidates else target_id
 
+    async def _lookup_participant_input_peer(
+        self,
+        client: Any,
+        input_chat: Any,
+        target_info: dict[str, Any] | None,
+        *,
+        include_kicked: bool = False,
+    ) -> Any | None:
+        """从超级群成员列表（或封禁名单）检索完整非 min 用户实体，解决无用户名且未缓存账号的实体缺失问题。"""
+        if not target_info or target_info.get("target_kind") == "channel":
+            return None
+        target_id = str(target_info.get("target_id") or "").strip()
+        if not _looks_like_int(target_id) or int(target_id) <= 0:
+            return None
+        if tl_types is None or not hasattr(client, "iter_participants"):
+            return None
+
+        filters: list[tuple[Any, int]] = []
+        if include_kicked and hasattr(tl_types, "ChannelParticipantsKicked"):
+            filters.append((tl_types.ChannelParticipantsKicked(""), 100))
+        if hasattr(tl_types, "ChannelParticipantsSearch"):
+            queries: list[str] = []
+            for raw_q in (
+                target_info.get("target_username"),
+                target_info.get("target_first_name"),
+                target_info.get("target_name"),
+            ):
+                q = str(raw_q or "").strip().lstrip("@")
+                if q and q != target_id and q not in queries:
+                    queries.append(q)
+            for q in queries[:2]:
+                filters.append((tl_types.ChannelParticipantsSearch(q), 50))
+        if hasattr(tl_types, "ChannelParticipantsRecent"):
+            filters.append((tl_types.ChannelParticipantsRecent(), 100))
+
+        for part_filter, limit in filters:
+            async def _scan(f: Any = part_filter, lim: int = limit) -> Any | None:
+                async for participant in client.iter_participants(input_chat, filter=f, limit=lim):
+                    if not _same_peer_id(getattr(participant, "id", ""), target_id):
+                        continue
+                    peer = _to_input_peer_from_entity(participant)
+                    if peer is not None:
+                        target_info["entity"] = participant
+                        target_info["input_peer"] = peer
+                        return peer
+                    if hasattr(client, "get_input_entity"):
+                        try:
+                            resolved = await client.get_input_entity(participant)
+                            target_info["entity"] = participant
+                            target_info["input_peer"] = resolved
+                            return resolved
+                        except Exception:
+                            pass
+                return None
+
+            try:
+                found = await asyncio.wait_for(_scan(), timeout=5.0)
+                if found is not None:
+                    return found
+            except Exception:
+                continue
+        return None
+
     async def _resolve_input_entities(
         self,
         client: Any,
         chat_peer: Any,
         target_peer: Any,
+        *,
+        target_info: dict[str, Any] | None = None,
+        trigger_msg_id: int = 0,
+        allow_participant_lookup: bool = True,
+        reuse_cached_from_message: bool = True,
     ) -> tuple[Any, Any]:
         input_chat = chat_peer
         input_target = target_peer
-        if hasattr(client, "get_input_entity"):
+        if not hasattr(client, "get_input_entity"):
+            return input_chat, input_target
+
+        try:
+            input_chat = await client.get_input_entity(chat_peer)
+        except Exception:
+            input_chat = chat_peer
+
+        cached_peer = target_info.get("input_peer") if target_info is not None else None
+        if cached_peer is not None and _is_input_peer(cached_peer):
+            if not _is_from_message_input_peer(cached_peer) or reuse_cached_from_message:
+                return input_chat, cached_peer
+
+        # 优先尝试常规缓存/实体解析；min=True 实体需按数字 ID 查内存缓存与 session
+        target_id_str = str(
+            (target_info.get("target_id") if target_info else "")
+            or getattr(target_peer, "id", "")
+            or (target_peer if isinstance(target_peer, (int, str)) else "")
+        ).strip()
+        target_username = str(target_info.get("target_username") or "").strip().lstrip("@") if target_info else ""
+        is_channel_target = bool(
+            (target_info and target_info.get("target_kind") == "channel")
+            or _peer_is_channel(target_peer, target_info.get("entity") if target_info else None)
+        )
+
+        direct_candidates: list[Any] = []
+        if getattr(target_peer, "min", False) and _looks_like_int(target_id_str):
+            direct_candidates.append(int(target_id_str))
+        else:
+            direct_candidates.append(target_peer)
+        if target_username:
+            direct_candidates.append(f"@{target_username}")
+
+        for cand in direct_candidates:
             try:
-                input_chat = await client.get_input_entity(chat_peer)
+                resolved = await client.get_input_entity(cand)
+                if resolved is not None:
+                    if target_info is not None:
+                        target_info["input_peer"] = resolved
+                    return input_chat, resolved
             except Exception:
-                input_chat = chat_peer
-            try:
-                input_target = await client.get_input_entity(target_peer)
-            except Exception:
-                input_target = target_peer
+                continue
+
+        # 若前面已为同一条消息解析过 FromMessage 引用，复用避免重复 RPC
+        if cached_peer is not None and _is_from_message_input_peer(cached_peer):
+            return input_chat, cached_peer
+
+        input_chat_peer: Any = None
+        if _is_input_peer(input_chat):
+            input_chat_peer = input_chat
+        elif (
+            tl_types is not None
+            and type(input_chat).__name__ == "InputChannel"
+            and hasattr(tl_types, "InputPeerChannel")
+        ):
+            input_chat_peer = tl_types.InputPeerChannel(input_chat.channel_id, input_chat.access_hash)
+
+        # 针对超级群 min=True 陌生账号，使用 MTProto *FromMessage 换取完整实体或直接构造输入引用
+        msg_id = int(trigger_msg_id or 0)
+        if msg_id > 0 and tl_types is not None and input_chat_peer is not None:
+            if not is_channel_target and _looks_like_int(target_id_str) and int(target_id_str) > 0:
+                uid = int(target_id_str)
+                from_msg_peer = (
+                    tl_types.InputPeerUserFromMessage(peer=input_chat_peer, msg_id=msg_id, user_id=uid)
+                    if hasattr(tl_types, "InputPeerUserFromMessage")
+                    else None
+                )
+                if tl_functions is not None and callable(client) and hasattr(tl_types, "InputUserFromMessage"):
+                    try:
+                        users_res = await client(
+                            tl_functions.users.GetUsersRequest(
+                                [tl_types.InputUserFromMessage(peer=input_chat_peer, msg_id=msg_id, user_id=uid)]
+                            )
+                        )
+                        upgraded = _extract_non_min_input_peer_from_result(users_res, target_id_str, is_channel=False)
+                        if upgraded is not None:
+                            if target_info is not None:
+                                target_info["input_peer"] = upgraded
+                            return input_chat, upgraded
+                    except Exception:
+                        pass
+                if (
+                    from_msg_peer is not None
+                    and tl_functions is not None
+                    and callable(client)
+                    and type(input_chat_peer).__name__ == "InputPeerChannel"
+                    and hasattr(tl_functions.channels, "GetParticipantRequest")
+                ):
+                    try:
+                        part_res = await client(
+                            tl_functions.channels.GetParticipantRequest(
+                                channel=input_chat,
+                                participant=from_msg_peer,
+                            )
+                        )
+                        upgraded = _extract_non_min_input_peer_from_result(part_res, target_id_str, is_channel=False)
+                        if upgraded is not None:
+                            if target_info is not None:
+                                target_info["input_peer"] = upgraded
+                            return input_chat, upgraded
+                    except Exception:
+                        pass
+                if from_msg_peer is not None:
+                    if target_info is not None:
+                        target_info["input_peer"] = from_msg_peer
+                    return input_chat, from_msg_peer
+            elif is_channel_target:
+                bare_cid = _extract_bare_channel_id(target_id_str)
+                if bare_cid is not None:
+                    from_msg_peer = (
+                        tl_types.InputPeerChannelFromMessage(peer=input_chat_peer, msg_id=msg_id, channel_id=bare_cid)
+                        if hasattr(tl_types, "InputPeerChannelFromMessage")
+                        else None
+                    )
+                    if (
+                        tl_functions is not None
+                        and callable(client)
+                        and hasattr(tl_types, "InputChannelFromMessage")
+                        and hasattr(tl_functions.channels, "GetChannelsRequest")
+                    ):
+                        try:
+                            ch_res = await client(
+                                tl_functions.channels.GetChannelsRequest(
+                                    [
+                                        tl_types.InputChannelFromMessage(
+                                            peer=input_chat_peer,
+                                            msg_id=msg_id,
+                                            channel_id=bare_cid,
+                                        )
+                                    ]
+                                )
+                            )
+                            upgraded = _extract_non_min_input_peer_from_result(ch_res, target_id_str, is_channel=True)
+                            if upgraded is not None:
+                                if target_info is not None:
+                                    target_info["input_peer"] = upgraded
+                                return input_chat, upgraded
+                        except Exception:
+                            pass
+                    if from_msg_peer is not None:
+                        if target_info is not None:
+                            target_info["input_peer"] = from_msg_peer
+                        return input_chat, from_msg_peer
+
+        # 无消息上下文（如入群事件）时，兜底从群成员列表检索完整实体
+        if allow_participant_lookup and not is_channel_target:
+            participant_peer = await self._lookup_participant_input_peer(client, input_chat, target_info)
+            if participant_peer is not None:
+                return input_chat, participant_peer
+
         return input_chat, input_target
 
     async def _execute_report_spam(
@@ -2633,25 +2967,57 @@ class GroupModerationModule:
         target_peer: Any,
         *,
         revoke_basic_history: bool,
+        target_info: dict[str, Any] | None = None,
+        trigger_msg_id: int = 0,
     ) -> None:
         supergroup = _is_supergroup(chat, chat_id)
-        input_chat, input_target = await self._resolve_input_entities(client, chat_peer, target_peer)
+        input_chat, input_target = await self._resolve_input_entities(
+            client,
+            chat_peer,
+            target_peer,
+            target_info=target_info,
+            trigger_msg_id=trigger_msg_id,
+        )
         if supergroup:
             if tl_functions is not None and tl_types is not None and callable(client):
                 rights = tl_types.ChatBannedRights(until_date=None, view_messages=True)
-                await client(
-                    tl_functions.channels.EditBannedRequest(
-                        channel=input_chat,
-                        participant=input_target,
-                        banned_rights=rights,
+                try:
+                    ban_res = await client(
+                        tl_functions.channels.EditBannedRequest(
+                            channel=input_chat,
+                            participant=input_target,
+                            banned_rights=rights,
+                        )
                     )
-                )
+                except Exception:
+                    if _is_from_message_input_peer(input_target):
+                        fallback_peer = await self._lookup_participant_input_peer(client, input_chat, target_info)
+                        if fallback_peer is not None:
+                            ban_res = await client(
+                                tl_functions.channels.EditBannedRequest(
+                                    channel=input_chat,
+                                    participant=fallback_peer,
+                                    banned_rights=rights,
+                                )
+                            )
+                        else:
+                            raise
+                    else:
+                        raise
+                if target_info is not None:
+                    upgraded = _extract_non_min_input_peer_from_result(
+                        ban_res,
+                        str(target_info.get("target_id") or ""),
+                        is_channel=(target_info.get("target_kind") == "channel"),
+                    )
+                    if upgraded is not None:
+                        target_info["input_peer"] = upgraded
                 return
             if hasattr(client, "edit_permissions"):
-                await client.edit_permissions(chat_peer, target_peer, view_messages=False)
+                await client.edit_permissions(chat_peer, input_target if _is_input_peer(input_target) else target_peer, view_messages=False)
                 return
             if hasattr(client, "kick_participant"):
-                await client.kick_participant(chat_peer, target_peer)
+                await client.kick_participant(chat_peer, input_target if _is_input_peer(input_target) else target_peer)
                 return
             raise RuntimeError("当前 Telegram 客户端不支持封禁成员操作")
 
@@ -2690,10 +3056,81 @@ class GroupModerationModule:
         *,
         album_ids: list[int],
         captured_ids: list[int],
+        target_info: dict[str, Any] | None = None,
+        trigger_msg_id: int = 0,
     ) -> tuple[bool, str]:
         supergroup = _is_supergroup(chat, chat_id)
         deleted_all = False
         notes: list[str] = []
+
+        # 超级群通过底层 MTProto 清空全部历史时，先执行 DeleteParticipantHistoryRequest 再删单条触发消息，
+        # 避免 InputPeerUserFromMessage 引用的触发消息被提前删除导致清空历史失败。
+        use_mtproto_delete_all = (
+            self.config.delete_all_messages
+            and supergroup
+            and tl_functions is not None
+            and callable(client)
+        )
+        if use_mtproto_delete_all:
+            input_chat, input_target = await self._resolve_input_entities(
+                client,
+                chat_peer,
+                target_peer,
+                target_info=target_info,
+                trigger_msg_id=trigger_msg_id,
+                reuse_cached_from_message=False,
+            )
+
+            async def _run_delete_history(participant_peer: Any) -> None:
+                for _ in range(_MAX_DELETE_HISTORY_ROUNDS):
+                    res = await client(
+                        tl_functions.channels.DeleteParticipantHistoryRequest(
+                            channel=input_chat,
+                            participant=participant_peer,
+                        )
+                    )
+                    offset = int(getattr(res, "offset", 0) or 0)
+                    if offset <= 0:
+                        break
+
+            try:
+                await _run_delete_history(input_target)
+                deleted_all = True
+            except Exception as exc:
+                retried = False
+                if _is_from_message_input_peer(input_target):
+                    fallback_peer = await self._lookup_participant_input_peer(
+                        client,
+                        input_chat,
+                        target_info,
+                        include_kicked=True,
+                    )
+                    if fallback_peer is not None:
+                        try:
+                            await _run_delete_history(fallback_peer)
+                            deleted_all = True
+                            retried = True
+                        except Exception as retry_exc:
+                            exc = retry_exc
+                if not retried:
+                    logger.warning("DeleteParticipantHistoryRequest failed: %s", exc)
+                    notes.append(f"清空历史消息失败：{_humanize_telegram_error(exc)}")
+
+            if album_ids and hasattr(client, "delete_messages"):
+                try:
+                    await client.delete_messages(chat_peer, album_ids, revoke=True)
+                except TypeError:
+                    await client.delete_messages(chat_peer, album_ids)
+                except Exception as exc:
+                    logger.debug("Deleting trigger message(s) returned warning: %s", exc)
+            if not deleted_all and captured_ids and hasattr(client, "delete_messages"):
+                extra_ids = [mid for mid in captured_ids if mid not in set(album_ids)]
+                if extra_ids:
+                    try:
+                        await client.delete_messages(chat_peer, extra_ids, revoke=True)
+                    except Exception:
+                        pass
+            return deleted_all, "；".join(notes)
 
         if album_ids and hasattr(client, "delete_messages"):
             try:
@@ -2705,29 +3142,7 @@ class GroupModerationModule:
 
         if self.config.delete_all_messages:
             if supergroup:
-                input_chat, input_target = await self._resolve_input_entities(client, chat_peer, target_peer)
-                if tl_functions is not None and callable(client):
-                    try:
-                        for _ in range(_MAX_DELETE_HISTORY_ROUNDS):
-                            res = await client(
-                                tl_functions.channels.DeleteParticipantHistoryRequest(
-                                    channel=input_chat,
-                                    participant=input_target,
-                                )
-                            )
-                            offset = int(getattr(res, "offset", 0) or 0)
-                            if offset <= 0:
-                                break
-                        deleted_all = True
-                    except Exception as exc:
-                        logger.warning("DeleteParticipantHistoryRequest failed: %s", exc)
-                        notes.append(f"清空历史消息失败：{_humanize_telegram_error(exc)}")
-                        if captured_ids and hasattr(client, "delete_messages"):
-                            try:
-                                await client.delete_messages(chat_peer, captured_ids, revoke=True)
-                            except Exception:
-                                pass
-                elif hasattr(client, "delete_participant_history"):
+                if hasattr(client, "delete_participant_history"):
                     await client.delete_participant_history(chat_peer, target_peer)
                     deleted_all = True
                 elif captured_ids and hasattr(client, "delete_messages"):
@@ -2812,6 +3227,19 @@ class GroupModerationModule:
             await self._finish_command_message(message, f"⚠️ {html.escape(safety_error)}", is_error=True)
             return HandlerResult.handled(self.card.id, "kick safety blocked", {"reason": safety_error})
 
+        replied_msg_id = int(getattr(replied, "id", 0) or 0) if replied is not None else 0
+        target_peer = target_info.get("entity") or target_info.get("peer") or (
+            int(target_info["target_id"]) if _looks_like_int(target_info["target_id"]) else target_info["target_id"]
+        )
+        # 提前解析输入实体，兼容超级群 min=True 陌生账号
+        await self._resolve_input_entities(
+            client,
+            chat_peer,
+            target_peer,
+            target_info=target_info,
+            trigger_msg_id=replied_msg_id,
+        )
+
         # 关键顺序：必须在删除任何消息前完整采集该广告账号的发言样本
         captured_messages, album_ids = await self._capture_target_messages(
             client,
@@ -2824,19 +3252,22 @@ class GroupModerationModule:
         captured_msg_ids = [
             int(item["message_id"]) for item in captured_messages if int(item.get("message_id") or 0) > 0
         ]
-        trigger_msg_id = int(getattr(replied, "id", 0) or 0) if replied is not None else (
+        trigger_msg_id = replied_msg_id if replied is not None else (
             captured_msg_ids[0] if captured_msg_ids else 0
         )
         trigger_text = message_text(replied) if replied is not None else (
             str(captured_messages[0].get("text") or "") if captured_messages else ""
         )
 
-        target_peer = target_info.get("entity") or target_info.get("peer") or (
-            int(target_info["target_id"]) if _looks_like_int(target_info["target_id"]) else target_info["target_id"]
-        )
         reported_spam = False
         if self.config.report_spam and _is_supergroup(chat, chat_id) and captured_msg_ids:
-            input_chat, input_target = await self._resolve_input_entities(client, chat_peer, target_peer)
+            input_chat, input_target = await self._resolve_input_entities(
+                client,
+                chat_peer,
+                target_peer,
+                target_info=target_info,
+                trigger_msg_id=trigger_msg_id,
+            )
             reported_spam = await self._execute_report_spam(client, input_chat, input_target, captured_msg_ids)
 
         try:
@@ -2847,6 +3278,8 @@ class GroupModerationModule:
                 chat_id,
                 target_peer,
                 revoke_basic_history=self.config.delete_all_messages,
+                target_info=target_info,
+                trigger_msg_id=trigger_msg_id,
             )
         except Exception as exc:
             err_msg = _humanize_telegram_error(exc)
@@ -2888,6 +3321,8 @@ class GroupModerationModule:
             target_peer,
             album_ids=album_ids,
             captured_ids=captured_msg_ids,
+            target_info=target_info,
+            trigger_msg_id=trigger_msg_id,
         )
 
         status = "partial" if delete_note and "失败" in delete_note else "success"
