@@ -81,6 +81,8 @@ const BADGE_ICONS = {
     '<rect class="ico-soft" x="3.2" y="6.8" width="17.6" height="10.8" rx="5.2"/><path class="ico-line" d="M8.5 10.2v4M6.5 12.2h4"/><circle class="ico-solid" cx="15.2" cy="11.1" r="1.3"/><circle class="ico-solid" cx="17.5" cy="13.4" r="1.3"/>',
   ai_reply:
     '<path class="ico-soft" d="M5.6 4.8h12.8A2.6 2.6 0 0 1 21 7.4v8a2.6 2.6 0 0 1-2.6 2.6H10l-4.1 2.7a.6.6 0 0 1-.95-.48V18A2.6 2.6 0 0 1 3 15.4v-8a2.6 2.6 0 0 1 2.6-2.6z"/><path class="ico-solid" d="M12 7.4c.3 2.5 1.5 3.7 4 4-2.5.3-3.7 1.5-4 4-.3-2.5-1.5-3.7-4-4 2.5-.3 3.7-1.5 4-4z"/>',
+  deep_report:
+    '<rect class="ico-soft" x="3.5" y="3.5" width="17" height="17" rx="3.2"/><path class="ico-line" d="M7.2 15.8v-4.2M12 15.8V8.2M16.8 15.8v-6.2"/><circle class="ico-solid" cx="16.8" cy="6.8" r="1.5"/>',
   chat_summary:
     '<rect class="ico-soft" x="3.5" y="4" width="13.8" height="16" rx="3"/><path class="ico-line" d="M6.8 8.5h7.2M6.8 12h7.2M6.8 15.5h4.4"/><path class="ico-solid" d="M17.8 11.4c.28 2.15 1.28 3.15 3.4 3.4-2.12.25-3.12 1.25-3.4 3.4-.28-2.15-1.28-3.15-3.4-3.4 2.12-.25 3.12-1.25 3.4-3.4z"/>',
   user_profile:
@@ -158,6 +160,7 @@ const MODULE_CATEGORY_KEYS = {
   send_red_packet: "interactive",
   chat_games: "interactive",
   ai_reply: "ai",
+  deep_report: "ai",
   chat_summary: "ai",
   user_profile: "ai",
   ai_image: "ai",
@@ -187,6 +190,7 @@ const viewIconMap = {
   moduleRedPacket: "red_packet",
   moduleSendRedPacket: "send_red_packet",
   moduleAiReply: "ai_reply",
+  moduleDeepReport: "deep_report",
   moduleChatSummary: "chat_summary",
   moduleUserProfile: "user_profile",
   moduleAiImage: "ai_image",
@@ -218,6 +222,7 @@ const titles = {
   moduleRedPacket: ["自动抢红包", "红包/抽奖模板 · 动态口令识别"],
   moduleSendRedPacket: ["发红包", "拼手气红包 · 预随机金额分配"],
   moduleAiReply: ["AI 自动回复", "群聊回复 · 触发词和模型参数"],
+  moduleDeepReport: ["深度报告", "群友深度档案 · 群聊全景复盘 · 离线 HTML 报告中心"],
   moduleChatSummary: ["群聊分析", "大上下文总结 · 话题梳理 · 按问题深挖"],
   moduleUserProfile: ["群友画像", "发言样本 · 人设速写 · 原消息论据"],
   moduleAiImage: ["AI 生图", "作图命令 · 尺寸比例和发送策略"],
@@ -244,6 +249,7 @@ const moduleViewMap = {
   red_packet: "moduleRedPacket",
   send_red_packet: "moduleSendRedPacket",
   ai_reply: "moduleAiReply",
+  deep_report: "moduleDeepReport",
   chat_summary: "moduleChatSummary",
   user_profile: "moduleUserProfile",
   ai_image: "moduleAiImage",
@@ -391,7 +397,9 @@ bindSaveButton("saveTelegramAccountBtn", saveTelegramAccountSettings, "Telegram 
 bindSaveButton("saveProxyConfigBtn", saveProxySettings, "网络代理配置已保存");
 bindSaveButton("saveAiServicesConfig", saveAiServicesConfig, "AI 服务配置已保存");
 bindSaveButton("saveAiReplyConfig", saveAiReplyConfig, "AI 自动回复配置已保存");
+bindSaveButton("saveDeepReportConfig", saveDeepReportConfig, "深度报告配置已保存");
 bindSaveButton("saveChatSummaryConfig", saveChatSummaryConfig, "群聊分析配置已保存");
+initDeepReportControls();
 bindSaveButton("saveUserProfileConfig", saveUserProfileConfig, "群友画像配置已保存");
 bindSaveButton("saveAiImageConfig", saveAiImageConfig, "AI 生图配置已保存");
 bindSaveButton("saveAiDecryptConfig", saveAiDecryptConfig, "AI 解密配置已保存");
@@ -557,6 +565,7 @@ function moduleIconKey(moduleId) {
     red_packet: "red_packet",
     send_red_packet: "send_red_packet",
     ai_reply: "ai_reply",
+    deep_report: "deep_report",
     chat_summary: "chat_summary",
     user_profile: "user_profile",
     ai_image: "ai_image",
@@ -601,6 +610,11 @@ function prepareView(viewId) {
   }
   if (viewId === "moduleAiReply" || viewId === "moduleAiImage" || viewId === "aiServices") {
     void refreshAi();
+  }
+  if (viewId === "moduleDeepReport") {
+    const module = findModule("deep_report");
+    if (module) fillDeepReportSettings(module);
+    void refreshDeepReportWorkspace();
   }
   if (viewId === "moduleChatSummary") {
     const module = findModule("chat_summary");
@@ -819,7 +833,7 @@ function renderDashboardKpis(data) {
     window.uiStudio?.onSettingsUpdated?.(tg.monitored_groups || []);
   }
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.10.4";
+    const versionText = project.version ? `v${project.version}` : "v1.11.0";
     const versionTextEl = document.getElementById("topbarVersionText");
     if (versionTextEl) {
       versionTextEl.textContent = versionText;
@@ -1022,6 +1036,9 @@ async function toggleModuleEnabled(moduleId, enabled) {
   }
   if (moduleId === "ai_reply" || moduleId === "ai_image") {
     await refreshAi();
+  }
+  if (moduleId === "deep_report" && document.getElementById("moduleDeepReport").classList.contains("active")) {
+    fillDeepReportSettings(result.module, enabled ? "模块已启用并实时生效" : "模块已禁用并实时生效");
   }
   if (moduleId === "chat_summary" && document.getElementById("moduleChatSummary").classList.contains("active")) {
     fillChatSummarySettings(result.module, enabled ? "模块已启用并实时生效" : "模块已禁用并实时生效");
@@ -2041,6 +2058,382 @@ async function saveGifConfig() {
   fillGifSettings(result.module.config || {});
   await refreshModules();
   return result;
+}
+
+let deepReportPollTimer = null;
+
+function fillDeepReportSettings(module, notice = "") {
+  const config = module.config || {};
+  const form = document.getElementById("deepReportSettingsForm");
+  if (!form) return;
+  setFormLines(form, "command_prefixes", config.command_prefixes || ["/report", "/深度报告", "深度报告"]);
+  setFormValue(form, "default_days", config.default_days ?? 5);
+  setFormValue(form, "default_limit", config.default_limit ?? 3000);
+  setFormValue(form, "max_limit", config.max_limit ?? 10000);
+  setFormValue(form, "min_required_messages", config.min_required_messages ?? 15);
+  setFormValue(form, "default_delivery", config.default_delivery || "saved_messages");
+  setFormValue(form, "max_saved_reports", config.max_saved_reports ?? 100);
+  form.elements.delete_command.checked = config.delete_command !== false;
+  setFormValue(form, "model", config.model || "");
+  setFormValue(form, "timeout_seconds", config.timeout_seconds ?? 240);
+  setFormValue(form, "max_tokens", config.max_tokens ?? 10000);
+  setFormValue(form, "admin_base_url", config.admin_base_url || "");
+  const stateTag = document.getElementById("deepReportModuleState");
+  if (stateTag) {
+    stateTag.textContent = module.enabled ? "模块已启用" : "模块未启用";
+    stateTag.className = `tag ${module.enabled ? "enabled" : "disabled"}`;
+  }
+  const saveState = document.getElementById("deepReportSaveState");
+  if (saveState) {
+    saveState.textContent = notice || "保存后新的深度报告指令与生成任务会实时生效。";
+  }
+}
+
+function collectDeepReportSettings() {
+  const form = document.getElementById("deepReportSettingsForm");
+  return {
+    command_prefixes: splitLines(form.elements.command_prefixes.value),
+    default_days: Number(form.elements.default_days.value || 5),
+    default_limit: Number(form.elements.default_limit.value || 3000),
+    max_limit: Number(form.elements.max_limit.value || 10000),
+    min_required_messages: Number(form.elements.min_required_messages.value || 15),
+    default_delivery: form.elements.default_delivery.value || "saved_messages",
+    max_saved_reports: Number(form.elements.max_saved_reports.value || 100),
+    delete_command: Boolean(form.elements.delete_command.checked),
+    model: form.elements.model.value.trim(),
+    timeout_seconds: Number(form.elements.timeout_seconds.value || 240),
+    max_tokens: Number(form.elements.max_tokens.value || 10000),
+    admin_base_url: form.elements.admin_base_url.value.trim(),
+  };
+}
+
+async function saveDeepReportConfig() {
+  const result = await putJson("/api/modules/deep_report", { config: collectDeepReportSettings() });
+  const index = state.modules.findIndex((module) => module.id === "deep_report");
+  if (index >= 0) state.modules[index] = result.module;
+  fillDeepReportSettings(result.module, result.ok ? "已保存，后续深度报告会使用新配置。" : "保存失败");
+  await refreshModules();
+  return result;
+}
+
+function initDeepReportControls() {
+  const genForm = document.getElementById("deepReportGenerateForm");
+  const modeSelect = document.getElementById("deepReportModeSelect");
+  const scopeSelect = document.getElementById("deepReportScopeSelect");
+  const chatSelect = document.getElementById("deepReportChatSelect");
+  const memberSelect = document.getElementById("deepReportMemberSelect");
+  const targetInput = document.getElementById("deepReportTargetInput");
+  const reloadMembersBtn = document.getElementById("deepReportReloadMembers");
+  const refreshListBtn = document.getElementById("deepReportRefreshList");
+  const reportList = document.getElementById("deepReportList");
+
+  const syncModeUi = () => {
+    const isMember = modeSelect && modeSelect.value === "member";
+    const pickerField = document.getElementById("deepReportMemberPickerField");
+    const targetField = document.getElementById("deepReportTargetInputField");
+    if (pickerField) pickerField.classList.toggle("is-hidden", !isMember);
+    if (targetField) targetField.classList.toggle("is-hidden", !isMember);
+    if (isMember && chatSelect && chatSelect.value) {
+      void loadDeepReportMembers(chatSelect.value);
+    }
+  };
+
+  const syncScopeUi = () => {
+    const scope = scopeSelect ? scopeSelect.value : "duration";
+    const daysField = document.getElementById("deepReportDaysField");
+    if (daysField) daysField.classList.toggle("is-hidden", scope !== "duration");
+  };
+
+  if (modeSelect) modeSelect.addEventListener("change", syncModeUi);
+  if (scopeSelect) scopeSelect.addEventListener("change", syncScopeUi);
+  if (chatSelect) {
+    chatSelect.addEventListener("change", () => {
+      if (modeSelect && modeSelect.value === "member" && chatSelect.value) {
+        void loadDeepReportMembers(chatSelect.value);
+      }
+    });
+  }
+  if (memberSelect && targetInput) {
+    memberSelect.addEventListener("change", () => {
+      if (memberSelect.value) targetInput.value = memberSelect.value;
+    });
+  }
+  if (reloadMembersBtn && chatSelect) {
+    reloadMembersBtn.addEventListener("click", () => {
+      if (chatSelect.value) void loadDeepReportMembers(chatSelect.value);
+    });
+  }
+  if (refreshListBtn) {
+    refreshListBtn.addEventListener("click", () => {
+      void refreshDeepReports();
+    });
+  }
+  if (genForm) {
+    genForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      void submitDeepReportGenerate();
+    });
+  }
+  if (reportList) {
+    reportList.addEventListener("click", (event) => {
+      const btn = event.target.closest("button[data-dr-action]");
+      if (!btn) return;
+      const action = btn.dataset.drAction;
+      const reportId = btn.dataset.reportId;
+      if (!reportId) return;
+      if (action === "resend") {
+        void resendDeepReportItem(reportId, btn);
+      } else if (action === "delete") {
+        void deleteDeepReportItem(reportId, btn);
+      }
+    });
+  }
+  syncModeUi();
+  syncScopeUi();
+}
+
+async function refreshDeepReportWorkspace() {
+  populateDeepReportChatOptions();
+  await refreshDeepReports();
+}
+
+function populateDeepReportChatOptions() {
+  const select = document.getElementById("deepReportChatSelect");
+  if (!select) return;
+  const prev = select.value;
+  const tg = (state.settings && state.settings.telegram) || {};
+  const groups = Array.isArray(tg.monitored_groups) ? tg.monitored_groups : [];
+  const metaMap = tg.monitored_group_meta || {};
+  if (!groups.length) {
+    select.innerHTML = '<option value="">尚未配置监听群聊（请先到「系统配置」添加群组）</option>';
+    return;
+  }
+  select.innerHTML = groups
+    .map((gid) => {
+      const key = String(gid);
+      const meta = metaMap[key] || {};
+      const title = meta.title ? `${meta.title} (${key})` : key;
+      return `<option value="${escapeHtml(key)}">${escapeHtml(title)}</option>`;
+    })
+    .join("");
+  if (prev && groups.map(String).includes(prev)) {
+    select.value = prev;
+  }
+  const modeSelect = document.getElementById("deepReportModeSelect");
+  if (modeSelect && modeSelect.value === "member" && select.value) {
+    void loadDeepReportMembers(select.value);
+  }
+}
+
+async function loadDeepReportMembers(chatId) {
+  const select = document.getElementById("deepReportMemberSelect");
+  if (!select || !chatId) return;
+  const form = document.getElementById("deepReportGenerateForm");
+  const days = form && form.elements.days ? Number(form.elements.days.value || 7) : 7;
+  select.innerHTML = '<option value="">正在加载该群活跃成员…</option>';
+  try {
+    const data = await getJson(
+      `/api/modules/deep_report/members?chat_id=${encodeURIComponent(chatId)}&days=${encodeURIComponent(Math.max(days, 7))}`
+    );
+    const members = Array.isArray(data.members) ? data.members : [];
+    if (!members.length) {
+      select.innerHTML = '<option value="">本地归档暂无成员记录（可在右侧手动输入 @用户名）</option>';
+      return;
+    }
+    select.innerHTML = [
+      '<option value="">— 选择活跃成员（自动填入右侧）—</option>',
+      ...members.map((item) => {
+        const ref = item.username ? `@${item.username}` : String(item.sender_id);
+        const text = `${item.label}${item.username ? ` (@${item.username})` : ""} · ${item.count} 条`;
+        return `<option value="${escapeHtml(ref)}">${escapeHtml(text)}</option>`;
+      }),
+    ].join("");
+  } catch (error) {
+    select.innerHTML = '<option value="">加载成员失败，可手动输入 @用户名 或 ID</option>';
+  }
+}
+
+async function submitDeepReportGenerate() {
+  const form = document.getElementById("deepReportGenerateForm");
+  const btn = document.getElementById("deepReportGenerateBtn");
+  const stateEl = document.getElementById("deepReportGenerateState");
+  if (!form || !btn) return;
+  const chatId = form.elements.chat_id.value.trim();
+  const mode = form.elements.mode.value;
+  const targetRef = form.elements.target_ref ? form.elements.target_ref.value.trim() : "";
+  if (!chatId) {
+    showToast("请先选择目标群聊", "error");
+    return;
+  }
+  if (mode === "member" && !targetRef) {
+    showToast("群友深度档案模式请选择或输入目标成员", "error");
+    return;
+  }
+  btn.disabled = true;
+  if (stateEl) stateEl.textContent = "正在提交深度报告生成任务……";
+  try {
+    const payload = {
+      chat_id: chatId,
+      mode,
+      target_ref: targetRef,
+      scope_kind: form.elements.scope_kind.value,
+      days: Number(form.elements.days.value || 5),
+      limit: Number(form.elements.limit.value || 5000),
+      question: form.elements.question.value.trim(),
+      delivery: form.elements.delivery.value,
+    };
+    const result = await postJson("/api/modules/deep_report/generate", payload);
+    if (!result.ok) {
+      throw new Error(result.error || "任务启动失败");
+    }
+    showToast("深度报告任务已启动，正在后台分析");
+    if (stateEl) stateEl.textContent = "任务已启动，下方将实时显示进度，完成后自动出现在历史报告中心。";
+    await refreshDeepReports();
+  } catch (error) {
+    showToast(error.message || "任务启动失败", "error");
+    if (stateEl) stateEl.textContent = `启动失败：${error.message || "未知错误"}`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function refreshDeepReports() {
+  try {
+    const data = await getJson("/api/modules/deep_report/reports?limit=100");
+    renderDeepReportJobs(Array.isArray(data.jobs) ? data.jobs : []);
+    renderDeepReportList(Array.isArray(data.reports) ? data.reports : []);
+    const hasRunning = (data.jobs || []).some((job) => job.status === "running" || job.status === "queued");
+    scheduleDeepReportPoll(hasRunning);
+  } catch (error) {
+    scheduleDeepReportPoll(false);
+  }
+}
+
+function scheduleDeepReportPoll(active) {
+  if (deepReportPollTimer) {
+    clearTimeout(deepReportPollTimer);
+    deepReportPollTimer = null;
+  }
+  const view = document.getElementById("moduleDeepReport");
+  if (!active || !view || !view.classList.contains("active")) return;
+  deepReportPollTimer = setTimeout(() => {
+    void refreshDeepReports();
+  }, 2500);
+}
+
+function renderDeepReportJobs(jobs) {
+  const host = document.getElementById("deepReportJobsList");
+  if (!host) return;
+  const visible = jobs.slice(0, 5);
+  if (!visible.length) {
+    host.classList.add("is-hidden");
+    host.innerHTML = "";
+    return;
+  }
+  host.classList.remove("is-hidden");
+  host.innerHTML = visible
+    .map((job) => {
+      const statusLabel = {
+        running: "分析中",
+        queued: "排队中",
+        completed: "已完成",
+        failed: "失败",
+      }[job.status] || job.status;
+      const modeTag = job.mode === "member" ? `群友档案 ${job.target_ref || ""}` : "全群复盘";
+      const pct = Math.max(0, Math.min(100, Number(job.progress_pct || 0)));
+      const previewLink =
+        job.status === "completed" && job.report_id
+          ? `<a class="ghost-btn" href="/reports/${encodeURIComponent(job.report_id)}" target="_blank" rel="noopener noreferrer">立即查看报告 ↗</a>`
+          : "";
+      return `
+        <div class="dr-job-item">
+          <div class="dr-job-head">
+            <strong>${escapeHtml(job.chat_title || String(job.chat_id))} · ${escapeHtml(modeTag)} (${escapeHtml(job.scope_label || "")})</strong>
+            <span class="tag ${job.status === "completed" ? "enabled" : job.status === "failed" ? "disabled" : ""}">${escapeHtml(statusLabel)} ${pct}%</span>
+          </div>
+          <div class="dr-progress-track"><div class="dr-progress-fill" style="width:${pct}%"></div></div>
+          <div class="dr-job-head">
+            <span class="hint">${escapeHtml(job.message || job.phase || "")}</span>
+            ${previewLink}
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function renderDeepReportList(reports) {
+  const host = document.getElementById("deepReportList");
+  if (!host) return;
+  if (!reports.length) {
+    host.innerHTML = '<div class="dr-empty">暂无已生成的深度报告。可在上方表单一键生成，或在群里发送 /report 触发。</div>';
+    return;
+  }
+  host.innerHTML = reports
+    .map((item) => {
+      const rid = String(item.report_id || "");
+      const modeLabel = item.mode === "member" ? "群友档案" : "群聊复盘";
+      const forensicTag = item.forensic_mode ? '<span class="tag enabled">法庭复盘</span>' : "";
+      const sizeKb = item.size_bytes ? `${Math.max(1, Math.round(item.size_bytes / 1024))} KB` : "";
+      const metaBits = [
+        item.chat_title || String(item.chat_id || ""),
+        item.time_span || item.scope_label || "",
+        item.total_messages ? `${Number(item.total_messages).toLocaleString()} 条消息` : "",
+        item.model ? `模型 ${item.model}` : "",
+        item.elapsed_seconds ? `${item.elapsed_seconds}s` : "",
+        sizeKb,
+        item.created_at || "",
+      ].filter(Boolean);
+      return `
+        <article class="dr-report-card">
+          <div class="dr-report-top">
+            <h4 class="dr-report-title">${escapeHtml(item.title || rid)}</h4>
+            <div class="dr-report-badges">
+              <span class="tag">${escapeHtml(modeLabel)}</span>
+              ${forensicTag}
+            </div>
+          </div>
+          ${item.verdict ? `<p class="dr-report-verdict">${escapeHtml(item.verdict)}</p>` : ""}
+          <div class="dr-report-meta">${metaBits.map((b) => `<span>${escapeHtml(b)}</span>`).join("")}</div>
+          <div class="dr-report-actions">
+            <a class="ghost-btn" href="/reports/${encodeURIComponent(rid)}" target="_blank" rel="noopener noreferrer">在线预览 ↗</a>
+            <a class="ghost-btn" href="/reports/${encodeURIComponent(rid)}?download=1">下载离线 HTML</a>
+            <button type="button" class="ghost-btn" data-dr-action="resend" data-report-id="${escapeHtml(rid)}">推送收藏夹</button>
+            <button type="button" class="ghost-btn danger-btn" data-dr-action="delete" data-report-id="${escapeHtml(rid)}">删除</button>
+          </div>
+        </article>
+      `;
+    })
+    .join("");
+}
+
+async function resendDeepReportItem(reportId, btn) {
+  btn.disabled = true;
+  try {
+    const res = await postJson(`/api/modules/deep_report/reports/${encodeURIComponent(reportId)}/resend`, {
+      delivery: "saved_messages",
+    });
+    if (!res.ok) throw new Error(res.error || "推送失败");
+    showToast("已重新推送离线 HTML 报告到收藏夹");
+  } catch (error) {
+    showToast(error.message || "推送失败", "error");
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function deleteDeepReportItem(reportId, btn) {
+  if (!window.confirm("确定永久删除这份深度报告吗？")) return;
+  btn.disabled = true;
+  try {
+    const res = await postJson(`/api/modules/deep_report/reports/${encodeURIComponent(reportId)}/delete`, {});
+    if (!res.ok) throw new Error(res.error || "删除失败");
+    showToast("报告已删除");
+    await refreshDeepReports();
+  } catch (error) {
+    showToast(error.message || "删除失败", "error");
+    btn.disabled = false;
+  }
 }
 
 function fillChatSummarySettings(module, notice = "") {
@@ -4505,7 +4898,7 @@ function renderTopbarVersionUpdateIndicator() {
 
   const project = state.status?.project || {};
   const update = state.imageUpdate || changelogState.data?.update || null;
-  const versionText = project.version ? `v${project.version}` : "v1.10.4";
+  const versionText = project.version ? `v${project.version}` : "v1.11.0";
   const hasUpdate = Boolean(update?.update_available && update?.latest_tag);
 
   topbarVersion.classList.toggle("has-update", hasUpdate);
@@ -4706,9 +5099,9 @@ function renderChangelogDialog() {
 
   const data = changelogState.data;
   const update = state.imageUpdate || data?.update || null;
-  const fallbackVersion = String(state.status?.project?.version || "1.10.4").replace(/^v/i, "");
+  const fallbackVersion = String(state.status?.project?.version || "1.11.0").replace(/^v/i, "");
   const currentVersion = String(data?.current_version || fallbackVersion).replace(/^v/i, "");
-  const currentTag = currentVersion ? `v${currentVersion}` : "v1.10.4";
+  const currentTag = currentVersion ? `v${currentVersion}` : "v1.11.0";
   if (badgeEl) badgeEl.textContent = `当前 ${currentTag}`;
   if (subtitleEl && data?.intro) subtitleEl.textContent = data.intro;
   if (refreshBtn) {
@@ -6453,6 +6846,7 @@ async function refreshSettings() {
     updateGroupCount();
   }
   window.uiStudio?.onSettingsUpdated?.(data.telegram?.monitored_groups || []);
+  populateDeepReportChatOptions();
 }
 
 let tgQrPollTimer = null;

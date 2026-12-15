@@ -965,7 +965,7 @@ class ChatHistoryStore:
         numeric_chat_id = _as_int(chat_id)
         if numeric_chat_id is None:
             return []
-        bounded_limit = max(1, min(int(limit or 200), 10000))
+        bounded_limit = max(1, min(int(limit or 200), 20000))
         min_id = _as_int(min_message_id) if min_message_id is not None else None
         max_id = _as_int(max_message_id) if max_message_id is not None else None
 
@@ -1060,6 +1060,114 @@ class ChatHistoryStore:
                 for row in rows:
                     result[int(row[0])] = (str(row[1] or ""), str(row[2] or ""))
         return result
+
+    def get_active_senders(
+        self,
+        chat_id: Any,
+        *,
+        since_ts: float | None = None,
+        limit: int = 60,
+    ) -> list[dict[str, Any]]:
+        """Return most active senders in a chat with cached profile names."""
+        if not self.config.enabled or not self.path.exists():
+            return []
+        numeric_chat_id = _as_int(chat_id)
+        if numeric_chat_id is None:
+            return []
+        bounded_limit = max(1, min(int(limit or 60), 200))
+        clauses = ["m.chat_id = ?", "m.sender_id IS NOT NULL"]
+        params: list[Any] = [numeric_chat_id]
+        if since_ts is not None:
+            clauses.append("(m.sent_at IS NULL OR m.sent_at >= ?)")
+            params.append(float(since_ts))
+        where_sql = " AND ".join(clauses)
+        params.append(bounded_limit)
+        with self._read_lock:
+            if self._closed:
+                return []
+            rows = self._connect_read().execute(
+                f"""
+                SELECT
+                    m.sender_id,
+                    COUNT(*) AS msg_count,
+                    COALESCE(p.username, ''),
+                    COALESCE(p.display_name, ''),
+                    MAX(m.sent_at) AS last_sent_at
+                FROM chat_messages m
+                LEFT JOIN chat_sender_profiles p ON p.sender_id = m.sender_id
+                WHERE {where_sql}
+                GROUP BY m.sender_id
+                ORDER BY msg_count DESC, last_sent_at DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            sid = int(row[0])
+            username = str(row[2] or "").strip().lstrip("@")
+            display_name = str(row[3] or "").strip()
+            label = display_name or (f"@{username}" if username else f"用户 {sid}")
+            items.append(
+                {
+                    "sender_id": sid,
+                    "count": int(row[1] or 0),
+                    "username": username,
+                    "display_name": display_name,
+                    "label": label,
+                    "last_sent_at": float(row[4]) if row[4] is not None else None,
+                }
+            )
+        return items
+
+    def resolve_sender_id_by_ref(self, chat_id: Any, ref: str) -> int | None:
+        """Resolve a numeric ID, @username, or cached display name against local archive."""
+        if not self.config.enabled or not self.path.exists():
+            return None
+        cleaned = (ref or "").strip()
+        if not cleaned:
+            return None
+        numeric = _as_int(cleaned)
+        if numeric is not None:
+            return numeric
+        numeric_chat_id = _as_int(chat_id)
+        if numeric_chat_id is None:
+            return None
+        needle = cleaned.lstrip("@").lower()
+        with self._read_lock:
+            if self._closed:
+                return None
+            row = self._connect_read().execute(
+                """
+                SELECT m.sender_id, COUNT(*) AS cnt
+                FROM chat_messages m
+                JOIN chat_sender_profiles p ON p.sender_id = m.sender_id
+                WHERE m.chat_id = ?
+                  AND (LOWER(p.username) = ? OR LOWER(p.display_name) = ?)
+                GROUP BY m.sender_id
+                ORDER BY cnt DESC
+                LIMIT 1
+                """,
+                (numeric_chat_id, needle, needle),
+            ).fetchone()
+            if row is not None and row[0] is not None:
+                return int(row[0])
+            row = self._connect_read().execute(
+                """
+                SELECT m.sender_id, COUNT(*) AS cnt
+                FROM chat_messages m
+                JOIN chat_sender_profiles p ON p.sender_id = m.sender_id
+                WHERE m.chat_id = ?
+                  AND (LOWER(p.username) LIKE ? OR LOWER(p.display_name) LIKE ?)
+                GROUP BY m.sender_id
+                ORDER BY cnt DESC
+                LIMIT 1
+                """,
+                (numeric_chat_id, f"%{needle}%", f"%{needle}%"),
+            ).fetchone()
+            if row is not None and row[0] is not None:
+                return int(row[0])
+        return None
 
     def get_messages_by_ids(
         self,

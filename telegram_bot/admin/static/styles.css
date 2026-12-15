@@ -9042,6 +9042,151 @@ svg.ui-badge-svg .ico-line {
   word-break: break-all;
 }
 
+/* Deep Report workspace */
+.inline-field-row {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.inline-field-row select {
+  flex: 1;
+  min-width: 0;
+}
+
+.dr-generate-actions {
+  display: flex;
+  flex-direction: row !important;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.dr-job-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  margin-top: 1rem;
+  padding-top: 0.85rem;
+  border-top: 1px solid var(--border);
+}
+
+.dr-job-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.7rem 0.85rem;
+  border-radius: 0.72rem;
+  background: var(--surface-recessed);
+  border: 1px solid var(--border);
+}
+
+.dr-job-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  font-size: 0.84rem;
+}
+
+.dr-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.dr-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 240ms ease;
+}
+
+.dr-report-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.dr-empty {
+  padding: 1.4rem 1rem;
+  text-align: center;
+  color: var(--muted);
+  font-size: 0.88rem;
+  border-radius: 0.72rem;
+  border: 1px dashed var(--border-strong);
+}
+
+.dr-report-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  padding: 0.9rem 1rem;
+  border-radius: 0.82rem;
+  background: var(--surface-recessed);
+  border: 1px solid var(--border);
+  transition: border-color 140ms ease;
+}
+
+.dr-report-card:hover {
+  border-color: var(--border-strong);
+}
+
+.dr-report-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.dr-report-title {
+  margin: 0;
+  font-size: 0.96rem;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.38;
+}
+
+.dr-report-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  flex-shrink: 0;
+}
+
+.dr-report-verdict {
+  margin: 0;
+  font-size: 0.84rem;
+  color: var(--ink-secondary);
+  line-height: 1.55;
+}
+
+.dr-report-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.9rem;
+  font-size: 0.77rem;
+  color: var(--muted);
+}
+
+.dr-report-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+  padding-top: 0.25rem;
+}
+
+.dr-report-actions a.ghost-btn,
+.dr-report-actions button.ghost-btn {
+  text-decoration: none;
+  font-size: 0.8rem;
+  padding: 0.34rem 0.7rem;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

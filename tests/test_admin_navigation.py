@@ -613,6 +613,44 @@ def test_chat_summary_admin_view_and_bindings() -> None:
         assert f'name="{field}"' in index_html
 
 
+def test_deep_report_admin_view_and_bindings() -> None:
+    admin_static = ROOT / "telegram_bot" / "admin" / "static"
+    index_html = (admin_static / "index.html").read_text(encoding="utf-8")
+    app_js = (admin_static / "app.js").read_text(encoding="utf-8")
+    ui_studio_js = (admin_static / "ui_studio.js").read_text(encoding="utf-8")
+
+    assert 'deep_report: "moduleDeepReport"' in app_js
+    assert 'moduleDeepReport: "deep_report"' in app_js
+    assert 'moduleDeepReport: ["深度报告"' in app_js
+    assert 'data-view="moduleDeepReport"' in index_html
+    assert 'id="moduleDeepReport"' in index_html
+    assert 'data-icon="deep_report"' in index_html
+    assert 'id="deepReportSettingsForm"' in index_html
+    assert 'id="deepReportGenerateForm"' in index_html
+    assert 'id="saveDeepReportConfig"' in index_html
+    assert "fillDeepReportSettings" in app_js
+    assert "collectDeepReportSettings" in app_js
+    assert "saveDeepReportConfig" in app_js
+    assert 'id: "moduleDeepReport"' in ui_studio_js
+    assert 'if (viewId === "moduleDeepReport")' in ui_studio_js
+    for field in (
+        "command_prefixes",
+        "default_days",
+        "default_limit",
+        "max_limit",
+        "min_required_messages",
+        "default_delivery",
+        "max_saved_reports",
+        "delete_command",
+        "model",
+        "timeout_seconds",
+        "max_tokens",
+        "admin_base_url",
+    ):
+        assert f'name="{field}"' in index_html
+
+
+
 
 
 

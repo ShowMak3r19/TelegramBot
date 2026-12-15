@@ -220,6 +220,9 @@ class AdminServer:
                 if parsed.path.startswith("/api/"):
                     self._handle_api_get(parsed)
                     return
+                if parsed.path.startswith("/reports/"):
+                    self._serve_deep_report(parsed)
+                    return
                 self._serve_static(parsed.path, static_dir)
 
             def do_POST(self) -> None:
@@ -440,6 +443,19 @@ class AdminServer:
                         self.send_header("Content-Length", str(len(payload)))
                         self.end_headers()
                         self.wfile.write(payload)
+                elif parsed.path == "/api/modules/deep_report/reports":
+                    try:
+                        limit = max(1, min(int(query.get("limit", ["100"])[0]), 200))
+                    except ValueError:
+                        limit = 100
+                    self._json(app.list_deep_reports(limit=limit))
+                elif parsed.path == "/api/modules/deep_report/members":
+                    chat_id = query.get("chat_id", [""])[0]
+                    try:
+                        days = max(0, min(int(query.get("days", ["7"])[0]), 90))
+                    except ValueError:
+                        days = 7
+                    self._json(app.list_deep_report_group_members(chat_id, days=days))
                 elif parsed.path.startswith("/api/modules/"):
                     module_id = parsed.path.rsplit("/", 1)[-1]
                     module = app.modules.get(module_id)
@@ -665,6 +681,46 @@ class AdminServer:
                              "module": module.card.__dict__ if module else None},
                             status,
                         )
+                    elif parsed.path == "/api/modules/deep_report/generate":
+                        body = self._body_json()
+                        try:
+                            days_raw = body.get("days")
+                            limit_raw = body.get("limit")
+                            days_val = int(days_raw) if days_raw not in (None, "") else None
+                            limit_val = int(limit_raw) if limit_raw not in (None, "") else None
+                        except (TypeError, ValueError):
+                            self._json({"ok": False, "error": "天数或条数参数格式无效"}, HTTPStatus.BAD_REQUEST)
+                            return
+                        result = app.start_deep_report_job(
+                            chat_id=str(body.get("chat_id") or "").strip(),
+                            mode=str(body.get("mode") or "group").strip(),
+                            target_ref=str(body.get("target_ref") or "").strip(),
+                            scope_kind=str(body.get("scope_kind") or "duration").strip(),
+                            days=days_val,
+                            limit=limit_val,
+                            question=str(body.get("question") or "").strip(),
+                            delivery=str(body.get("delivery") or "admin_only").strip(),
+                        )
+                        status = HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST
+                        self._json(result, status)
+                    elif parsed.path.startswith("/api/modules/deep_report/reports/") and parsed.path.endswith("/delete"):
+                        parts = [seg for seg in parsed.path.split("/") if seg]
+                        if len(parts) != 6:
+                            self.send_error(HTTPStatus.NOT_FOUND)
+                            return
+                        result = app.delete_deep_report(parts[4])
+                        self._json(result, HTTPStatus.OK if result.get("ok") else HTTPStatus.NOT_FOUND)
+                    elif parsed.path.startswith("/api/modules/deep_report/reports/") and parsed.path.endswith("/resend"):
+                        parts = [seg for seg in parsed.path.split("/") if seg]
+                        if len(parts) != 6:
+                            self.send_error(HTTPStatus.NOT_FOUND)
+                            return
+                        body = self._body_json()
+                        delivery = str(body.get("delivery") or "saved_messages").strip()
+                        if delivery not in {"saved_messages", "current_chat"}:
+                            delivery = "saved_messages"
+                        result = app.resend_deep_report(parts[4], delivery=delivery)
+                        self._json(result, HTTPStatus.OK if result.get("ok") else HTTPStatus.CONFLICT)
                     elif parsed.path == "/api/modules/group_moderation/unkick":
                         body = self._body_json()
                         result = app.unkick_group_moderation_target(
@@ -846,6 +902,19 @@ class AdminServer:
                     except Exception as exc:
                         logger.exception("Failed to update UI preferences")
                         self._json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                elif parsed.path == "/api/modules/deep_report/reports":
+                    try:
+                        limit = max(1, min(int(query.get("limit", ["100"])[0]), 200))
+                    except ValueError:
+                        limit = 100
+                    self._json(app.list_deep_reports(limit=limit))
+                elif parsed.path == "/api/modules/deep_report/members":
+                    chat_id = query.get("chat_id", [""])[0]
+                    try:
+                        days = max(0, min(int(query.get("days", ["7"])[0]), 90))
+                    except ValueError:
+                        days = 7
+                    self._json(app.list_deep_report_group_members(chat_id, days=days))
                 elif parsed.path.startswith("/api/modules/"):
                     module_id = parsed.path.rsplit("/", 1)[-1]
                     try:
@@ -911,6 +980,39 @@ class AdminServer:
                 if target.suffix in {".html", ".css", ".js", ".webmanifest"}:
                     extra_headers["Pragma"] = "no-cache"
                 self._send_payload(data, content_type, headers=extra_headers, precompressed_gzip=gz_data)
+
+            def _serve_deep_report(self, parsed: urllib.parse.ParseResult) -> None:
+                parts = [seg for seg in parsed.path.split("/") if seg]
+                if len(parts) != 2 or parts[0] != "reports":
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                    return
+                report_id = parts[1]
+                if report_id.endswith(".html"):
+                    report_id = report_id[:-5]
+                found = app.get_deep_report_file(report_id)
+                if found is None:
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                    return
+                html_path, meta = found
+                try:
+                    data = html_path.read_bytes()
+                except OSError:
+                    self.send_error(HTTPStatus.NOT_FOUND)
+                    return
+                query = urllib.parse.parse_qs(parsed.query)
+                is_download = query.get("download", ["0"])[0] in {"1", "true", "yes"}
+                headers = {
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                }
+                if is_download:
+                    raw_name = str(meta.get("filename") or f"{report_id}.html").strip()
+                    ascii_fallback = f"{report_id}.html"
+                    encoded_name = urllib.parse.quote(raw_name)
+                    headers["Content-Disposition"] = (
+                        f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_name}'
+                    )
+                self._send_payload(data, "text/html; charset=utf-8", headers=headers)
 
             def _download_log(self, name: str) -> None:
                 log_dir = (app.project_root / app.config.logs.dir).resolve()

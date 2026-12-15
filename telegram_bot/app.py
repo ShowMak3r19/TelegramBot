@@ -54,6 +54,7 @@ _MODULE_CONFIG_ATTRS: dict[str, str] = {
     "word_cloud": "word_cloud",
     "user_profile": "user_profile",
     "chat_summary": "chat_summary",
+    "deep_report": "deep_report",
     "quote": "quote",
     "chat_games": "chat_games",
     "magnet_import": "magnet_import",
@@ -117,6 +118,13 @@ class TelegramBotApplication:
         rex_widget_sync = self.modules.get("rex_widget_sync")
         if rex_widget_sync is not None and hasattr(rex_widget_sync, "set_history_reader"):
             rex_widget_sync.set_history_reader(self.telegram.iter_history_messages)
+        deep_report = self.modules.get("deep_report")
+        if deep_report is not None and hasattr(deep_report, "set_telegram_helpers"):
+            deep_report.set_telegram_helpers(
+                send_message=self.telegram.send_message,
+                send_file=self.telegram.send_file,
+                get_client=lambda: self.telegram.client if self.telegram.connected else None,
+            )
         self.admin = AdminServer(self)
         self.notifications = NotificationCenter(self)
         self.update_checker = ImageUpdateChecker(
@@ -844,6 +852,99 @@ class TelegramBotApplication:
             return {"ok": False, "error": "群组管理模块不可用"}
         return module.clear_external_corpus()
 
+    def list_deep_reports(self, *, limit: int = 100) -> dict[str, Any]:
+        module = self.modules.get("deep_report")
+        if module is None or not hasattr(module, "list_reports"):
+            return {"ok": False, "error": "深度报告模块不可用", "reports": [], "jobs": []}
+        return {
+            "ok": True,
+            "reports": module.list_reports(limit=limit),
+            "jobs": module.list_jobs() if hasattr(module, "list_jobs") else [],
+        }
+
+    def get_deep_report_file(self, report_id: str) -> tuple[Path, dict[str, Any]] | None:
+        module = self.modules.get("deep_report")
+        if module is None or not hasattr(module, "get_report_html_path"):
+            return None
+        html_path = module.get_report_html_path(report_id)
+        if html_path is None:
+            return None
+        meta = module.get_report_metadata(report_id) or {"report_id": report_id, "filename": f"{report_id}.html"}
+        return html_path, meta
+
+    def delete_deep_report(self, report_id: str) -> dict[str, Any]:
+        module = self.modules.get("deep_report")
+        if module is None or not hasattr(module, "delete_report"):
+            return {"ok": False, "error": "深度报告模块不可用"}
+        deleted = bool(module.delete_report(report_id))
+        if not deleted:
+            return {"ok": False, "error": "报告不存在或已被删除"}
+        return {"ok": True, "report_id": report_id}
+
+    def list_deep_report_group_members(self, chat_id: str, *, days: int = 7, limit: int = 60) -> dict[str, Any]:
+        module = self.modules.get("deep_report")
+        if module is None or not hasattr(module, "list_group_members"):
+            return {"ok": False, "error": "深度报告模块不可用", "members": []}
+        try:
+            numeric_chat_id = int(str(chat_id).strip())
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "无效的群组 ID", "members": []}
+        members = module.list_group_members(numeric_chat_id, days=days, limit=limit)
+        return {"ok": True, "chat_id": numeric_chat_id, "members": members}
+
+    def start_deep_report_job(
+        self,
+        *,
+        chat_id: str,
+        mode: str = "group",
+        target_ref: str = "",
+        scope_kind: str = "duration",
+        days: int | None = None,
+        limit: int | None = None,
+        question: str = "",
+        delivery: str = "admin_only",
+    ) -> dict[str, Any]:
+        module = self.modules.get("deep_report")
+        if module is None or not hasattr(module, "start_admin_job"):
+            return {"ok": False, "error": "深度报告模块不可用"}
+        try:
+            numeric_chat_id = int(str(chat_id).strip())
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "请先选择有效的目标群聊"}
+        if str(mode).strip().lower() == "member" and not str(target_ref or "").strip():
+            return {"ok": False, "error": "群友深度档案模式请先选择目标成员或输入 @用户名 / ID"}
+        if self.loop is None:
+            return {"ok": False, "error": "服务事件循环未就绪，请稍后重试"}
+        job = self._call_on_loop(
+            lambda: module.start_admin_job(
+                chat_id=numeric_chat_id,
+                mode=mode,
+                target_ref=target_ref,
+                scope_kind=scope_kind,
+                days=days,
+                limit=limit,
+                question=question,
+                delivery=delivery,
+            )
+        )
+        return {"ok": True, "job": job.to_dict()}
+
+    def resend_deep_report(self, report_id: str, *, delivery: str = "saved_messages") -> dict[str, Any]:
+        module = self.modules.get("deep_report")
+        if module is None or not hasattr(module, "resend_report"):
+            return {"ok": False, "error": "深度报告模块不可用"}
+        if self.loop is None:
+            return {"ok": False, "error": "服务事件循环未就绪"}
+        future = asyncio.run_coroutine_threadsafe(
+            module.resend_report(report_id, delivery=delivery),
+            self.loop,
+        )
+        try:
+            meta = future.result(timeout=45)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        return {"ok": True, "report": meta}
+
     def query_magnet_channel_history(
         self,
         *,
@@ -1068,6 +1169,8 @@ class TelegramBotApplication:
                 self.config.user_profile = module.config
             if module_id == "chat_summary" and hasattr(module, "config"):
                 self.config.chat_summary = module.config
+            if module_id == "deep_report" and hasattr(module, "config"):
+                self.config.deep_report = module.config
             if module_id == "quote" and hasattr(module, "config"):
                 self.config.quote = module.config
             if module_id == "chat_games" and hasattr(module, "config"):

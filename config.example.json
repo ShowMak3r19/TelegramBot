@@ -1,6 +1,6 @@
 {
   "project_name": "Telebot",
-  "version": "1.10.4",
+  "version": "1.11.0",
   "admin": {
     "host": "127.0.0.1",
     "port": 8088,
@@ -52,6 +52,7 @@
     "send_red_packet": false,
     "ai_reply": false,
     "chat_summary": false,
+    "deep_report": false,
     "ai_image": false,
     "ai_decrypt": false,
     "gif": false,
@@ -294,6 +295,26 @@
     "timeout_seconds": 180.0,
     "max_tokens": 4000,
     "system_prompt": "你是专业的 Telegram 群聊分析助手，擅长从大量多人聊天记录中梳理脉络、归纳话题与分歧，并针对用户的具体问题给出清晰、客观、有理有据的回答。请严格依据聊天记录作答，准确区分发言人与回复关系，不编造记录里不存在的事实；若记录中未涉及相关内容请直接说明。默认使用简体中文，层次清晰、重点突出。"
+  },
+  "deep_report": {
+    "command_prefixes": [
+      "/report",
+      "/深度报告",
+      "深度报告"
+    ],
+    "default_days": 5,
+    "default_limit": 3000,
+    "max_limit": 10000,
+    "min_required_messages": 15,
+    "default_delivery": "saved_messages",
+    "delete_command": true,
+    "model": "",
+    "timeout_seconds": 240.0,
+    "max_tokens": 10000,
+    "max_saved_reports": 100,
+    "reports_dir": "runtime/data/deep_reports",
+    "admin_base_url": "",
+    "enable_vision": false
   },
   "quote": {
     "command_prefixes": [

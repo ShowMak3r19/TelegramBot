@@ -18,6 +18,7 @@ from .chat_games import ChatGamesModule
 from .chat_history_query import ChatHistoryQueryModule
 from .chat_summary import ChatSummaryModule
 from .checkin import CheckinModule
+from .deep_report import DeepReportModule
 from .gif import GifModule
 from .group_moderation import GroupModerationModule
 from .magnet_import import MagnetImportModule
@@ -179,6 +180,26 @@ def create_default_registry(
             ),
             config.ai,
             project_root,
+        )
+    )
+    registry.register(
+        DeepReportModule(
+            ModuleCard(
+                id="deep_report",
+                name="深度报告",
+                description="统一群友深度档案与群聊深度复盘引擎，结合全群上下文与本地量化图表生成离线交互式 HTML 报告。",
+                category="ai",
+                enabled=config.modules.deep_report,
+                config=asdict(config.deep_report),
+            ),
+            config.deep_report,
+            config.ai,
+            project_root,
+            chat_history,
+            config.telegram,
+            config.user_profile,
+            config.chat_summary,
+            app_config=config,
         )
     )
     registry.register(

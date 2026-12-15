@@ -67,6 +67,7 @@
     { id: "moduleSendRedPacket", label: "发红包", icon: "send_red_packet", category: "互动与红包", moduleId: "send_red_packet" },
     { id: "moduleChatGames", label: "聊天小游戏", icon: "chat_games", category: "互动与红包", moduleId: "chat_games" },
     { id: "moduleAiReply", label: "AI 自动回复", icon: "ai_reply", category: "AI 能力", moduleId: "ai_reply" },
+    { id: "moduleDeepReport", label: "深度报告", icon: "deep_report", category: "AI 能力", moduleId: "deep_report" },
     { id: "moduleChatSummary", label: "群聊分析", icon: "chat_summary", category: "AI 能力", moduleId: "chat_summary" },
     { id: "moduleUserProfile", label: "群友画像", icon: "user_profile", category: "AI 能力", moduleId: "user_profile" },
     { id: "moduleAiImage", label: "AI 生图", icon: "ai_image", category: "AI 能力", moduleId: "ai_image" },
@@ -93,7 +94,7 @@
     return [
       { id: "g_overview", title: "仪表盘", items: ["dashboard", "modules"] },
       { id: "g_interactive", title: "互动与红包", items: ["moduleRedPacket", "moduleSendRedPacket", "moduleChatGames"] },
-      { id: "g_ai", title: "AI 能力", items: ["moduleAiReply", "moduleChatSummary", "moduleUserProfile", "moduleAiImage", "moduleAiDecrypt"] },
+      { id: "g_ai", title: "AI 能力", items: ["moduleAiReply", "moduleDeepReport", "moduleChatSummary", "moduleUserProfile", "moduleAiImage", "moduleAiDecrypt"] },
       { id: "g_media", title: "媒体与效率", items: ["moduleGif", "moduleWordCloud", "moduleQuote", "moduleCheckin", "moduleAutoForward", "moduleGroupModeration", "moduleChatHistoryQuery"] },
       { id: "g_sync", title: "同步与导入", items: ["moduleMagnetImport", "moduleRexWidgetSync", "moduleNonoAvatarSync"] },
       { id: "g_system", title: "设置中心", items: ["sidebarArrange", "settings", "aiServices", "aiUsage"] },
@@ -2324,6 +2325,58 @@
         </div>
       `;
       bindSummaryHubClicks(host, allModalCards, viewId);
+      return;
+    }
+
+    if (viewId === "moduleDeepReport") {
+      const form = document.getElementById("deepReportSettingsForm");
+      if (!form) return;
+      const sections = Array.from(form.querySelectorAll(":scope > .section-card"));
+      sections.forEach((s) => s.classList.add("modal-card-source"));
+      const host = ensureSummaryHost(form, sections[0], "moduleDeepReport");
+      const cmds = firstLines(formVal("deepReportSettingsForm", "command_prefixes"), 3);
+      const deliveryMap = {
+        saved_messages: "私发收藏夹",
+        current_chat: "直接发群",
+        admin_only: "仅存后台",
+      };
+      const deliveryText = deliveryMap[String(formVal("deepReportSettingsForm", "default_delivery") || "saved_messages")] || "私发收藏夹";
+      const modelOverride = String(formVal("deepReportSettingsForm", "model") || "").trim();
+      const baseUrl = String(formVal("deepReportSettingsForm", "admin_base_url") || "").trim();
+
+      host.innerHTML = `
+        <div class="summary-hub-group">
+          <div class="summary-hub-label"><span>深度报告参数配置</span><small class="hint">点击卡片编辑触发命令、默认交付策略与推理模型</small></div>
+          <div class="summary-card-grid">
+            ${makeSummaryCardHtml({
+              icon: "deep_report",
+              title: "触发指令与默认交付策略",
+              desc: "支持独立命令以及在画像/群聊分析命令后追加 report 触发，默认群内零痕迹私发收藏夹。",
+              pillText: deliveryText,
+              pillKind: "ok",
+              chips: [
+                ...cmds,
+                `默认 ${formVal("deepReportSettingsForm", "default_days") || 5} 天`,
+                `上限 ${formVal("deepReportSettingsForm", "max_limit") || 10000} 条`,
+              ],
+              sectionIdx: 0,
+            })}
+            ${makeSummaryCardHtml({
+              icon: "spark",
+              title: "推理模型与在线预览地址",
+              desc: baseUrl ? `已配置在线预览链接：${clipText(baseUrl, 48)}` : "可单独指定强推理模型与后台在线预览域名",
+              pillText: modelOverride || "跟随默认模型",
+              pillKind: "accent",
+              chips: [
+                `超时 ${formVal("deepReportSettingsForm", "timeout_seconds") || 240}s`,
+                `Tokens ${formVal("deepReportSettingsForm", "max_tokens") || 10000}`,
+              ],
+              sectionIdx: 1,
+            })}
+          </div>
+        </div>
+      `;
+      bindSummaryHubClicks(host, sections, viewId);
       return;
     }
 

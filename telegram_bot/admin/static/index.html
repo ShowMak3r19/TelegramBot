@@ -91,8 +91,8 @@
                 <span id="sidebarTgDot" class="pulse-dot" aria-hidden="true"></span>
                 <span id="sidebarTgState">连接中</span>
               </button>
-              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.10.4，点击查看更新日志" aria-haspopup="dialog">
-                <span id="topbarVersionText">v1.10.4</span>
+              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.11.0，点击查看更新日志" aria-haspopup="dialog">
+                <span id="topbarVersionText">v1.11.0</span>
                 <span id="topbarVersionBadge" class="version-update-badge hidden" aria-hidden="true">新</span>
               </button>
               <div class="service-cluster">
@@ -167,6 +167,9 @@
               <div class="nav-section-title">AI 能力</div>
               <button class="nav-item" data-view="moduleAiReply" data-module-nav="ai_reply" data-tooltip="AI 自动回复">
                 <span class="nav-ico" data-icon="ai_reply"></span><span class="nav-label">AI 自动回复</span><span class="nav-dot" aria-hidden="true"></span>
+              </button>
+              <button class="nav-item" data-view="moduleDeepReport" data-module-nav="deep_report" data-tooltip="深度报告">
+                <span class="nav-ico" data-icon="deep_report"></span><span class="nav-label">深度报告</span><span class="nav-dot" aria-hidden="true"></span>
               </button>
               <button class="nav-item" data-view="moduleChatSummary" data-module-nav="chat_summary" data-tooltip="群聊分析">
                 <span class="nav-ico" data-icon="chat_summary"></span><span class="nav-label">群聊分析</span><span class="nav-dot" aria-hidden="true"></span>
@@ -545,6 +548,199 @@
               </section>
             </aside>
           </form>
+        </section>
+
+        <!-- ==================== MODULE: DEEP REPORT ==================== -->
+        <section id="moduleDeepReport" class="view" data-module-view="deep_report" data-save-btn="saveDeepReportConfig">
+          <div class="module-banner">
+            <div class="module-banner-meta">
+              <label class="switch module-inline-switch" title="启用或禁用深度报告">
+                <input type="checkbox" data-module-toggle="deep_report" aria-label="深度报告总开关" />
+                <span></span>
+              </label>
+              <div class="banner-tags red-packet-summary">
+                <span id="deepReportModuleState" class="tag">模块状态</span>
+                <span class="tag">群友深度档案</span>
+                <span class="tag">群聊全景复盘</span>
+                <span class="tag">交互式 HTML 报告</span>
+              </div>
+            </div>
+            <div class="module-actions">
+              <button type="button" class="ghost-btn" data-jump-view="aiServices">AI 服务连接</button>
+              <button id="saveDeepReportConfig" class="primary" type="button">保存报告配置</button>
+            </div>
+          </div>
+
+          <div class="profile-process" aria-label="深度报告执行流程">
+            <div class="step-card"><span class="step-num">01</span><div><strong>全群取样</strong><small>锁定跨度与多方争论窗口</small></div></div>
+            <div class="step-card"><span class="step-num">02</span><div><strong>本地量化</strong><small>精确统计排行、趋势与指纹</small></div></div>
+            <div class="step-card"><span class="step-num">03</span><div><strong>深度推理</strong><small>事实核查、争论复盘与评分</small></div></div>
+            <div class="step-card"><span class="step-num">04</span><div><strong>离线交付</strong><small>后台预览与收藏夹附件双通道</small></div></div>
+          </div>
+
+          <div class="workspace-layout">
+            <div class="workspace-main">
+              <div class="section-stack">
+                <section id="deepReportGenerateCard" class="section-card">
+                  <div class="section-head">
+                    <div>
+                      <h3>一键生成深度报告</h3>
+                      <p class="hint">直接从已归档的监控群聊生成单人深度档案或全群深度复盘，完成后自动归档到下方报告中心。</p>
+                    </div>
+                  </div>
+                  <form id="deepReportGenerateForm" class="setting-form form-grid cols-3">
+                    <label class="field span-2">
+                      <span>目标群聊</span>
+                      <select id="deepReportChatSelect" name="chat_id">
+                        <option value="">请先选择已监控的群聊</option>
+                      </select>
+                    </label>
+                    <label class="field">
+                      <span>报告模式</span>
+                      <select id="deepReportModeSelect" name="mode">
+                        <option value="group">全群深度复盘</option>
+                        <option value="member">群友深度档案</option>
+                      </select>
+                    </label>
+                    <label id="deepReportMemberPickerField" class="field span-2 is-hidden">
+                      <span>选择活跃群友（按近期发言量排序）</span>
+                      <div class="inline-field-row">
+                        <select id="deepReportMemberSelect">
+                          <option value="">先选择目标群聊后加载活跃成员…</option>
+                        </select>
+                        <button id="deepReportReloadMembers" type="button" class="ghost-btn">刷新成员</button>
+                      </div>
+                    </label>
+                    <label id="deepReportTargetInputField" class="field is-hidden">
+                      <span>或手动输入目标（@用户名 / ID）</span>
+                      <input id="deepReportTargetInput" name="target_ref" type="text" class="mono-input" placeholder="@username 或数字 ID" />
+                    </label>
+                    <label class="field">
+                      <span>统计方式</span>
+                      <select id="deepReportScopeSelect" name="scope_kind">
+                        <option value="duration">按最近天数</option>
+                        <option value="today">仅今天</option>
+                        <option value="count">按最近条数</option>
+                      </select>
+                    </label>
+                    <label id="deepReportDaysField" class="field">
+                      <span>统计天数</span>
+                      <input name="days" type="number" min="1" max="30" value="5" />
+                    </label>
+                    <label id="deepReportLimitField" class="field">
+                      <span>最大读取条数</span>
+                      <input name="limit" type="number" min="50" max="20000" step="100" value="5000" />
+                    </label>
+                    <label class="field span-2">
+                      <span>聚焦问题 / 分析视角（可选）</span>
+                      <input name="question" type="text" placeholder="留空自动全景分析；例如：分析他在群里为什么不受待见？谁更占理？" />
+                    </label>
+                    <label class="field">
+                      <span>生成后交付</span>
+                      <select name="delivery">
+                        <option value="admin_only">仅存管理后台</option>
+                        <option value="saved_messages">存后台 + 私发收藏夹</option>
+                        <option value="current_chat">存后台 + 发到目标群</option>
+                      </select>
+                    </label>
+                    <div class="field span-all dr-generate-actions">
+                      <button id="deepReportGenerateBtn" type="submit" class="primary">开始生成深度报告</button>
+                      <span id="deepReportGenerateState" class="hint">报告将在后台异步生成，大样本通常耗时 1–3 分钟。</span>
+                    </div>
+                  </form>
+                  <div id="deepReportJobsList" class="dr-job-list is-hidden"></div>
+                </section>
+
+                <section id="deepReportArchiveCard" class="section-card">
+                  <div class="section-head">
+                    <div>
+                      <h3>历史报告中心</h3>
+                      <p class="hint">支持在桌面和手机浏览器直接在线查看交互式报告，也可下载单文件离线 HTML 或推送到 Telegram 收藏夹。</p>
+                    </div>
+                    <button id="deepReportRefreshList" type="button" class="ghost-btn">刷新列表</button>
+                  </div>
+                  <div id="deepReportList" class="dr-report-list">
+                    <div class="dr-empty">暂无已生成的深度报告。</div>
+                  </div>
+                </section>
+
+                <form id="deepReportSettingsForm" class="section-stack">
+                  <section class="section-card">
+                    <div class="section-head">
+                      <div>
+                        <h3>触发指令与默认交付策略</h3>
+                        <p class="hint">除独立命令外，本模块启用时会自动兼容在「群友画像」与「群聊分析」命令中追加 <code>report</code> / <code>报告</code> / <code>深度</code> 触发深度报告。</p>
+                      </div>
+                    </div>
+                    <div class="setting-form form-grid cols-3">
+                      <label class="field span-all"><span>触发命令（每行一个）</span><textarea name="command_prefixes" rows="3" class="mono-input" placeholder="/report&#10;/深度报告&#10;深度报告"></textarea></label>
+                      <label class="field"><span>默认分析天数</span><input name="default_days" type="number" min="1" max="30" step="1" /></label>
+                      <label class="field"><span>默认最大条数</span><input name="default_limit" type="number" min="50" max="20000" step="100" /></label>
+                      <label class="field"><span>允许上限条数</span><input name="max_limit" type="number" min="100" max="20000" step="500" /></label>
+                      <label class="field"><span>最少有效消息数</span><input name="min_required_messages" type="number" min="3" max="500" step="1" /></label>
+                      <label class="field">
+                        <span>默认交付方式</span>
+                        <select name="default_delivery">
+                          <option value="saved_messages">私发收藏夹 + 存后台（推荐）</option>
+                          <option value="current_chat">直接发到当前群 + 存后台</option>
+                          <option value="admin_only">仅存管理后台</option>
+                        </select>
+                      </label>
+                      <label class="field"><span>后台保留报告上限</span><input name="max_saved_reports" type="number" min="10" max="1000" step="10" /></label>
+                      <label class="field check-field span-all">
+                        <input name="delete_command" type="checkbox" />
+                        <span>在群里触发后自动删除原触发命令（私发收藏夹模式下实现群内零痕迹）</span>
+                      </label>
+                    </div>
+                  </section>
+
+                  <section class="section-card">
+                    <div class="section-head">
+                      <div>
+                        <h3>推理模型与在线预览地址</h3>
+                        <p class="hint">建议为深度报告指定强推理模型（留空则跟随默认 AI 回复模型）；填写后台访问地址后，Telegram 附件说明会自动附带在线预览链接。</p>
+                      </div>
+                    </div>
+                    <div class="setting-form form-grid cols-3">
+                      <label class="field span-all">
+                        <span>独立模型覆写（留空跟随默认 AI 回复模型）</span>
+                        <input name="model" type="text" class="mono-input" placeholder="例如 claude-sonnet-4-6 / gpt-5.4 / gemini-2.5-pro" />
+                      </label>
+                      <label class="field"><span>单次推理超时秒数</span><input name="timeout_seconds" type="number" min="15" max="900" step="10" /></label>
+                      <label class="field"><span>最大输出 Tokens</span><input name="max_tokens" type="number" min="2048" max="32000" step="512" /></label>
+                      <label class="field span-all">
+                        <span>管理后台访问基础地址（可选，用于附带手机端在线查看链接）</span>
+                        <input name="admin_base_url" type="text" class="mono-input" placeholder="例如 https://telebot.example.com（末尾不带斜杠）" />
+                      </label>
+                    </div>
+                  </section>
+                </form>
+                <div class="ai-save-panel inline-save">
+                  <span id="deepReportSaveState" class="hint">保存后新的深度报告指令与生成任务会实时生效。</span>
+                </div>
+              </div>
+            </div>
+
+            <aside class="workspace-aside">
+              <section class="aside-card">
+                <h4>常用命令</h4>
+                <div class="gif-help command-chips">
+                  <span class="tag copy-cmd" data-copy="/report">回复某人生成 5 天档案：/report</span>
+                  <span class="tag copy-cmd" data-copy="/report @username 5d">指定群友 5 天档案：/report @用户 5d</span>
+                  <span class="tag copy-cmd" data-copy="/report @username 5d 为什么不受待见">带问题审视：/report @用户 5d 问题</span>
+                  <span class="tag copy-cmd" data-copy="/report 5d">全群 5 天深度复盘：/report 5d</span>
+                  <span class="tag copy-cmd" data-copy="/report today">今日全群复盘：/report today</span>
+                  <span class="tag copy-cmd" data-copy="/report 5d 群发">显式发到当前群：/report 5d 群发</span>
+                  <span class="tag copy-cmd" data-copy="/fx @username 5d report">兼容画像命令：/fx @用户 5d report</span>
+                  <span class="tag copy-cmd" data-copy="/sum 5d report">兼容总结命令：/sum 5d report</span>
+                </div>
+              </section>
+              <section class="aside-card">
+                <h4>交付与隐私说明</h4>
+                <p class="hint">默认会自动删除你在群里发的触发命令，并将离线 HTML 报告私发到你的「收藏夹 (Saved Messages)」，同时保存在本页的「历史报告中心」供手机和桌面随时浏览。需要发到群里时，在命令末尾追加 <code>群发</code> 或 <code>here</code> 即可。</p>
+              </section>
+            </aside>
+          </div>
         </section>
 
         <!-- ==================== MODULE: CHAT SUMMARY ==================== -->
@@ -2982,7 +3178,7 @@
             <div>
               <div class="changelog-head-row">
                 <h2 id="changelogDialogTitle">版本更新日志</h2>
-                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.10.4</span>
+                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.11.0</span>
                 <span id="changelogUpdateHeaderBadge" class="changelog-update-pill hidden"></span>
               </div>
               <p id="changelogDialogSubtitle">记录 Telebot 各版本的功能更新、问题修复与架构演进</p>

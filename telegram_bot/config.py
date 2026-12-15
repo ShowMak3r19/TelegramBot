@@ -94,6 +94,7 @@ class ModuleSwitchConfig:
     send_red_packet: bool = False
     ai_reply: bool = False
     chat_summary: bool = False
+    deep_report: bool = False
     ai_image: bool = False
     ai_decrypt: bool = False
     gif: bool = False
@@ -443,6 +444,24 @@ class ChatSummaryConfig:
 
 
 @dataclass
+class DeepReportConfig:
+    command_prefixes: list[str] = field(default_factory=lambda: ["/report", "/深度报告", "深度报告"])
+    default_days: int = 5
+    default_limit: int = 3000
+    max_limit: int = 10000
+    min_required_messages: int = 15
+    default_delivery: str = "saved_messages"
+    delete_command: bool = True
+    model: str = ""
+    timeout_seconds: float = 240.0
+    max_tokens: int = 10000
+    max_saved_reports: int = 100
+    reports_dir: str = "runtime/data/deep_reports"
+    admin_base_url: str = ""
+    enable_vision: bool = False
+
+
+@dataclass
 class QuoteConfig:
     command_prefixes: list[str] = field(default_factory=lambda: ["/q", "语录"])
     api_url: str = "https://quote-api-enhanced.zhetengsha.eu.org/generate.webp"
@@ -632,6 +651,7 @@ class AppConfig:
     word_cloud: WordCloudConfig = field(default_factory=WordCloudConfig)
     user_profile: UserProfileConfig = field(default_factory=UserProfileConfig)
     chat_summary: ChatSummaryConfig = field(default_factory=ChatSummaryConfig)
+    deep_report: DeepReportConfig = field(default_factory=DeepReportConfig)
     quote: QuoteConfig = field(default_factory=QuoteConfig)
     chat_games: ChatGamesConfig = field(default_factory=ChatGamesConfig)
     magnet_import: MagnetImportConfig = field(default_factory=MagnetImportConfig)
@@ -707,6 +727,7 @@ class AppConfig:
             word_cloud=_word_cloud_config_from_dict(data.get("word_cloud", {})),
             user_profile=user_profile_config_from_dict(data.get("user_profile", {})),
             chat_summary=chat_summary_config_from_dict(data.get("chat_summary", {})),
+            deep_report=deep_report_config_from_dict(data.get("deep_report", {})),
             quote=_quote_config_from_dict(data.get("quote", {})),
             chat_games=_chat_games_config_from_dict(data.get("chat_games", {})),
             magnet_import=magnet_import_config_from_dict(data.get("magnet_import", {})),
@@ -1322,6 +1343,37 @@ def chat_summary_config_from_dict(data: Any) -> ChatSummaryConfig:
         timeout_seconds=timeout_seconds,
         max_tokens=_clamped_int(data.get("max_tokens"), defaults.max_tokens, 512, 32000),
         system_prompt=str(data.get("system_prompt") or defaults.system_prompt).strip() or defaults.system_prompt,
+    )
+
+
+def deep_report_config_from_dict(data: Any) -> DeepReportConfig:
+    defaults = DeepReportConfig()
+    if not isinstance(data, dict):
+        return defaults
+    max_limit = _clamped_int(data.get("max_limit"), defaults.max_limit, 100, 20000)
+    default_limit = _clamped_int(data.get("default_limit"), defaults.default_limit, 50, max_limit)
+    min_required = _clamped_int(data.get("min_required_messages"), defaults.min_required_messages, 3, default_limit)
+    default_days = _clamped_int(data.get("default_days"), defaults.default_days, 1, 30)
+    raw_delivery = str(data.get("default_delivery") or defaults.default_delivery).strip().lower()
+    if raw_delivery not in {"saved_messages", "current_chat", "admin_only"}:
+        raw_delivery = defaults.default_delivery
+    raw_timeout = _float_or_default(data.get("timeout_seconds"), defaults.timeout_seconds)
+    timeout_seconds = max(15.0, min(raw_timeout, 900.0)) if raw_timeout == raw_timeout else defaults.timeout_seconds
+    return DeepReportConfig(
+        command_prefixes=_list_or_default(data.get("command_prefixes"), defaults.command_prefixes),
+        default_days=default_days,
+        default_limit=default_limit,
+        max_limit=max_limit,
+        min_required_messages=min_required,
+        default_delivery=raw_delivery,
+        delete_command=bool(data.get("delete_command", defaults.delete_command)),
+        model=str(data.get("model") or "").strip(),
+        timeout_seconds=timeout_seconds,
+        max_tokens=_clamped_int(data.get("max_tokens"), defaults.max_tokens, 2048, 32000),
+        max_saved_reports=_clamped_int(data.get("max_saved_reports"), defaults.max_saved_reports, 10, 1000),
+        reports_dir=str(data.get("reports_dir") or defaults.reports_dir).strip() or defaults.reports_dir,
+        admin_base_url=str(data.get("admin_base_url") or "").strip().rstrip("/"),
+        enable_vision=bool(data.get("enable_vision", defaults.enable_vision)),
     )
 
 
