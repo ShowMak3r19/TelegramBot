@@ -2297,13 +2297,13 @@
             ${makeSummaryCardHtml({
               icon: "stats",
               title: "推理与生成参数",
-              desc: "控制上下文条数、超时、最大输出、Temperature 与思考深度。",
-              pillText: `Reasoning: ${formVal("replySettingsForm", "reasoning_effort") || "medium"}`,
+              desc: "控制上下文条数、超时、最大输出、图片细节与思考深度。",
+              pillText: `Reasoning: ${formVal("replySettingsForm", "reasoning_effort") || "none"}`,
               pillKind: "ok",
               chips: [
                 `上下文 ${formVal("replySettingsForm", "context_limit") || 0} 条`,
                 `Tokens ${formVal("replySettingsForm", "max_tokens") || "-"}`,
-                `Temp ${formVal("replySettingsForm", "temperature") || "-"}`,
+                `图片 ${formVal("replySettingsForm", "image_detail") || "original"}`,
                 `超时 ${formVal("replySettingsForm", "timeout_seconds") || "-"}s`,
               ],
               sectionIdx: 1,

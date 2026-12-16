@@ -13,25 +13,8 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from telegram_bot.config import AIConfig, AIDecryptConfig, AIDecryptTemplateConfig
-from telegram_bot.shared.ai_responses import (
-    AsyncOpenAI,
-    acquire_async_openai_client,
-    collect_image_inputs_for_responses,
-    collect_response_text_and_sources,
-    extract_usage_counts,
-    release_async_openai_client,
-)
-from telegram_bot.shared.ai_messages import (
-    aclose_anthropic,
-    anthropic_create_message,
-    anthropic_image_block,
-    build_openai_chat_messages,
-    collect_anthropic_text_and_sources,
-    collect_chat_completions_text_and_sources,
-    is_anthropic_provider,
-    is_chat_completions_provider,
-    make_async_anthropic_client,
-)
+from telegram_bot.shared.ai_client import invoke_ai, resolve_ai_protocol
+from telegram_bot.shared.ai_responses import AsyncOpenAI, collect_image_inputs_for_responses
 from telegram_bot.shared.telegram_io import (
     atomic_write_text,
     event_message as _event_message,
@@ -40,7 +23,7 @@ from telegram_bot.shared.telegram_io import (
     message_text as _message_text,
 )
 from telegram_bot.shared.contracts import HandlerResult
-from telegram_bot.shared.net import make_httpx_async_client
+from telegram_bot.usage import record_ai_usage
 
 from .base import ModuleCard
 
@@ -188,127 +171,35 @@ class AIDecryptModule:
 
     async def _call_ai_solver(self, text: str, image_inputs: list[dict[str, str]], template: AIDecryptTemplateConfig) -> str:
         provider = self.ai_config.reply_provider
-        if is_anthropic_provider(provider.provider_type):
-            return await self._call_anthropic_solver(text, image_inputs, template)
-        if is_chat_completions_provider(provider.provider_type):
-            return await self._call_openai_chat_completions_solver(text, image_inputs, template)
-        if AsyncOpenAI is None:
-            raise RuntimeError("缺少 openai 依赖，请重新安装 requirements.txt")
-        if not provider.api_key:
-            raise ValueError("AI 解密需要配置 AI 服务 Key")
-        if not provider.model:
-            raise ValueError("AI 解密需要配置 AI 服务模型")
-
-        user_content: list[dict[str, Any]] = [{"type": "input_text", "text": text.strip()}]
-        for image_input in image_inputs:
-            image_url = image_input.get("url", "")
-            if image_url:
-                user_content.append({"type": "input_image", "image_url": image_url, "detail": self.config.image_detail})
-        request_kwargs = {
-            "model": provider.model,
-            "input": [
-                {"role": "user", "content": user_content},
-            ],
-            "store": False,
-            "max_output_tokens": self.config.max_tokens,
-        }
-        logger.info("AI decrypt request started template=%s model=%s images=%s", template.id, provider.model, len(image_inputs))
-        started_at = time.monotonic()
-        client, http_client, pooled = acquire_async_openai_client(
-            AsyncOpenAI,
-            api_key=provider.api_key,
-            base_url=provider.base_url,
-            timeout=self.config.timeout_seconds,
-        )
-        try:
-            response = await client.responses.create(**request_kwargs)
-            self._record_ai_usage("ai_decrypt", "responses", provider.model, True, started_at, response)
-        except Exception as exc:
-            self._record_ai_usage("ai_decrypt", "responses", provider.model, False, started_at, error=str(exc))
-            raise
-        finally:
-            await release_async_openai_client(client, http_client, pooled=pooled)
-        answer, _sources = collect_response_text_and_sources(response)
-        return answer
-
-    async def _call_openai_chat_completions_solver(
-        self,
-        text: str,
-        image_inputs: list[dict[str, str]],
-        template: AIDecryptTemplateConfig,
-    ) -> str:
-        provider = self.ai_config.reply_provider
-        if AsyncOpenAI is None:
-            raise RuntimeError("缺少 openai 依赖，请重新安装 requirements.txt")
-        if not provider.api_key:
-            raise ValueError("AI 解密需要配置 AI 服务 Key")
-        if not provider.model:
-            raise ValueError("AI 解密需要配置 AI 服务模型")
-
-        request_kwargs = {
-            "model": provider.model,
-            "messages": build_openai_chat_messages(
-                text.strip(),
-                image_inputs,
-                self.config.image_detail,
-            ),
-            "max_tokens": self.config.max_tokens,
-        }
+        protocol = resolve_ai_protocol(provider.provider_type)
         logger.info(
-            "AI decrypt request started template=%s model=%s images=%s provider=chat_completions",
+            "AI decrypt request started template=%s protocol=%s model=%s images=%s",
             template.id,
+            protocol,
             provider.model,
             len(image_inputs),
         )
         started_at = time.monotonic()
-        client, http_client, pooled = acquire_async_openai_client(
-            AsyncOpenAI,
-            api_key=provider.api_key,
-            base_url=provider.base_url,
-            timeout=self.config.timeout_seconds,
-        )
         try:
-            response = await client.chat.completions.create(**request_kwargs)
-            self._record_ai_usage("ai_decrypt", "chat_completions", provider.model, True, started_at, response)
+            # 只发送原始题面文本与图片，不下发模板 prompt。
+            result = await invoke_ai(
+                provider,
+                prompt=text.strip(),
+                image_inputs=image_inputs,
+                image_detail=self.config.image_detail,
+                label_images=False,
+                structured_user_content=True,
+                max_tokens=self.config.max_tokens,
+                timeout_seconds=self.config.timeout_seconds,
+                openai_client_cls=AsyncOpenAI,
+                missing_key_message="AI 解密需要配置 AI 服务 Key",
+                missing_model_message="AI 解密需要配置 AI 服务模型",
+            )
+            self._record_ai_usage("ai_decrypt", result.protocol, provider.model, True, started_at, result.raw_response)
+            return result.text
         except Exception as exc:
-            self._record_ai_usage("ai_decrypt", "chat_completions", provider.model, False, started_at, error=str(exc))
+            self._record_ai_usage("ai_decrypt", protocol, provider.model, False, started_at, error=str(exc))
             raise
-        finally:
-            await release_async_openai_client(client, http_client, pooled=pooled)
-        answer, _sources = collect_chat_completions_text_and_sources(response)
-        return answer
-
-    async def _call_anthropic_solver(self, text: str, image_inputs: list[dict[str, str]], template: AIDecryptTemplateConfig) -> str:
-        provider = self.ai_config.reply_provider
-        if not provider.api_key:
-            raise ValueError("AI 解密需要配置 AI 服务 Key")
-        if not provider.model:
-            raise ValueError("AI 解密需要配置 AI 服务模型")
-
-        # 与 OpenAI 路径一致：只发送原始题面文本与图片，不下发模板 prompt。
-        user_content: list[dict[str, Any]] = [{"type": "text", "text": text.strip()}]
-        for image_input in image_inputs:
-            image_block = anthropic_image_block(image_input.get("url", ""))
-            if image_block is not None:
-                user_content.append(image_block)
-        request_kwargs = {
-            "model": provider.model,
-            "max_tokens": self.config.max_tokens,
-            "messages": [{"role": "user", "content": user_content}],
-        }
-        logger.info("AI decrypt request started template=%s model=%s images=%s provider=anthropic", template.id, provider.model, len(image_inputs))
-        started_at = time.monotonic()
-        client = make_async_anthropic_client(provider.api_key, provider.base_url, self.config.timeout_seconds)
-        try:
-            message = await anthropic_create_message(client, request_kwargs)
-            self._record_ai_usage("ai_decrypt", "messages", provider.model, True, started_at, message)
-        except Exception as exc:
-            self._record_ai_usage("ai_decrypt", "messages", provider.model, False, started_at, error=str(exc))
-            raise
-        finally:
-            await aclose_anthropic(client)
-        answer, _sources = collect_anthropic_text_and_sources(message)
-        return answer
 
     def update_config(self, values: dict[str, Any]) -> None:
         templates = values.get("templates")
@@ -435,26 +326,16 @@ class AIDecryptModule:
         source: Any = None,
         error: str = "",
     ) -> None:
-        now = time.time()
-        record = {
-            "ts": now,
-            "iso_time": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)),
-            "day": time.strftime("%Y-%m-%d", time.localtime(now)),
-            "feature": feature,
-            "provider": provider or "unknown",
-            "model": model or "unknown",
-            "success": bool(success),
-            "latency_ms": int(max(0, (time.monotonic() - started_at) * 1000)),
-            **extract_usage_counts(source),
-        }
-        if error:
-            record["error"] = error[:800]
-        try:
-            self.usage_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.usage_path.open("a", encoding="utf-8") as fp:
-                fp.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
-        except OSError:
-            logger.exception("Failed to write AI decrypt usage stats")
+        record_ai_usage(
+            self.usage_path,
+            feature=feature,
+            provider=provider,
+            model=model,
+            success=success,
+            started_at=started_at,
+            source=source,
+            error=error,
+        )
 
 
 async def respond_to_message(event: Any, answer: str) -> None:

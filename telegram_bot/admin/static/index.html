@@ -91,8 +91,8 @@
                 <span id="sidebarTgDot" class="pulse-dot" aria-hidden="true"></span>
                 <span id="sidebarTgState">连接中</span>
               </button>
-              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.11.2，点击查看更新日志" aria-haspopup="dialog">
-                <span id="topbarVersionText">v1.11.2</span>
+              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.11.3，点击查看更新日志" aria-haspopup="dialog">
+                <span id="topbarVersionText">v1.11.3</span>
                 <span id="topbarVersionBadge" class="version-update-badge hidden" aria-hidden="true">新</span>
               </button>
               <div class="service-cluster">
@@ -507,18 +507,16 @@
                 <div class="section-head">
                   <div>
                     <h3>推理与生成参数</h3>
-                    <p class="hint">控制上下文窗口、思考深度、文本详略和图像解析精度。</p>
+                    <p class="hint">控制上下文窗口、思考深度和图像解析精度。</p>
                   </div>
                 </div>
                 <div class="setting-form form-grid cols-3">
                   <label class="field"><span>上下文条数</span><input name="context_limit" type="number" min="0" step="1" /></label>
                   <label class="field"><span>超时秒数</span><input name="timeout_seconds" type="number" min="5" step="1" /></label>
                   <label class="field"><span>最大 Tokens</span><input name="max_tokens" type="number" min="256" step="256" /></label>
-                  <label class="field"><span>Temperature</span><input name="temperature" type="number" min="0" max="2" step="0.1" /></label>
                   <label class="field"><span>Reasoning</span><select name="reasoning_effort"><option value="none">none</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label>
-                  <label class="field"><span>文本详略</span><select name="text_verbosity"><option value="low">low</option><option value="medium">medium</option><option value="high">high</option></select></label>
                   <label class="field"><span>图片细节</span><select name="image_detail"><option value="low">low</option><option value="high">high</option><option value="auto">auto</option><option value="original">original</option></select></label>
-                  <label class="field span-2"><span>设置文件</span><input name="settings_store" type="text" class="mono-input" placeholder="runtime/data/ai_settings.json" /></label>
+                  <label class="field"><span>设置文件</span><input name="settings_store" type="text" class="mono-input" placeholder="runtime/data/ai_settings.json" /></label>
                 </div>
               </section>
             </div>
@@ -3178,7 +3176,7 @@
             <div>
               <div class="changelog-head-row">
                 <h2 id="changelogDialogTitle">版本更新日志</h2>
-                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.11.2</span>
+                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.11.3</span>
                 <span id="changelogUpdateHeaderBadge" class="changelog-update-pill hidden"></span>
               </div>
               <p id="changelogDialogSubtitle">记录 Telebot 各版本的功能更新、问题修复与架构演进</p>

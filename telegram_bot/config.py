@@ -584,10 +584,8 @@ class AIReplyConfig:
     context_limit: int = 6
     timeout_seconds: float = 180.0
     max_tokens: int = 25000
-    temperature: float = 0.7
     reasoning_effort: str = "none"
     reasoning_summary: bool = True
-    text_verbosity: str = "medium"
     web_search: bool = True
     image_detail: str = "original"
     message_info_enabled: bool = True

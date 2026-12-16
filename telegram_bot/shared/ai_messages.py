@@ -140,6 +140,7 @@ def build_openai_chat_messages(
     *,
     developer_prompt: str = "",
     system_prompt: str = "",
+    label_images: bool = True,
 ) -> list[dict[str, Any]]:
     messages: list[dict[str, Any]] = []
     system_parts = [part.strip() for part in (developer_prompt, system_prompt) if part and part.strip()]
@@ -151,8 +152,9 @@ def build_openai_chat_messages(
         image_block = openai_chat_image_block(image_input.get("url", ""), image_detail)
         if image_block is None:
             continue
-        label = image_input.get("label") or f"图{index}"
-        user_content.append({"type": "text", "text": f"{label}如下。用户如果提到图{index}，请按这个顺序对应。"})
+        if label_images:
+            label = image_input.get("label") or f"图{index}"
+            user_content.append({"type": "text", "text": f"{label}如下。用户如果提到图{index}，请按这个顺序对应。"})
         user_content.append(image_block)
     messages.append({"role": "user", "content": user_content})
     return messages
@@ -183,22 +185,46 @@ async def anthropic_create_message(client: Any, request_kwargs: dict[str, Any]) 
     """异步流式调用 Messages API 并返回完整消息。
 
     用流式 + get_final_message 规避大 max_tokens 的非流式超时保护；
-    若 SDK 版本不认识 thinking/output_config 等较新参数（TypeError），剥离后重试基础能力。
+    若 SDK 或上游网关不认识 thinking/output_config 等较新参数，剥离后重试基础能力。
     """
     try:
         async with client.messages.stream(**request_kwargs) as stream:
             return await stream.get_final_message()
-    except TypeError:
+    except Exception as exc:
         reduced = _strip_advanced_kwargs(request_kwargs)
-        if reduced == request_kwargs:
+        if reduced == request_kwargs or not _is_anthropic_advanced_param_error(exc):
             raise
-        logger.warning("Anthropic SDK 不支持高级参数，已剥离 thinking/output_config 后重试。")
+        logger.warning("Anthropic 接口不支持高级参数，已剥离 thinking/output_config 后重试：%s", exc)
         async with client.messages.stream(**reduced) as stream:
             return await stream.get_final_message()
 
 
 def _strip_advanced_kwargs(request_kwargs: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in request_kwargs.items() if key not in ("thinking", "output_config")}
+
+
+def _is_anthropic_advanced_param_error(exc: Exception) -> bool:
+    if isinstance(exc, TypeError):
+        return True
+    status_code = getattr(exc, "status_code", None)
+    text = str(exc).lower()
+    if status_code in (400, 422) or "400" in text or "422" in text:
+        return any(
+            marker in text
+            for marker in (
+                "thinking",
+                "output_config",
+                "effort",
+                "unknown",
+                "unrecognized",
+                "unsupported",
+                "extra inputs",
+                "extra_forbidden",
+                "not permitted",
+                "invalid_request",
+            )
+        )
+    return False
 
 
 async def aclose_anthropic(client: Any, *, force: bool = False) -> None:

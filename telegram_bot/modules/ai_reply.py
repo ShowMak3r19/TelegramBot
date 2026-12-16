@@ -12,33 +12,14 @@ from typing import Any, Callable
 
 from telegram_bot.config import AIConfig, AIReplyConfig
 from telegram_bot.shared import telegram_media
+from telegram_bot.shared.ai_client import ai_service_label, invoke_ai, resolve_ai_protocol
 from telegram_bot.shared.contracts import HandlerResult
-from telegram_bot.shared.net import make_httpx_async_client
 from telegram_bot.shared.ai_responses import (
-    acquire_async_openai_client,
     build_sources_html,
-    build_token_stats,
     collect_image_inputs_for_responses,
-    collect_reasoning_summary,
-    collect_response_text_and_sources,
     extract_requested_image_indexes,  # noqa: F401 - re-exported for tests
-    extract_usage_counts,
-    release_async_openai_client,
 )
-from telegram_bot.shared.ai_messages import (
-    aclose_anthropic,
-    anthropic_create_message,
-    anthropic_image_block,
-    build_openai_chat_messages,
-    collect_anthropic_text_and_sources,
-    collect_anthropic_thinking,
-    collect_chat_completions_reasoning,
-    collect_chat_completions_text_and_sources,
-    is_anthropic_provider,
-    is_chat_completions_provider,
-    make_async_anthropic_client,
-    map_anthropic_effort,
-)
+from telegram_bot.usage import record_ai_usage
 from telegram_bot.shared.telegram_io import (
     TELEGRAM_SAFE_TEXT_LIMIT,
     atomic_write_text,
@@ -47,7 +28,6 @@ from telegram_bot.shared.telegram_io import (
     is_edited_event as _is_edited_event,
     is_outgoing as _is_outgoing,
     message_text as _message_text,
-    obj_get,
     safe_delete_message,
     safe_edit_message,
     truncate_text,
@@ -64,7 +44,6 @@ _KNOWN_AI_SETTING_COMMANDS = {
     "/ai_show",
     "/ai_model",
     "/ai_reasoning",
-    "/ai_verbosity",
     "/ai_web",
     "/ai_summary",
     "/ai_detail",
@@ -145,7 +124,6 @@ class AIReplyModule:
                 for key in (
                     "reasoning_effort",
                     "reasoning_summary",
-                    "text_verbosity",
                     "web_search",
                     "image_detail",
                     "message_info_enabled",
@@ -176,15 +154,8 @@ class AIReplyModule:
             return
 
         provider_type = self.config.reply_provider.provider_type
-        use_anthropic = is_anthropic_provider(provider_type)
-        use_chat_completions = is_chat_completions_provider(provider_type)
-        service_label = (
-            "Anthropic Messages"
-            if use_anthropic
-            else "OpenAI Chat Completions"
-            if use_chat_completions
-            else "OpenAI Responses"
-        )
+        protocol = resolve_ai_protocol(provider_type)
+        service_label = ai_service_label(provider_type)
         replied_message = await _get_reply_message(message)
         reply_text = _message_text(replied_message) if replied_message is not None else ""
         reply_has_media = bool(replied_message and getattr(replied_message, "media", None))
@@ -253,9 +224,9 @@ class AIReplyModule:
         started_at = time.monotonic()
 
         try:
-            if use_anthropic:
+            if protocol == "messages":
                 answer_html, reasoning_html, powered_by, token_stats = await self._call_anthropic_messages_api(user_content, image_inputs)
-            elif use_chat_completions:
+            elif protocol == "chat_completions":
                 answer_html, reasoning_html, powered_by, token_stats = await self._call_openai_chat_completions_api(
                     user_content,
                     image_inputs,
@@ -339,260 +310,88 @@ class AIReplyModule:
             await safe_edit_message(message, rendered, parse_mode="html", link_preview=False)
         return True
 
-    async def _call_openai_responses_api(self, effective_prompt: str, image_inputs: list[dict[str, str]]) -> tuple[str, str, str, str]:
-        if AsyncOpenAI is None:
-            raise RuntimeError("缺少 openai 依赖，请重新安装 requirements.txt。")
+    async def _invoke_reply_protocol(
+        self,
+        protocol: str,
+        effective_prompt: str,
+        image_inputs: list[dict[str, str]],
+    ) -> tuple[str, str, str, str]:
         provider = self.config.reply_provider
         reply = self.config.reply
-        if not provider.api_key:
-            raise ValueError("AI 功能未配置 api_key，请在管理后台或 config.json 的 ai.reply_provider.api_key 中配置。")
-        if not provider.model:
-            raise ValueError("AI 功能未配置 model，请在管理后台或 config.json 中配置。")
-
-        input_items: list[dict[str, Any]] = []
-        developer_prompt = build_developer_prompt(reply)
-        if developer_prompt:
-            input_items.append({"role": "developer", "content": developer_prompt})
-        if reply.system_prompt.strip():
-            input_items.append({"role": "system", "content": reply.system_prompt.strip()})
-
-        user_content: list[dict[str, Any]] = [{"type": "input_text", "text": effective_prompt}]
-        for index, image_input in enumerate(image_inputs, start=1):
-            image_url = image_input.get("url", "")
-            label = image_input.get("label") or f"图{index}"
-            if not image_url:
-                continue
-            user_content.append({"type": "input_text", "text": f"{label}如下。用户如果提到图{index}，请按这个顺序对应。"})
-            user_content.append({"type": "input_image", "image_url": image_url, "detail": reply.image_detail})
-        input_items.append({"role": "user", "content": user_content})
-
-        request_kwargs: dict[str, Any] = {
-            "model": provider.model,
-            "input": input_items,
-            "store": False,
-            "max_output_tokens": reply.max_tokens,
-        }
-        if supports_responses_controls(provider.model):
-            if reply.reasoning_effort != "none":
-                reasoning_payload: dict[str, Any] = {"effort": reply.reasoning_effort}
-                if reply.reasoning_summary:
-                    reasoning_payload["summary"] = "auto"
-                request_kwargs["reasoning"] = reasoning_payload
-            request_kwargs["text"] = {"verbosity": reply.text_verbosity}
-        else:
-            # 推理模型（gpt-5/o3/o4）不支持 temperature，仅对其他模型下发
-            request_kwargs["temperature"] = reply.temperature
-        if reply.web_search:
-            request_kwargs["tools"] = [{"type": "web_search"}]
-            request_kwargs["include"] = ["web_search_call.action.sources"]
-
         logger.info(
-            "AI Responses request started model=%s base_url=%s images=%s web_search=%s reasoning=%s max_output_tokens=%s",
+            "AI reply request started protocol=%s model=%s base_url=%s images=%s web_search=%s reasoning=%s max_tokens=%s",
+            protocol,
             provider.model,
-            provider.base_url.rstrip("/"),
+            (provider.base_url or "").rstrip("/"),
             len(image_inputs),
             reply.web_search,
             reply.reasoning_effort,
             reply.max_tokens,
         )
         started_at = time.monotonic()
-        client, http_client, pooled = acquire_async_openai_client(
-            AsyncOpenAI,
-            api_key=provider.api_key,
-            base_url=provider.base_url,
-            timeout=reply.timeout_seconds,
-        )
         try:
-            response = await client.responses.create(**request_kwargs)
-            self._record_ai_usage("ai_chat", "responses", provider.model, True, started_at, response)
+            result = await invoke_ai(
+                provider,
+                prompt=effective_prompt,
+                developer_prompt=build_developer_prompt(reply),
+                system_prompt=reply.system_prompt.strip(),
+                image_inputs=image_inputs,
+                image_detail=reply.image_detail,
+                label_images=True,
+                structured_user_content=True,
+                max_tokens=reply.max_tokens,
+                timeout_seconds=reply.timeout_seconds,
+                reasoning_effort=reply.reasoning_effort,
+                reasoning_summary=reply.reasoning_summary,
+                web_search=reply.web_search,
+                protocol_override=protocol,
+                openai_client_cls=AsyncOpenAI,
+                missing_key_message="AI 功能未配置 api_key，请在管理后台或 config.json 的 ai.reply_provider.api_key 中配置。",
+                missing_model_message="AI 功能未配置 model，请在管理后台或 config.json 中配置。",
+            )
+            self._record_ai_usage("ai_chat", protocol, provider.model, True, started_at, result.raw_response)
         except Exception as exc:
-            self._record_ai_usage("ai_chat", "responses", provider.model, False, started_at, error=str(exc))
+            self._record_ai_usage("ai_chat", protocol, provider.model, False, started_at, error=str(exc))
             raise
-        finally:
-            await release_async_openai_client(client, http_client, pooled=pooled)
 
-        status = str(obj_get(response, "status", "") or "").strip().lower()
-        incomplete_details = obj_get(response, "incomplete_details", {}) or {}
-        incomplete_reason = str(obj_get(incomplete_details, "reason", "") or "").strip().lower()
-        answer, sources = collect_response_text_and_sources(response)
-        reasoning_summary = collect_reasoning_summary(response)
-        token_stats = build_token_stats(response)
-        if status == "incomplete" and incomplete_reason:
-            answer = (answer or "（模型未返回可显示文本）") + f"\n\n[输出未完成：{incomplete_reason}]"
+        answer = result.text
+        if result.truncated:
+            reason = result.truncation_reason or "max_tokens"
+            if protocol == "chat_completions":
+                reason = "max_tokens"
+            answer = (answer or "（模型未返回可显示文本）") + f"\n\n[输出未完成：{reason}]"
         final_html = format_markdown_for_telegram(truncate_text(answer or "（模型未返回可显示文本）", 2600))
-        sources_html = build_sources_html(sources)
+        sources_html = build_sources_html(result.sources)
         if sources_html:
             final_html = f"{final_html}\n\n{sources_html}"
-        reasoning_html = format_markdown_for_telegram(truncate_text(reasoning_summary, 700)) if reasoning_summary else ""
-        powered_by = "Responses API"
+        reasoning_html = format_markdown_for_telegram(truncate_text(result.reasoning, 700)) if result.reasoning else ""
+
+        api_name, source_tag, reasoning_tag = {
+            "messages": ("Messages API", "web_search", "thinking"),
+            "chat_completions": ("Chat Completions API", "sources", "reasoning"),
+        }.get(protocol, ("Responses API", "web_search", "reasoning_summary"))
+        powered_by = api_name
         if sources_html:
-            powered_by += " + web_search"
+            powered_by += f" + {source_tag}"
         if image_inputs:
             powered_by += f" + Vision×{len(image_inputs)}" if len(image_inputs) > 1 else " + Vision"
-        if reasoning_summary:
-            powered_by += " + reasoning_summary"
+        if result.reasoning:
+            powered_by += f" + {reasoning_tag}"
         powered_by += f" × {provider.model}"
-        return final_html, reasoning_html, powered_by, token_stats
+        return final_html, reasoning_html, powered_by, result.token_stats
+
+    async def _call_openai_responses_api(self, effective_prompt: str, image_inputs: list[dict[str, str]]) -> tuple[str, str, str, str]:
+        return await self._invoke_reply_protocol("responses", effective_prompt, image_inputs)
 
     async def _call_openai_chat_completions_api(
         self,
         effective_prompt: str,
         image_inputs: list[dict[str, str]],
     ) -> tuple[str, str, str, str]:
-        if AsyncOpenAI is None:
-            raise RuntimeError("缺少 openai 依赖，请重新安装 requirements.txt。")
-        provider = self.config.reply_provider
-        reply = self.config.reply
-        if not provider.api_key:
-            raise ValueError("AI 功能未配置 api_key，请在管理后台或 config.json 的 ai.reply_provider.api_key 中配置。")
-        if not provider.model:
-            raise ValueError("AI 功能未配置 model，请在管理后台或 config.json 中配置。")
-
-        request_kwargs: dict[str, Any] = {
-            "model": provider.model,
-            "messages": build_openai_chat_messages(
-                effective_prompt,
-                image_inputs,
-                reply.image_detail,
-                developer_prompt=build_developer_prompt(reply),
-                system_prompt=reply.system_prompt.strip(),
-            ),
-            "max_tokens": reply.max_tokens,
-        }
-        if supports_responses_controls(provider.model):
-            if reply.reasoning_effort != "none":
-                request_kwargs["reasoning_effort"] = reply.reasoning_effort
-        else:
-            request_kwargs["temperature"] = reply.temperature
-
-        logger.info(
-            "AI Chat Completions request started model=%s base_url=%s images=%s reasoning=%s max_tokens=%s",
-            provider.model,
-            (provider.base_url or "").rstrip("/"),
-            len(image_inputs),
-            reply.reasoning_effort,
-            reply.max_tokens,
-        )
-        started_at = time.monotonic()
-        client, http_client, pooled = acquire_async_openai_client(
-            AsyncOpenAI,
-            api_key=provider.api_key,
-            base_url=provider.base_url,
-            timeout=reply.timeout_seconds,
-        )
-        try:
-            response = await client.chat.completions.create(**request_kwargs)
-            self._record_ai_usage("ai_chat", "chat_completions", provider.model, True, started_at, response)
-        except Exception as exc:
-            self._record_ai_usage("ai_chat", "chat_completions", provider.model, False, started_at, error=str(exc))
-            raise
-        finally:
-            await release_async_openai_client(client, http_client, pooled=pooled)
-
-        answer, sources = collect_chat_completions_text_and_sources(response)
-        reasoning_summary = collect_chat_completions_reasoning(response)
-        token_stats = build_token_stats(response)
-        choices = obj_get(response, "choices", []) or []
-        finish_reason = str(obj_get(choices[0] if choices else {}, "finish_reason", "") or "").strip().lower()
-        if finish_reason in {"length", "max_tokens"}:
-            answer = (answer or "（模型未返回可显示文本）") + "\n\n[输出未完成：max_tokens]"
-        final_html = format_markdown_for_telegram(truncate_text(answer or "（模型未返回可显示文本）", 2600))
-        sources_html = build_sources_html(sources)
-        if sources_html:
-            final_html = f"{final_html}\n\n{sources_html}"
-        reasoning_html = format_markdown_for_telegram(truncate_text(reasoning_summary, 700)) if reasoning_summary else ""
-        powered_by = "Chat Completions API"
-        if sources_html:
-            powered_by += " + sources"
-        if image_inputs:
-            powered_by += f" + Vision×{len(image_inputs)}" if len(image_inputs) > 1 else " + Vision"
-        if reasoning_summary:
-            powered_by += " + reasoning"
-        powered_by += f" × {provider.model}"
-        return final_html, reasoning_html, powered_by, token_stats
+        return await self._invoke_reply_protocol("chat_completions", effective_prompt, image_inputs)
 
     async def _call_anthropic_messages_api(self, effective_prompt: str, image_inputs: list[dict[str, str]]) -> tuple[str, str, str, str]:
-        provider = self.config.reply_provider
-        reply = self.config.reply
-        if not provider.api_key:
-            raise ValueError("AI 功能未配置 api_key，请在管理后台或 config.json 的 ai.reply_provider.api_key 中配置。")
-        if not provider.model:
-            raise ValueError("AI 功能未配置 model，请在管理后台或 config.json 中配置。")
-
-        system_parts: list[str] = []
-        developer_prompt = build_developer_prompt(reply)
-        if developer_prompt:
-            system_parts.append(developer_prompt)
-        if reply.system_prompt.strip():
-            system_parts.append(reply.system_prompt.strip())
-
-        user_content: list[dict[str, Any]] = [{"type": "text", "text": effective_prompt}]
-        for index, image_input in enumerate(image_inputs, start=1):
-            image_block = anthropic_image_block(image_input.get("url", ""))
-            if image_block is None:
-                continue
-            label = image_input.get("label") or f"图{index}"
-            user_content.append({"type": "text", "text": f"{label}如下。用户如果提到图{index}，请按这个顺序对应。"})
-            user_content.append(image_block)
-
-        request_kwargs: dict[str, Any] = {
-            "model": provider.model,
-            "max_tokens": reply.max_tokens,
-            "messages": [{"role": "user", "content": user_content}],
-        }
-        system_text = "\n\n".join(system_parts)
-        if system_text:
-            request_kwargs["system"] = system_text
-        if reply.web_search:
-            request_kwargs["tools"] = [{"type": "web_search_20260209", "name": "web_search"}]
-        if reply.reasoning_effort and reply.reasoning_effort.lower() != "none":
-            thinking_payload: dict[str, Any] = {"type": "adaptive"}
-            if reply.reasoning_summary:
-                thinking_payload["display"] = "summarized"
-            request_kwargs["thinking"] = thinking_payload
-            effort = map_anthropic_effort(reply.reasoning_effort)
-            if effort:
-                request_kwargs["output_config"] = {"effort": effort}
-
-        logger.info(
-            "AI Messages request started model=%s base_url=%s images=%s web_search=%s reasoning=%s max_tokens=%s",
-            provider.model,
-            (provider.base_url or "").rstrip("/"),
-            len(image_inputs),
-            reply.web_search,
-            reply.reasoning_effort,
-            reply.max_tokens,
-        )
-        started_at = time.monotonic()
-        client = make_async_anthropic_client(provider.api_key, provider.base_url, reply.timeout_seconds)
-        try:
-            message = await anthropic_create_message(client, request_kwargs)
-            self._record_ai_usage("ai_chat", "messages", provider.model, True, started_at, message)
-        except Exception as exc:
-            self._record_ai_usage("ai_chat", "messages", provider.model, False, started_at, error=str(exc))
-            raise
-        finally:
-            await aclose_anthropic(client)
-
-        answer, sources = collect_anthropic_text_and_sources(message)
-        reasoning_summary = collect_anthropic_thinking(message)
-        token_stats = build_token_stats(message)
-        if obj_get(message, "stop_reason") == "max_tokens":
-            answer = (answer or "（模型未返回可显示文本）") + "\n\n[输出未完成：max_tokens]"
-        final_html = format_markdown_for_telegram(truncate_text(answer or "（模型未返回可显示文本）", 2600))
-        sources_html = build_sources_html(sources)
-        if sources_html:
-            final_html = f"{final_html}\n\n{sources_html}"
-        reasoning_html = format_markdown_for_telegram(truncate_text(reasoning_summary, 700)) if reasoning_summary else ""
-        powered_by = "Messages API"
-        if sources_html:
-            powered_by += " + web_search"
-        if image_inputs:
-            powered_by += f" + Vision×{len(image_inputs)}" if len(image_inputs) > 1 else " + Vision"
-        if reasoning_summary:
-            powered_by += " + thinking"
-        powered_by += f" × {provider.model}"
-        return final_html, reasoning_html, powered_by, token_stats
+        return await self._invoke_reply_protocol("messages", effective_prompt, image_inputs)
 
     async def _handle_ai_setting_command(self, event: Any) -> bool:
         message = _event_message(event)
@@ -623,7 +422,6 @@ class AIReplyModule:
                     f"对话模型: <code>{html.escape(self.config.reply_provider.model)}</code>\n"
                     f"reasoning_effort: <code>{html.escape(reply.reasoning_effort)}</code>\n"
                     f"reasoning_summary: <code>{reply.reasoning_summary}</code>\n"
-                    f"text_verbosity: <code>{html.escape(reply.text_verbosity)}</code>\n"
                     f"web_search: <code>{reply.web_search}</code>\n"
                     f"image_detail: <code>{html.escape(reply.image_detail)}</code>\n"
                     f"max_tokens: <code>{reply.max_tokens}</code>\n"
@@ -647,16 +445,6 @@ class AIReplyModule:
             reply.reasoning_effort = normalized
             self._save_ai_settings()
             await safe_edit_message(message, format_ai_setting_message("reasoning_effort", reply.reasoning_effort), parse_mode="html")
-            return True
-
-        if command == "/ai_verbosity" and value.strip():
-            normalized = value.strip().lower()
-            if normalized not in {"low", "medium", "high"}:
-                await safe_edit_message(message, "text_verbosity 只能是 low|medium|high")
-                return True
-            reply.text_verbosity = normalized
-            self._save_ai_settings()
-            await safe_edit_message(message, format_ai_setting_message("text_verbosity", reply.text_verbosity), parse_mode="html")
             return True
 
         if command in {"/ai_web", "/ai_summary"} and value.strip():
@@ -716,7 +504,6 @@ class AIReplyModule:
                 "<code>/ai_show</code>\n"
                 "<code>/model gpt-5.5</code> 或 <code>/ai_model gpt-5.5</code>\n"
                 "<code>/ai_reasoning none|low|medium|high|xhigh</code>\n"
-                "<code>/ai_verbosity low|medium|high</code>\n"
                 "<code>/ai_web on|off</code>\n"
                 "<code>/ai_summary on|off</code>\n"
                 "<code>/ai_detail low|high|auto|original</code>\n"
@@ -737,26 +524,16 @@ class AIReplyModule:
         source: Any = None,
         error: str = "",
     ) -> None:
-        now = time.time()
-        record = {
-            "ts": now,
-            "iso_time": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)),
-            "day": time.strftime("%Y-%m-%d", time.localtime(now)),
-            "feature": feature or "unknown",
-            "provider": provider or "unknown",
-            "model": model or "unknown",
-            "success": bool(success),
-            "latency_ms": int(max(0, (time.monotonic() - started_at) * 1000)),
-            **extract_usage_counts(source),
-        }
-        if error:
-            record["error"] = error[:800]
-        try:
-            self.usage_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.usage_path.open("a", encoding="utf-8") as fp:
-                fp.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
-        except OSError:
-            logger.exception("Failed to write AI usage stats")
+        record_ai_usage(
+            self.usage_path,
+            feature=feature,
+            provider=provider,
+            model=model,
+            success=success,
+            started_at=started_at,
+            source=source,
+            error=error,
+        )
 
     def _load_ai_settings(self) -> None:
         if not self.settings_path.exists():
@@ -773,8 +550,6 @@ class AIReplyModule:
         reply = self.config.reply
         if data.get("reasoning_effort"):
             reply.reasoning_effort = str(data["reasoning_effort"])
-        if data.get("text_verbosity"):
-            reply.text_verbosity = str(data["text_verbosity"])
         if data.get("image_detail"):
             reply.image_detail = str(data["image_detail"])
         if "web_search" in data:
@@ -803,7 +578,6 @@ class AIReplyModule:
             "model": self.config.reply_provider.model,
             "reasoning_effort": self.config.reply.reasoning_effort,
             "reasoning_summary": self.config.reply.reasoning_summary,
-            "text_verbosity": self.config.reply.text_verbosity,
             "web_search": self.config.reply.web_search,
             "image_detail": self.config.reply.image_detail,
             "message_info_enabled": self.config.reply.message_info_enabled,
@@ -1165,11 +939,6 @@ def build_developer_prompt(config: AIReplyConfig) -> str:
     return "\n".join(parts)
 
 
-def supports_responses_controls(model_name: str) -> bool:
-    name = (model_name or "").lower()
-    return name.startswith("gpt-5") or name.startswith("o3") or name.startswith("o4")
-
-
 def format_markdown_for_telegram(text: str) -> str:
     if not text:
         return "<i>（模型未返回可显示文本）</i>"
@@ -1244,12 +1013,6 @@ def _reply_config_from_dict(data: dict[str, Any]) -> AIReplyConfig:
         timeout_seconds = defaults.timeout_seconds
     raw_tokens = data.get("max_tokens")
     max_tokens = defaults.max_tokens if raw_tokens is None or raw_tokens == "" else max(256, min(int(raw_tokens), 128000))
-    raw_temp = data.get("temperature")
-    try:
-        parsed_temp = defaults.temperature if raw_temp is None or raw_temp == "" else float(raw_temp)
-        temperature = max(0.0, min(parsed_temp, 2.0)) if math.isfinite(parsed_temp) else defaults.temperature
-    except (TypeError, ValueError):
-        temperature = defaults.temperature
     system_prompt = defaults.system_prompt if data.get("system_prompt") is None else str(data.get("system_prompt"))
     return AIReplyConfig(
         system_prompt=system_prompt,
@@ -1260,10 +1023,8 @@ def _reply_config_from_dict(data: dict[str, Any]) -> AIReplyConfig:
         context_limit=context_limit,
         timeout_seconds=timeout_seconds,
         max_tokens=max_tokens,
-        temperature=temperature,
         reasoning_effort=str(data.get("reasoning_effort") or "none"),
         reasoning_summary=bool(data.get("reasoning_summary", True)),
-        text_verbosity=str(data.get("text_verbosity") or "medium"),
         web_search=bool(data.get("web_search", True)),
         image_detail=str(data.get("image_detail") or "original"),
         message_info_enabled=bool(data.get("message_info_enabled", True)),

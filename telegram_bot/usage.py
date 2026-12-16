@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from telegram_bot.shared.ai_responses import extract_usage_counts
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,6 +269,40 @@ def _bucket_key(ts: float, range_key: str, *, include_year: bool = False) -> str
     else:
         fmt = "%m-%d"
     return time.strftime(fmt, time.localtime(ts))
+
+
+def record_ai_usage(
+    usage_path: Path,
+    *,
+    feature: str,
+    provider: str,
+    model: str,
+    success: bool,
+    started_at: float,
+    source: Any = None,
+    error: str = "",
+) -> None:
+    """统一追加一条 AI 调用统计记录到 ai_usage.jsonl。"""
+    now = time.time()
+    record: dict[str, Any] = {
+        "ts": now,
+        "iso_time": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)),
+        "day": time.strftime("%Y-%m-%d", time.localtime(now)),
+        "feature": feature or "unknown",
+        "provider": provider or "unknown",
+        "model": model or "unknown",
+        "success": bool(success),
+        "latency_ms": int(max(0, (time.monotonic() - started_at) * 1000)),
+        **extract_usage_counts(source),
+    }
+    if error:
+        record["error"] = str(error)[:800]
+    try:
+        usage_path.parent.mkdir(parents=True, exist_ok=True)
+        with usage_path.open("a", encoding="utf-8") as fp:
+            fp.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+    except OSError:
+        logger.exception("Failed to write AI usage stats: feature=%s", feature or "unknown")
 
 
 def _int(value: Any) -> int:

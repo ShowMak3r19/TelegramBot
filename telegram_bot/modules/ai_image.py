@@ -18,14 +18,9 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from telegram_bot.config import AIConfig, AIImageConfig
-from telegram_bot.shared.ai_responses import extract_usage_counts
-from telegram_bot.shared.ai_messages import (
-    collect_anthropic_text_and_sources,
-    collect_chat_completions_text_and_sources,
-    is_anthropic_provider,
-    make_sync_anthropic_client,
-)
+from telegram_bot.config import AIConfig, AIImageConfig, AIProviderConfig
+from telegram_bot.shared.ai_client import invoke_ai, resolve_ai_protocol
+from telegram_bot.usage import record_ai_usage
 from telegram_bot.shared.telegram_io import (
     atomic_write_text,
     is_edited_event as _is_edited_event,
@@ -251,7 +246,7 @@ class AIImageModule:
                 if allow_reference_fallback:
                     logger.warning("Reference-image edit rejected (%s); trying describe-and-generate fallback", exc)
                     try:
-                        reference_description = await asyncio.to_thread(self._call_ai_describe_reference_image, reference_image_path, prompt)
+                        reference_description = await self._call_ai_describe_reference_image(reference_image_path, prompt)
                         fallback_prompt = (
                             "请根据以下参考图描述进行生图，并执行用户修改要求。\n\n"
                             f"参考图描述：\n{reference_description}\n\n"
@@ -290,7 +285,7 @@ class AIImageModule:
                 if reference_image_path and not is_timeout_error(exc):
                     logger.exception("Reference-image edit failed, trying describe-and-generate fallback: %s", exc)
                     try:
-                        reference_description = await asyncio.to_thread(self._call_ai_describe_reference_image, reference_image_path, prompt)
+                        reference_description = await self._call_ai_describe_reference_image(reference_image_path, prompt)
                         fallback_prompt = (
                             "请根据以下参考图描述进行生图，并执行用户修改要求。\n\n"
                             f"参考图描述：\n{reference_description}\n\n"
@@ -588,81 +583,55 @@ class AIImageModule:
             f"用户修改要求：{edit_prompt or '根据参考图生成合适图片'}"
         )
 
-    def _call_ai_describe_reference_image(self, image_path: Path, edit_prompt: str) -> str:
-        if is_anthropic_provider(self.config.reply_provider.provider_type):
-            return self._describe_reference_with_anthropic(image_path, edit_prompt)
-        api_key = self.config.reply_provider.api_key or self.image_api_key
-        model = self.config.reply_provider.model
-        base_url = (self.config.reply_provider.base_url or self.image_base_url).rstrip("/")
-        if not api_key or not model:
-            raise ValueError("参考图理解需要 reply_provider.api_key 和 reply_provider.model。")
-        mime_type = mimetypes.guess_type(str(image_path))[0] or "image/jpeg"
-        data_url = "data:" + mime_type + ";base64," + base64.b64encode(image_path.read_bytes()).decode("ascii")
-        payload: dict[str, Any] = {
-            "model": model,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": self._reference_describe_prompt(edit_prompt)},
-                        {"type": "image_url", "image_url": {"url": data_url}},
-                    ],
-                }
-            ],
-            "max_tokens": 800,
-        }
-        if not model.lower().startswith(("gpt-5", "o3", "o4")):
-            payload["temperature"] = 0.2
-        started_at = time.monotonic()
-        request = urllib.request.Request(
-            ensure_http_url(base_url + "/chat/completions"),
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
+    async def _call_ai_describe_reference_image(self, image_path: Path, edit_prompt: str) -> str:
+        rp = self.config.reply_provider
+        effective_provider = AIProviderConfig(
+            name=rp.name,
+            provider_type=rp.provider_type,
+            base_url=rp.base_url or self.image_base_url,
+            api_key=rp.api_key or self.image_api_key,
+            model=rp.model,
+            enabled=rp.enabled,
         )
-        request.add_unredirected_header("Authorization", f"Bearer {api_key}")
-        try:
-            with urlopen_with_proxy(request, timeout=self.config.reply.timeout_seconds) as response:
-                data = json.loads(response.read().decode("utf-8"))
-                self._record_ai_usage("reference_image_understanding", "chat_completions", model, True, started_at, data)
-        except Exception as exc:
-            self._record_ai_usage("reference_image_understanding", "chat_completions", model, False, started_at, error=str(exc))
-            raise
-        answer, _sources = collect_chat_completions_text_and_sources(data)
-        return answer
-
-    def _describe_reference_with_anthropic(self, image_path: Path, edit_prompt: str) -> str:
-        provider = self.config.reply_provider
-        api_key = provider.api_key or self.image_api_key
-        model = provider.model
-        base_url = provider.base_url or self.image_base_url
-        if not api_key or not model:
+        if not effective_provider.api_key or not effective_provider.model:
             raise ValueError("参考图理解需要 reply_provider.api_key 和 reply_provider.model。")
         mime_type = mimetypes.guess_type(str(image_path))[0] or "image/jpeg"
-        image_b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
-        content = [
-            {"type": "text", "text": self._reference_describe_prompt(edit_prompt)},
-            {"type": "image", "source": {"type": "base64", "media_type": mime_type, "data": image_b64}},
-        ]
-        client = make_sync_anthropic_client(api_key, base_url, self.config.reply.timeout_seconds)
+        raw_bytes = await asyncio.to_thread(image_path.read_bytes)
+        data_url = "data:" + mime_type + ";base64," + base64.b64encode(raw_bytes).decode("ascii")
+        protocol = resolve_ai_protocol(effective_provider.provider_type)
         started_at = time.monotonic()
         try:
-            message = client.messages.create(
-                model=model,
+            result = await invoke_ai(
+                effective_provider,
+                prompt=self._reference_describe_prompt(edit_prompt),
+                image_inputs=[{"label": "参考图", "url": data_url}],
+                image_detail="",
+                label_images=False,
+                structured_user_content=True,
                 max_tokens=800,
-                messages=[{"role": "user", "content": content}],
+                timeout_seconds=self.config.reply.timeout_seconds,
+                missing_key_message="参考图理解需要 reply_provider.api_key 和 reply_provider.model。",
+                missing_model_message="参考图理解需要 reply_provider.api_key 和 reply_provider.model。",
             )
-            self._record_ai_usage("reference_image_understanding", "messages", model, True, started_at, message)
+            self._record_ai_usage(
+                "reference_image_understanding",
+                result.protocol,
+                effective_provider.model,
+                True,
+                started_at,
+                result.raw_response,
+            )
+            return result.text
         except Exception as exc:
-            self._record_ai_usage("reference_image_understanding", "messages", model, False, started_at, error=str(exc))
+            self._record_ai_usage(
+                "reference_image_understanding",
+                protocol,
+                effective_provider.model,
+                False,
+                started_at,
+                error=str(exc),
+            )
             raise
-        finally:
-            try:
-                client.close()
-            except Exception:
-                pass
-        answer, _sources = collect_anthropic_text_and_sources(message)
-        return answer
 
     def _should_send_generated_image_as_document(self, image_path: Path) -> bool:
         mode = (self.config.image.send_mode or "auto").lower()
@@ -684,26 +653,16 @@ class AIImageModule:
         source: Any = None,
         error: str = "",
     ) -> None:
-        now = time.time()
-        record = {
-            "ts": now,
-            "iso_time": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)),
-            "day": time.strftime("%Y-%m-%d", time.localtime(now)),
-            "feature": feature or "unknown",
-            "provider": provider or "unknown",
-            "model": model or "unknown",
-            "success": bool(success),
-            "latency_ms": int(max(0, (time.monotonic() - started_at) * 1000)),
-            **extract_usage_counts(source),
-        }
-        if error:
-            record["error"] = error[:800]
-        try:
-            self.usage_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.usage_path.open("a", encoding="utf-8") as fp:
-                fp.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
-        except OSError:
-            logger.exception("Failed to write AI usage stats")
+        record_ai_usage(
+            self.usage_path,
+            feature=feature,
+            provider=provider,
+            model=model,
+            success=success,
+            started_at=started_at,
+            source=source,
+            error=error,
+        )
 
     def _load_image_settings(self) -> None:
         if not self.settings_path.exists():

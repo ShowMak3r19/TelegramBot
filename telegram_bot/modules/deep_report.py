@@ -22,23 +22,14 @@ from telegram_bot.config import (
     deep_report_config_from_dict,
 )
 from telegram_bot.persistence import ChatHistoryStore, StoredChatMessage
-from telegram_bot.shared.ai_messages import (
-    aclose_anthropic,
-    anthropic_create_message,
-    build_openai_chat_messages,
-    collect_anthropic_text_and_sources,
-    collect_chat_completions_text_and_sources,
-    is_anthropic_provider,
-    is_chat_completions_provider,
-    make_async_anthropic_client,
+from telegram_bot.shared.ai_client import (
+    call_anthropic_messages,
+    call_openai_chat_completions,
+    call_openai_responses,
+    parse_ai_response,
+    resolve_ai_protocol,
 )
-from telegram_bot.shared.ai_responses import (
-    AsyncOpenAI,
-    acquire_async_openai_client,
-    collect_response_text_and_sources,
-    extract_usage_counts,
-    release_async_openai_client,
-)
+from telegram_bot.shared.ai_responses import AsyncOpenAI
 from telegram_bot.shared.contracts import HandlerResult
 from telegram_bot.shared.telegram_io import (
     event_message,
@@ -46,11 +37,11 @@ from telegram_bot.shared.telegram_io import (
     is_edited_event,
     is_outgoing,
     message_text,
-    obj_get,
     safe_delete_message,
     safe_edit_message,
     truncate_text,
 )
+from telegram_bot.usage import record_ai_usage
 
 from .base import ModuleCard
 from .deep_report_analytics import (
@@ -1231,8 +1222,6 @@ class DeepReportModule:
         if not model:
             raise ValueError("请先在「AI 服务配置」中填写默认模型，或在「深度报告」中指定独立模型。")
 
-        use_anthropic = is_anthropic_provider(provider.provider_type)
-        use_chat_completions = is_chat_completions_provider(provider.provider_type)
         protocol = self._protocol_name()
         base_max_tokens = max(2048, int(self.config.max_tokens or 24000))
 
@@ -1256,17 +1245,22 @@ class DeepReportModule:
                 len(prompt),
             )
             try:
-                if use_anthropic:
-                    response = await self._call_anthropic(prompt, system_prompt, model, max_tokens=eff_max_tokens)
-                    answer, _ = collect_anthropic_text_and_sources(response)
-                elif use_chat_completions:
+                if protocol == "messages":
+                    response = await self._call_anthropic(
+                        prompt,
+                        system_prompt,
+                        model,
+                        max_tokens=eff_max_tokens,
+                        reasoning_effort=eff_effort,
+                    )
+                elif protocol == "chat_completions":
                     response = await self._call_openai_chat_completions(
                         prompt,
                         system_prompt,
                         model,
                         max_tokens=eff_max_tokens,
+                        reasoning_effort=eff_effort,
                     )
-                    answer, _ = collect_chat_completions_text_and_sources(response)
                 else:
                     response = await self._call_openai_responses(
                         prompt,
@@ -1275,11 +1269,12 @@ class DeepReportModule:
                         max_tokens=eff_max_tokens,
                         reasoning_effort=eff_effort,
                     )
-                    answer, _ = collect_response_text_and_sources(response)
 
-                counts = extract_usage_counts(response)
+                ai_res = parse_ai_response(response, protocol, model)
+                answer = ai_res.text
+                counts = ai_res.usage
                 total_used_tokens += counts["total_tokens"]
-                truncated, trunc_reason = _inspect_truncation(response, protocol)
+                truncated, trunc_reason = ai_res.truncated, ai_res.truncation_reason
                 reasoning_tokens = counts.get("reasoning_tokens", 0)
                 output_tokens = counts.get("output_tokens", 0)
                 reasoning_exhausted = (
@@ -1346,44 +1341,17 @@ class DeepReportModule:
         max_tokens: int | None = None,
         reasoning_effort: str = "",
     ) -> Any:
-        if AsyncOpenAI is None:
-            raise RuntimeError("缺少 openai 依赖，请重新安装 requirements.txt。")
-        provider = self.ai_config.reply_provider
         eff_max_tokens = max(2048, int(max_tokens or self.config.max_tokens or 24000))
-        client, http_client, pooled = acquire_async_openai_client(
-            AsyncOpenAI,
-            api_key=provider.api_key,
-            base_url=provider.base_url,
-            timeout=self.config.timeout_seconds,
+        return await call_openai_responses(
+            self.ai_config.reply_provider,
+            prompt=prompt,
+            system_prompt=system_prompt,
+            model=model,
+            max_tokens=eff_max_tokens,
+            timeout_seconds=self.config.timeout_seconds,
+            reasoning_effort=reasoning_effort,
+            openai_client_cls=AsyncOpenAI,
         )
-        base_kwargs: dict[str, Any] = {
-            "model": model,
-            "input": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": prompt},
-            ],
-            "store": False,
-            "max_output_tokens": eff_max_tokens,
-        }
-        try:
-            if reasoning_effort:
-                try:
-                    return await client.responses.create(
-                        **base_kwargs,
-                        reasoning={"effort": reasoning_effort},
-                    )
-                except Exception as exc:
-                    if _should_retry_without_reasoning_param(exc):
-                        logger.info(
-                            "Deep report responses API rejected reasoning parameter; retrying without it: model=%s error=%s",
-                            model,
-                            truncate_text(str(exc), 160),
-                        )
-                        return await client.responses.create(**base_kwargs)
-                    raise
-            return await client.responses.create(**base_kwargs)
-        finally:
-            await release_async_openai_client(client, http_client, pooled=pooled)
 
     async def _call_openai_chat_completions(
         self,
@@ -1392,25 +1360,19 @@ class DeepReportModule:
         model: str,
         *,
         max_tokens: int | None = None,
+        reasoning_effort: str = "",
     ) -> Any:
-        if AsyncOpenAI is None:
-            raise RuntimeError("缺少 openai 依赖，请重新安装 requirements.txt。")
-        provider = self.ai_config.reply_provider
         eff_max_tokens = max(2048, int(max_tokens or self.config.max_tokens or 24000))
-        client, http_client, pooled = acquire_async_openai_client(
-            AsyncOpenAI,
-            api_key=provider.api_key,
-            base_url=provider.base_url,
-            timeout=self.config.timeout_seconds,
+        return await call_openai_chat_completions(
+            self.ai_config.reply_provider,
+            prompt=prompt,
+            system_prompt=system_prompt,
+            model=model,
+            max_tokens=eff_max_tokens,
+            timeout_seconds=self.config.timeout_seconds,
+            reasoning_effort=reasoning_effort,
+            openai_client_cls=AsyncOpenAI,
         )
-        try:
-            return await client.chat.completions.create(
-                model=model,
-                messages=build_openai_chat_messages(prompt, [], "", system_prompt=system_prompt),
-                max_tokens=eff_max_tokens,
-            )
-        finally:
-            await release_async_openai_client(client, http_client, pooled=pooled)
 
     async def _call_anthropic(
         self,
@@ -1419,22 +1381,18 @@ class DeepReportModule:
         model: str,
         *,
         max_tokens: int | None = None,
+        reasoning_effort: str = "",
     ) -> Any:
-        provider = self.ai_config.reply_provider
         eff_max_tokens = max(2048, int(max_tokens or self.config.max_tokens or 24000))
-        client = make_async_anthropic_client(provider.api_key, provider.base_url, self.config.timeout_seconds)
-        try:
-            return await anthropic_create_message(
-                client,
-                {
-                    "model": model,
-                    "max_tokens": eff_max_tokens,
-                    "system": system_prompt,
-                    "messages": [{"role": "user", "content": prompt}],
-                },
-            )
-        finally:
-            await aclose_anthropic(client)
+        return await call_anthropic_messages(
+            self.ai_config.reply_provider,
+            prompt=prompt,
+            system_prompt=system_prompt,
+            model=model,
+            max_tokens=eff_max_tokens,
+            timeout_seconds=self.config.timeout_seconds,
+            reasoning_effort=reasoning_effort,
+        )
 
     async def _send_report_file(
         self,
@@ -1557,12 +1515,7 @@ class DeepReportModule:
         return self.config.model.strip() or self.ai_config.reply_provider.model.strip()
 
     def _protocol_name(self) -> str:
-        provider_type = self.ai_config.reply_provider.provider_type
-        if is_anthropic_provider(provider_type):
-            return "messages"
-        if is_chat_completions_provider(provider_type):
-            return "chat_completions"
-        return "responses"
+        return resolve_ai_protocol(self.ai_config.reply_provider.provider_type)
 
     def _record_ai_usage(
         self,
@@ -1573,26 +1526,16 @@ class DeepReportModule:
         source: Any = None,
         error: str = "",
     ) -> None:
-        now = time.time()
-        record = {
-            "ts": now,
-            "iso_time": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)),
-            "day": time.strftime("%Y-%m-%d", time.localtime(now)),
-            "feature": "deep_report",
-            "provider": protocol,
-            "model": model or "unknown",
-            "success": bool(success),
-            "latency_ms": int(max(0, (time.monotonic() - started_at) * 1000)),
-            **extract_usage_counts(source),
-        }
-        if error:
-            record["error"] = error[:800]
-        try:
-            self.usage_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.usage_path.open("a", encoding="utf-8") as fp:
-                fp.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
-        except OSError:
-            logger.exception("Failed to write deep report AI usage stats")
+        record_ai_usage(
+            self.usage_path,
+            feature="deep_report",
+            provider=protocol,
+            model=model,
+            success=success,
+            started_at=started_at,
+            source=source,
+            error=error,
+        )
 
     def _sync_card_config(self) -> None:
         self.card.config = asdict(self.config)
@@ -1935,35 +1878,6 @@ def _build_reduce_report_prompt(
         f"严格 JSON 结构：{json.dumps(_FINAL_JSON_SCHEMA, ensure_ascii=False)}\n\n"
         f"【各段提取证据卡片】\n{json.dumps(chunk_cards, ensure_ascii=False, separators=(',', ':'))}"
     )
-
-
-def _inspect_truncation(response: Any, protocol: str) -> tuple[bool, str]:
-    if response is None:
-        return False, ""
-    if protocol == "messages":
-        stop_reason = str(obj_get(response, "stop_reason", "") or "").lower()
-        return stop_reason == "max_tokens", stop_reason
-    if protocol == "chat_completions":
-        choices = obj_get(response, "choices", []) or []
-        finish_reason = str(obj_get(choices[0] if choices else {}, "finish_reason", "") or "").lower()
-        return finish_reason in {"length", "max_tokens"}, finish_reason
-    status = str(obj_get(response, "status", "") or "").lower()
-    incomplete = obj_get(response, "incomplete_details", {}) or {}
-    reason = str(obj_get(incomplete, "reason", "") or "").lower()
-    return (status == "incomplete" or reason in {"max_output_tokens", "max_tokens"}), reason
-
-
-def _should_retry_without_reasoning_param(exc: Exception) -> bool:
-    if isinstance(exc, TypeError):
-        return "reasoning" in str(exc).lower()
-    status_code = getattr(exc, "status_code", None)
-    text = str(exc).lower()
-    if status_code == 400 or "400" in text:
-        return any(
-            marker in text
-            for marker in ("reasoning", "effort", "unknown parameter", "unrecognized", "unsupported", "invalid_request")
-        )
-    return False
 
 
 def parse_report_json(raw_text: str) -> dict[str, Any]:

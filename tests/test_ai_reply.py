@@ -405,13 +405,12 @@ def test_ai_setting_command_allowed_for_owner(tmp_path: Path) -> None:
     assert config.reply.web_search is False
 
 
-def test_ai_reply_temperature_only_for_non_reasoning_model(tmp_path: Path) -> None:
-    captured: dict[str, object] = {}
+def test_ai_reply_omits_temperature_and_verbosity_and_passes_reasoning(tmp_path: Path) -> None:
+    captured: list[dict[str, object]] = []
 
     class FakeResponses:
         async def create(self, **kwargs: object) -> SimpleNamespace:
-            captured.clear()
-            captured.update(kwargs)
+            captured.append(dict(kwargs))
             return SimpleNamespace(status="completed", incomplete_details={}, output=[], output_text="ok", usage=None)
 
     class FakeOpenAI:
@@ -425,21 +424,26 @@ def test_ai_reply_temperature_only_for_non_reasoning_model(tmp_path: Path) -> No
     try:
         ai_reply_module.AsyncOpenAI = FakeOpenAI
 
-        non_reasoning = AIConfig(
-            reply_provider=AIProviderConfig(enabled=True, model="gpt-4o", api_key="x"),
-            reply=AIReplyConfig(temperature=0.42, settings_store=str(tmp_path / "t1.json")),
+        # 任意模型均不再下发 temperature 或 text.verbosity；显式配置 reasoning_effort 时不再受模型前缀白名单限制
+        custom_model = AIConfig(
+            reply_provider=AIProviderConfig(enabled=True, model="deepseek-r1-custom", api_key="x"),
+            reply=AIReplyConfig(reasoning_effort="high", reasoning_summary=True, settings_store=str(tmp_path / "t1.json")),
         )
-        module = AIReplyModule(ModuleCard("ai_reply", "AI", "", "ai", enabled=True), non_reasoning, project_root=tmp_path)
+        module = AIReplyModule(ModuleCard("ai_reply", "AI", "", "ai", enabled=True), custom_model, project_root=tmp_path)
         asyncio.run(module._call_openai_responses_api("hi", []))
-        assert captured.get("temperature") == 0.42
+        assert "temperature" not in captured[-1]
+        assert "text" not in captured[-1]
+        assert captured[-1].get("reasoning") == {"effort": "high", "summary": "auto"}
 
-        reasoning = AIConfig(
-            reply_provider=AIProviderConfig(enabled=True, model="gpt-5.5", api_key="x"),
-            reply=AIReplyConfig(temperature=0.42, settings_store=str(tmp_path / "t2.json")),
+        no_reasoning = AIConfig(
+            reply_provider=AIProviderConfig(enabled=True, model="gpt-4o", api_key="x"),
+            reply=AIReplyConfig(reasoning_effort="none", settings_store=str(tmp_path / "t2.json")),
         )
-        module2 = AIReplyModule(ModuleCard("ai_reply", "AI", "", "ai", enabled=True), reasoning, project_root=tmp_path)
+        module2 = AIReplyModule(ModuleCard("ai_reply", "AI", "", "ai", enabled=True), no_reasoning, project_root=tmp_path)
         asyncio.run(module2._call_openai_responses_api("hi", []))
-        assert "temperature" not in captured
+        assert "temperature" not in captured[-1]
+        assert "text" not in captured[-1]
+        assert "reasoning" not in captured[-1]
     finally:
         ai_reply_module.AsyncOpenAI = original
 

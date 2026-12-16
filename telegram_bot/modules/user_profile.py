@@ -15,25 +15,9 @@ from typing import Any
 
 from telegram_bot.config import AIConfig, TelegramConfig, UserProfileConfig, user_profile_config_from_dict
 from telegram_bot.persistence import ChatHistoryStore
-from telegram_bot.shared.ai_messages import (
-    aclose_anthropic,
-    anthropic_create_message,
-    build_openai_chat_messages,
-    collect_anthropic_text_and_sources,
-    collect_chat_completions_text_and_sources,
-    is_anthropic_provider,
-    is_chat_completions_provider,
-    make_async_anthropic_client,
-)
-from telegram_bot.shared.ai_responses import (
-    AsyncOpenAI,
-    acquire_async_openai_client,
-    collect_response_text_and_sources,
-    extract_usage_counts,
-    release_async_openai_client,
-)
+from telegram_bot.shared.ai_client import invoke_ai, resolve_ai_protocol
+from telegram_bot.shared.ai_responses import AsyncOpenAI
 from telegram_bot.shared.contracts import HandlerResult
-from telegram_bot.shared.net import make_httpx_async_client
 from telegram_bot.shared.telegram_io import (
     event_message,
     get_reply_message,
@@ -42,6 +26,7 @@ from telegram_bot.shared.telegram_io import (
     message_text,
     safe_edit_message,
 )
+from telegram_bot.usage import record_ai_usage
 
 from .base import ModuleCard
 from .user_profile_analytics import (
@@ -1265,12 +1250,7 @@ class UserProfileModule:
             pass
 
         provider = self.ai_config.reply_provider
-        if is_anthropic_provider(provider.provider_type):
-            protocol = "messages"
-        elif is_chat_completions_provider(provider.provider_type):
-            protocol = "chat_completions"
-        else:
-            protocol = "responses"
+        protocol = resolve_ai_protocol(provider.provider_type)
         error = f"AI 分析超过 {timeout_seconds:g} 秒，已自动停止。请检查 AI 服务状态或适当调高超时。"
         self._record_ai_usage(protocol, provider.model, False, started_at, error=error)
         logger.warning(
@@ -1296,14 +1276,7 @@ class UserProfileModule:
 
         effective_system = system_prompt or PROFILE_SYSTEM_PROMPT
         started_at = time.monotonic()
-        use_anthropic = is_anthropic_provider(provider.provider_type)
-        use_chat_completions = is_chat_completions_provider(provider.provider_type)
-        if use_anthropic:
-            protocol = "messages"
-        elif use_chat_completions:
-            protocol = "chat_completions"
-        else:
-            protocol = "responses"
+        protocol = resolve_ai_protocol(provider.provider_type)
         response: Any = None
         logger.info(
             "User profile AI request started: protocol=%s model=%s timeout_seconds=%s max_tokens=%s prompt_chars=%s",
@@ -1314,17 +1287,19 @@ class UserProfileModule:
             len(prompt),
         )
         try:
-            if use_anthropic:
-                response = await self._call_anthropic(prompt, effective_system)
-                answer, _ = collect_anthropic_text_and_sources(response)
-            elif use_chat_completions:
-                response = await self._call_openai_chat_completions(prompt, effective_system)
-                answer, _ = collect_chat_completions_text_and_sources(response)
-            else:
-                response = await self._call_openai(prompt, effective_system)
-                answer, _ = collect_response_text_and_sources(response)
-            parsed = parse_profile_json(answer)
-            counts = extract_usage_counts(response)
+            result = await invoke_ai(
+                provider,
+                prompt=prompt,
+                system_prompt=effective_system,
+                max_tokens=self.config.max_tokens,
+                timeout_seconds=self.config.timeout_seconds,
+                openai_client_cls=AsyncOpenAI,
+                missing_key_message="请先在管理后台的 AI 服务配置中填写回复服务 API Key。",
+                missing_model_message="请先在管理后台的 AI 服务配置中填写回复模型。",
+            )
+            response = result.raw_response
+            parsed = parse_profile_json(result.text)
+            counts = result.usage
             self._record_ai_usage(protocol, provider.model, True, started_at, response)
             logger.info(
                 "User profile AI request completed: protocol=%s model=%s latency_ms=%s total_tokens=%s response_chars=%s",
@@ -1332,7 +1307,7 @@ class UserProfileModule:
                 provider.model,
                 int((time.monotonic() - started_at) * 1000),
                 counts["total_tokens"],
-                len(answer),
+                len(result.text),
             )
             return parsed, counts["total_tokens"]
         except Exception as exc:
@@ -1347,69 +1322,6 @@ class UserProfileModule:
             )
             raise
 
-    async def _call_openai(self, prompt: str, system_prompt: str = PROFILE_SYSTEM_PROMPT) -> Any:
-        if AsyncOpenAI is None:
-            raise RuntimeError("缺少 openai 依赖，请重新安装 requirements.txt。")
-        provider = self.ai_config.reply_provider
-        client, http_client, pooled = acquire_async_openai_client(
-            AsyncOpenAI,
-            api_key=provider.api_key,
-            base_url=provider.base_url,
-            timeout=self.config.timeout_seconds,
-        )
-        try:
-            return await client.responses.create(
-                model=provider.model,
-                input=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": prompt},
-                ],
-                store=False,
-                max_output_tokens=self.config.max_tokens,
-            )
-        finally:
-            await release_async_openai_client(client, http_client, pooled=pooled)
-
-    async def _call_openai_chat_completions(self, prompt: str, system_prompt: str = PROFILE_SYSTEM_PROMPT) -> Any:
-        if AsyncOpenAI is None:
-            raise RuntimeError("缺少 openai 依赖，请重新安装 requirements.txt。")
-        provider = self.ai_config.reply_provider
-        client, http_client, pooled = acquire_async_openai_client(
-            AsyncOpenAI,
-            api_key=provider.api_key,
-            base_url=provider.base_url,
-            timeout=self.config.timeout_seconds,
-        )
-        try:
-            return await client.chat.completions.create(
-                model=provider.model,
-                messages=build_openai_chat_messages(
-                    prompt,
-                    [],
-                    "",
-                    system_prompt=system_prompt,
-                ),
-                max_tokens=self.config.max_tokens,
-            )
-        finally:
-            await release_async_openai_client(client, http_client, pooled=pooled)
-
-    async def _call_anthropic(self, prompt: str, system_prompt: str = PROFILE_SYSTEM_PROMPT) -> Any:
-        provider = self.ai_config.reply_provider
-        client = make_async_anthropic_client(provider.api_key, provider.base_url, self.config.timeout_seconds)
-        try:
-            return await anthropic_create_message(
-                client,
-                {
-                    "model": provider.model,
-                    "max_tokens": self.config.max_tokens,
-                    "system": system_prompt,
-                    "messages": [{"role": "user", "content": prompt}],
-                },
-            )
-        finally:
-            await aclose_anthropic(client)
-
     def _record_ai_usage(
         self,
         protocol: str,
@@ -1419,26 +1331,16 @@ class UserProfileModule:
         source: Any = None,
         error: str = "",
     ) -> None:
-        now = time.time()
-        record = {
-            "ts": now,
-            "iso_time": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now)),
-            "day": time.strftime("%Y-%m-%d", time.localtime(now)),
-            "feature": "user_profile",
-            "provider": protocol,
-            "model": model or "unknown",
-            "success": bool(success),
-            "latency_ms": int(max(0, (time.monotonic() - started_at) * 1000)),
-            **extract_usage_counts(source),
-        }
-        if error:
-            record["error"] = error[:800]
-        try:
-            self.usage_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.usage_path.open("a", encoding="utf-8") as fp:
-                fp.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
-        except OSError:
-            logger.exception("Failed to write user profile AI usage stats")
+        record_ai_usage(
+            self.usage_path,
+            feature="user_profile",
+            provider=protocol,
+            model=model,
+            success=success,
+            started_at=started_at,
+            source=source,
+            error=error,
+        )
 
     def _sync_card_config(self) -> None:
         self.card.config = asdict(self.config)

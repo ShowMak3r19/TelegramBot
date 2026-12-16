@@ -1414,7 +1414,7 @@ class TelegramBotApplication:
             image.reload_runtime_settings()
 
     def _update_ai_reply_settings(self, values: dict[str, Any]) -> None:
-        for key in ("system_prompt", "reasoning_effort", "text_verbosity", "image_detail", "settings_store"):
+        for key in ("system_prompt", "reasoning_effort", "image_detail", "settings_store"):
             if key in values:
                 setattr(self.config.ai.reply, key, str(values.get(key) or ""))
         for key in ("command_prefixes", "wake_words", "reply_triggers", "message_info_command_prefixes"):
@@ -1426,16 +1426,11 @@ class TelegramBotApplication:
                 if parsed_int < 0:
                     raise ValueError(f"{key} 不能为负数")
                 setattr(self.config.ai.reply, key, parsed_int)
-        for key in ("timeout_seconds", "temperature"):
-            if key in values and values.get(key) is not None and values.get(key) != "":
-                parsed_float = float(values[key])
-                if not math.isfinite(parsed_float):
-                    raise ValueError(f"{key} 必须为有限数字")
-                if key == "timeout_seconds":
-                    parsed_float = max(5.0, min(parsed_float, 600.0))
-                else:
-                    parsed_float = max(0.0, min(parsed_float, 2.0))
-                setattr(self.config.ai.reply, key, parsed_float)
+        if "timeout_seconds" in values and values.get("timeout_seconds") is not None and values.get("timeout_seconds") != "":
+            parsed_float = float(values["timeout_seconds"])
+            if not math.isfinite(parsed_float):
+                raise ValueError("timeout_seconds 必须为有限数字")
+            self.config.ai.reply.timeout_seconds = max(5.0, min(parsed_float, 600.0))
         for key in ("reasoning_summary", "web_search", "message_info_enabled"):
             if key in values:
                 setattr(self.config.ai.reply, key, bool(values[key]))

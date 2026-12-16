@@ -833,7 +833,7 @@ function renderDashboardKpis(data) {
     window.uiStudio?.onSettingsUpdated?.(tg.monitored_groups || []);
   }
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.11.2";
+    const versionText = project.version ? `v${project.version}` : "v1.11.3";
     const versionTextEl = document.getElementById("topbarVersionText");
     if (versionTextEl) {
       versionTextEl.textContent = versionText;
@@ -1791,9 +1791,7 @@ function fillReplySettings(settings) {
   setFormValue(form, "context_limit", settings.context_limit ?? 6);
   setFormValue(form, "timeout_seconds", settings.timeout_seconds ?? 180);
   setFormValue(form, "max_tokens", settings.max_tokens ?? 25000);
-  setFormValue(form, "temperature", settings.temperature ?? 0.7);
   setFormValue(form, "reasoning_effort", settings.reasoning_effort || "none");
-  setFormValue(form, "text_verbosity", settings.text_verbosity || "medium");
   setFormValue(form, "image_detail", settings.image_detail || "original");
   form.elements.web_search.checked = Boolean(settings.web_search);
   form.elements.reasoning_summary.checked = Boolean(settings.reasoning_summary);
@@ -1812,10 +1810,8 @@ function collectReplySettings() {
     context_limit: Number(form.elements.context_limit.value || 0),
     timeout_seconds: Number(form.elements.timeout_seconds.value || 0),
     max_tokens: Number(form.elements.max_tokens.value || 0),
-    temperature: Number(form.elements.temperature.value || 0),
     reasoning_effort: form.elements.reasoning_effort.value,
     reasoning_summary: form.elements.reasoning_summary.checked,
-    text_verbosity: form.elements.text_verbosity.value,
     web_search: form.elements.web_search.checked,
     message_info_enabled: form.elements.message_info_enabled.checked,
     message_info_command_prefixes: splitLines(form.elements.message_info_command_prefixes.value),
@@ -4898,7 +4894,7 @@ function renderTopbarVersionUpdateIndicator() {
 
   const project = state.status?.project || {};
   const update = state.imageUpdate || changelogState.data?.update || null;
-  const versionText = project.version ? `v${project.version}` : "v1.11.2";
+  const versionText = project.version ? `v${project.version}` : "v1.11.3";
   const hasUpdate = Boolean(update?.update_available && update?.latest_tag);
 
   topbarVersion.classList.toggle("has-update", hasUpdate);
@@ -5099,9 +5095,9 @@ function renderChangelogDialog() {
 
   const data = changelogState.data;
   const update = state.imageUpdate || data?.update || null;
-  const fallbackVersion = String(state.status?.project?.version || "1.11.2").replace(/^v/i, "");
+  const fallbackVersion = String(state.status?.project?.version || "1.11.3").replace(/^v/i, "");
   const currentVersion = String(data?.current_version || fallbackVersion).replace(/^v/i, "");
-  const currentTag = currentVersion ? `v${currentVersion}` : "v1.11.2";
+  const currentTag = currentVersion ? `v${currentVersion}` : "v1.11.3";
   if (badgeEl) badgeEl.textContent = `当前 ${currentTag}`;
   if (subtitleEl && data?.intro) subtitleEl.textContent = data.intro;
   if (refreshBtn) {
