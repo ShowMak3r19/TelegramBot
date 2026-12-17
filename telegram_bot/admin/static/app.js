@@ -833,7 +833,7 @@ function renderDashboardKpis(data) {
     window.uiStudio?.onSettingsUpdated?.(tg.monitored_groups || []);
   }
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.11.6";
+    const versionText = project.version ? `v${project.version}` : "v1.11.7";
     const versionTextEl = document.getElementById("topbarVersionText");
     if (versionTextEl) {
       versionTextEl.textContent = versionText;
@@ -2886,12 +2886,15 @@ function fillGroupModerationSettings(module, notice = "") {
   const counts = module.metrics?.counts || {};
   const countsEl = document.getElementById("groupModerationCounts");
   if (countsEl) {
+    const activeKick = Number(counts.active_kick ?? counts.kick ?? 0);
+    const activeWarn = Number(counts.active_warn ?? counts.auto_warn ?? 0);
+    const activeObserve = Number(counts.active_observe ?? counts.auto_observe ?? 0);
     const parts = [
-      `封禁 ${Number(counts.kick || 0)}`,
-      `警告 ${Number(counts.auto_warn || 0)}`,
+      `封禁 ${activeKick}`,
+      `警告 ${activeWarn}`,
     ];
-    if (Number(counts.auto_observe || 0) > 0) {
-      parts.push(`观察 ${Number(counts.auto_observe || 0)}`);
+    if (activeObserve > 0) {
+      parts.push(`观察 ${activeObserve}`);
     }
     parts.push(`样本 ${Number(counts.spam_messages || 0)} 条`);
     countsEl.textContent = parts.join(" · ");
@@ -3212,13 +3215,19 @@ function renderGroupModerationAuditList() {
   const filteredTotal = Number(pageData?.filtered_total ?? totalCount);
   const q = groupModerationAuditState.query.trim();
 
+  const activeKick = Number(counts.active_kick ?? counts.kick ?? 0);
+  const activeAutoBan = Number(counts.active_auto_ban ?? counts.auto_ban ?? 0);
+  const activeWarn = Number(counts.active_warn ?? counts.auto_warn ?? 0);
+  const activeObserve = Number(counts.active_observe ?? counts.auto_observe ?? 0);
+  const revokedOrFp = Number(counts.revoked_or_fp ?? counts.false_positive ?? 0);
+
   metaEl.innerHTML = `
-    <span class="tag">总记录 ${totalCount} 条</span>
-    <span class="tag enabled">已封禁 ${Number(counts.kick || 0)}${Number(counts.auto_ban || 0) ? ` (自动 ${Number(counts.auto_ban || 0)})` : ""}</span>
-    <span class="tag warn">警告 ${Number(counts.auto_warn || 0)}</span>
-    ${Number(counts.auto_observe || 0) ? `<span class="tag">观察 ${Number(counts.auto_observe || 0)}</span>` : ""}
+    <span class="tag">总流水 ${totalCount} 条</span>
+    <span class="tag enabled">有效封禁 ${activeKick}${activeAutoBan ? ` (自动 ${activeAutoBan})` : ""}</span>
+    <span class="tag warn">有效警告 ${activeWarn}</span>
+    ${activeObserve ? `<span class="tag">观察 ${activeObserve}</span>` : ""}
     <span class="tag">已解封 ${Number(counts.unkick || 0)}</span>
-    ${Number(counts.false_positive || 0) ? `<span class="tag">误判 ${Number(counts.false_positive || 0)}</span>` : ""}
+    ${revokedOrFp ? `<span class="tag">误判/已撤销 ${revokedOrFp}</span>` : ""}
     ${Number(counts.failed || 0) ? `<span class="tag disabled">失败 ${Number(counts.failed || 0)}</span>` : ""}
     <span class="tag">独立封禁账号 ${Number(counts.unique_banned_targets || 0)} 个</span>
     <span class="tag enabled">已归档广告发言 ${Number(counts.spam_messages || 0)} 条</span>
@@ -3235,7 +3244,16 @@ function renderGroupModerationAuditList() {
     return;
   }
   if (!items.length) {
-    listEl.innerHTML = `<div class="empty-state">${q ? `未找到包含「${escapeHtml(q)}」的记录` : "暂无封禁或解封审计记录"}</div>`;
+    const emptyMap = {
+      kick: "暂无当前有效封禁记录",
+      warn: "暂无当前有效警告记录",
+      observe: "暂无观察命中记录",
+      unkick: "暂无已解封记录",
+      false_positive: "暂无误判或已撤销记录",
+      failed: "暂无失败记录",
+    };
+    const emptyText = emptyMap[groupModerationAuditState.filter] || "暂无封禁或解封审计记录";
+    listEl.innerHTML = `<div class="empty-state">${q ? `未找到包含「${escapeHtml(q)}」的记录` : emptyText}</div>`;
     renderGroupModerationAuditPagination(null);
     return;
   }
@@ -3247,6 +3265,9 @@ function renderGroupModerationAuditList() {
       const isBan = item.action === "kick" || item.action === "auto_ban";
       const isAutoAction = item.action === "auto_ban" || item.action === "auto_warn" || item.action === "auto_observe";
       const isFp = Boolean(item.false_positive);
+      const isUnkicked = isBan && !isFailed && Boolean(item.is_unkicked);
+      const isWarnRevoked = item.action === "auto_warn" && !isFailed && (Boolean(item.is_revoked) || isFp);
+      const isResolved = isUnkicked || isWarnRevoked || (item.action === "auto_observe" && isFp);
       const badgeMap = {
         kick: { cls: "warn", text: "删除并封禁" },
         auto_ban: { cls: "warn", text: "自动封禁" },
@@ -3255,7 +3276,12 @@ function renderGroupModerationAuditList() {
         unwarn: { cls: "enabled", text: "撤销警告" },
         unkick: { cls: "enabled", text: "已解封" },
       };
-      const badgeMeta = isFailed ? { cls: "disabled", text: "执行失败" } : (badgeMap[item.action] || { cls: "", text: item.action || "记录" });
+      let badgeMeta = isFailed ? { cls: "disabled", text: "执行失败" } : (badgeMap[item.action] || { cls: "", text: item.action || "记录" });
+      if (isUnkicked) {
+        badgeMeta = { cls: "", text: "原封禁 · 已解封" };
+      } else if (isWarnRevoked) {
+        badgeMeta = { cls: "", text: "原警告 · 已撤销" };
+      }
       const sourceText =
         item.source === "admin_ui"
           ? "管理后台"
@@ -3270,6 +3296,8 @@ function renderGroupModerationAuditList() {
       const markingFp = groupModerationAuditState.markingFpIds.has(actionId);
       const triggerPreview = String(item.trigger_text || "").trim();
       const flags = [];
+      if (isUnkicked) flags.push("已解封");
+      if (isWarnRevoked && !isFp) flags.push("警告已撤销");
       if (isFp) flags.push("已标误判");
       if (item.category) flags.push(item.category);
       if (item.detector) {
@@ -3285,7 +3313,7 @@ function renderGroupModerationAuditList() {
       if (item.reason) flags.push(`备注：${item.reason}`);
 
       return `
-        <article class="magnet-history-item mod-audit-item" data-mod-action-id="${actionId}">
+        <article class="magnet-history-item mod-audit-item${isResolved ? " mod-audit-item-resolved" : ""}" data-mod-action-id="${actionId}">
           <div class="mod-audit-head">
             <div class="mod-audit-title-wrap">
               <span class="tag ${badgeMeta.cls}">${badgeMeta.text}</span>
@@ -3304,17 +3332,17 @@ function renderGroupModerationAuditList() {
                 : ""
             }
             ${
-              isBan && !isFailed && item.chat_id && item.target_id
+              isBan && !isFailed && !isUnkicked && item.chat_id && item.target_id
                 ? `<button type="button" class="ghost-btn compact-btn" data-mod-unkick="${actionId}"${unkicking ? " disabled" : ""}>${unkicking ? "解封中…" : "一键解封"}</button>`
                 : ""
             }
             ${
               isAutoAction && !isFailed && !isFp
-                ? `<button type="button" class="ghost-btn compact-btn" data-mod-mark-fp="${actionId}"${markingFp ? " disabled" : ""}>${markingFp ? "处理中…" : item.action === "auto_warn" ? "撤销警告 / 标误判" : "标为误判"}</button>`
+                ? `<button type="button" class="ghost-btn compact-btn" data-mod-mark-fp="${actionId}"${markingFp ? " disabled" : ""}>${markingFp ? "处理中…" : item.action === "auto_warn" && !isWarnRevoked ? "撤销警告 / 标误判" : "标为误判"}</button>`
                 : ""
             }
             ${
-              item.target_id && isBan
+              item.target_id && isBan && !isUnkicked
                 ? `<button type="button" class="ghost-btn compact-btn" data-mod-copy-unkick="${escapeHtml(item.target_id)}">复制 /unkick</button>`
                 : ""
             }
@@ -4895,7 +4923,7 @@ function renderTopbarVersionUpdateIndicator() {
 
   const project = state.status?.project || {};
   const update = state.imageUpdate || changelogState.data?.update || null;
-  const versionText = project.version ? `v${project.version}` : "v1.11.6";
+  const versionText = project.version ? `v${project.version}` : "v1.11.7";
   const hasUpdate = Boolean(update?.update_available && update?.latest_tag);
 
   topbarVersion.classList.toggle("has-update", hasUpdate);
@@ -5096,9 +5124,9 @@ function renderChangelogDialog() {
 
   const data = changelogState.data;
   const update = state.imageUpdate || data?.update || null;
-  const fallbackVersion = String(state.status?.project?.version || "1.11.6").replace(/^v/i, "");
+  const fallbackVersion = String(state.status?.project?.version || "1.11.7").replace(/^v/i, "");
   const currentVersion = String(data?.current_version || fallbackVersion).replace(/^v/i, "");
-  const currentTag = currentVersion ? `v${currentVersion}` : "v1.11.6";
+  const currentTag = currentVersion ? `v${currentVersion}` : "v1.11.7";
   if (badgeEl) badgeEl.textContent = `当前 ${currentTag}`;
   if (subtitleEl && data?.intro) subtitleEl.textContent = data.intro;
   if (refreshBtn) {

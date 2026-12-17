@@ -1014,6 +1014,11 @@ class GroupModerationModule:
                 "unkick": 0,
                 "failed": 0,
                 "false_positive": 0,
+                "active_kick": 0,
+                "active_auto_ban": 0,
+                "active_warn": 0,
+                "active_observe": 0,
+                "revoked_or_fp": 0,
                 "spam_messages": 0,
                 "unique_banned_targets": 0,
             }

@@ -192,6 +192,20 @@ INSERT INTO banned_user_messages (
 """
 
 _TEXT_LIMIT = 16384
+_UNKICKED_EXISTS_SQL = (
+    "EXISTS ("
+    "SELECT 1 FROM moderation_actions u "
+    "WHERE u.action = 'unkick' AND u.status != 'failed' "
+    "AND u.chat_id = a.chat_id AND u.target_id = a.target_id "
+    "AND a.target_id != '' AND u.id > a.id"
+    ")"
+)
+_WARN_REVOKED_EXISTS_SQL = (
+    "EXISTS ("
+    "SELECT 1 FROM moderation_warnings w "
+    "WHERE w.action_id = a.id AND w.revoked = 1"
+    ")"
+)
 
 
 def _safe_close_sqlite(conn: sqlite3.Connection) -> None:
@@ -291,6 +305,8 @@ def _action_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "detector": str(row["detector"] or "") if "detector" in keys else "",
         "category": str(row["category"] or "") if "category" in keys else "",
         "false_positive": bool(row["false_positive"]) if "false_positive" in keys else False,
+        "is_unkicked": bool(row["is_unkicked"]) if "is_unkicked" in keys else False,
+        "is_revoked": bool(row["is_revoked"]) if "is_revoked" in keys else False,
     }
 
 
@@ -495,6 +511,11 @@ class GroupModerationStore:
                     "unkick": 0,
                     "failed": 0,
                     "false_positive": 0,
+                    "active_kick": 0,
+                    "active_auto_ban": 0,
+                    "active_warn": 0,
+                    "active_observe": 0,
+                    "revoked_or_fp": 0,
                     "spam_messages": 0,
                     "unique_banned_targets": 0,
                 }
@@ -535,6 +556,47 @@ class GroupModerationStore:
                         unwarn_ok += cnt
                     elif act == "unkick":
                         unkick_ok += cnt
+                active_kick = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM moderation_actions a "
+                        "WHERE a.action IN ('kick', 'auto_ban') AND a.status != 'failed' "
+                        f"AND a.false_positive = 0 AND NOT {_UNKICKED_EXISTS_SQL}"
+                    ).fetchone()[0]
+                    or 0
+                )
+                active_auto_ban = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM moderation_actions a "
+                        "WHERE a.action = 'auto_ban' AND a.status != 'failed' "
+                        f"AND a.false_positive = 0 AND NOT {_UNKICKED_EXISTS_SQL}"
+                    ).fetchone()[0]
+                    or 0
+                )
+                active_warn = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM moderation_actions a "
+                        "WHERE a.action = 'auto_warn' AND a.status != 'failed' "
+                        f"AND a.false_positive = 0 AND NOT {_WARN_REVOKED_EXISTS_SQL}"
+                    ).fetchone()[0]
+                    or 0
+                )
+                active_observe = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM moderation_actions a "
+                        "WHERE a.action = 'auto_observe' AND a.status != 'failed' "
+                        "AND a.false_positive = 0"
+                    ).fetchone()[0]
+                    or 0
+                )
+                revoked_or_fp = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM moderation_actions a "
+                        "WHERE a.false_positive = 1 "
+                        "OR (a.action = 'unwarn' AND a.status != 'failed') "
+                        f"OR (a.action = 'auto_warn' AND a.status != 'failed' AND {_WARN_REVOKED_EXISTS_SQL})"
+                    ).fetchone()[0]
+                    or 0
+                )
                 spam_messages = int(
                     conn.execute(
                         "SELECT COUNT(*) FROM banned_user_messages m "
@@ -545,9 +607,9 @@ class GroupModerationStore:
                 )
                 unique_targets = int(
                     conn.execute(
-                        "SELECT COUNT(DISTINCT target_id) FROM moderation_actions "
-                        "WHERE action IN ('kick', 'auto_ban') AND status != 'failed' "
-                        "AND false_positive = 0 AND target_id != ''"
+                        "SELECT COUNT(DISTINCT a.target_id) FROM moderation_actions a "
+                        "WHERE a.action IN ('kick', 'auto_ban') AND a.status != 'failed' "
+                        f"AND a.false_positive = 0 AND a.target_id != '' AND NOT {_UNKICKED_EXISTS_SQL}"
                     ).fetchone()[0]
                     or 0
                 )
@@ -561,6 +623,11 @@ class GroupModerationStore:
                 "unkick": unkick_ok,
                 "failed": failed,
                 "false_positive": false_positive,
+                "active_kick": active_kick,
+                "active_auto_ban": active_auto_ban,
+                "active_warn": active_warn,
+                "active_observe": active_observe,
+                "revoked_or_fp": revoked_or_fp,
                 "spam_messages": spam_messages,
                 "unique_banned_targets": unique_targets,
             }
@@ -591,6 +658,7 @@ class GroupModerationStore:
             with self._connection() as conn:
                 with conn:
                     cursor = conn.execute(_INSERT_WARNING_SQL, warning_tuple)
+                    self._counts_cache = None
                     return int(cursor.lastrowid or 0)
 
     def count_active_warnings(
@@ -685,7 +753,10 @@ class GroupModerationStore:
                             c_target,
                         ),
                     )
-                    return int(cur.rowcount or 0)
+                    revoked_count = int(cur.rowcount or 0)
+                    if revoked_count > 0:
+                        self._counts_cache = None
+                    return revoked_count
 
     def mark_action_false_positive(
         self,
@@ -960,7 +1031,16 @@ class GroupModerationStore:
         safe_page_size = max(1, min(_to_int(page_size, 20), 200))
         requested_page = max(1, _to_int(page, 1))
         normalized_filter = str(filter_key or "all").strip().lower()
-        if normalized_filter not in {"all", "kick", "auto_ban", "warn", "observe", "unkick", "failed"}:
+        if normalized_filter not in {
+            "all",
+            "kick",
+            "auto_ban",
+            "warn",
+            "observe",
+            "unkick",
+            "false_positive",
+            "failed",
+        }:
             normalized_filter = "all"
         cleaned_query = str(query or "").strip()
 
@@ -969,15 +1049,34 @@ class GroupModerationStore:
         if normalized_filter == "failed":
             where_parts.append("a.status = 'failed'")
         elif normalized_filter == "kick":
-            where_parts.append("a.action IN ('kick', 'auto_ban') AND a.status != 'failed'")
+            where_parts.append(
+                "a.action IN ('kick', 'auto_ban') AND a.status != 'failed' "
+                f"AND a.false_positive = 0 AND NOT {_UNKICKED_EXISTS_SQL}"
+            )
         elif normalized_filter == "auto_ban":
-            where_parts.append("a.action = 'auto_ban' AND a.status != 'failed'")
+            where_parts.append(
+                "a.action = 'auto_ban' AND a.status != 'failed' "
+                f"AND a.false_positive = 0 AND NOT {_UNKICKED_EXISTS_SQL}"
+            )
         elif normalized_filter == "warn":
-            where_parts.append("a.action IN ('auto_warn', 'unwarn') AND a.status != 'failed'")
+            where_parts.append(
+                "a.action = 'auto_warn' AND a.status != 'failed' "
+                f"AND a.false_positive = 0 AND NOT {_WARN_REVOKED_EXISTS_SQL}"
+            )
         elif normalized_filter == "observe":
-            where_parts.append("a.action = 'auto_observe' AND a.status != 'failed'")
+            where_parts.append(
+                "a.action = 'auto_observe' AND a.status != 'failed' AND a.false_positive = 0"
+            )
         elif normalized_filter == "unkick":
             where_parts.append("a.action = 'unkick' AND a.status != 'failed'")
+        elif normalized_filter == "false_positive":
+            where_parts.append(
+                "("
+                "a.false_positive = 1 "
+                "OR (a.action = 'unwarn' AND a.status != 'failed') "
+                f"OR (a.action = 'auto_warn' AND a.status != 'failed' AND {_WARN_REVOKED_EXISTS_SQL})"
+                ")"
+            )
 
         if cleaned_query:
             like = f"%{_escape_like(cleaned_query)}%"
@@ -1031,7 +1130,10 @@ class GroupModerationStore:
                 safe_page = min(requested_page, total_pages)
                 offset = (safe_page - 1) * safe_page_size
                 rows = conn.execute(
-                    f"SELECT a.* FROM moderation_actions a {where_sql} "
+                    f"SELECT a.*, "
+                    f"CASE WHEN a.action IN ('kick', 'auto_ban') AND a.status != 'failed' AND {_UNKICKED_EXISTS_SQL} THEN 1 ELSE 0 END AS is_unkicked, "
+                    f"CASE WHEN a.action = 'auto_warn' AND a.status != 'failed' AND (a.false_positive = 1 OR {_WARN_REVOKED_EXISTS_SQL}) THEN 1 ELSE 0 END AS is_revoked "
+                    f"FROM moderation_actions a {where_sql} "
                     "ORDER BY a.id DESC LIMIT ? OFFSET ?",
                     [*params, safe_page_size, offset],
                 ).fetchall()

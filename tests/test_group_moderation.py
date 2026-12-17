@@ -2469,3 +2469,153 @@ def test_join_profile_false_positive_excluded_from_message_fp_texts(tmp_path: Pa
         assert all("[入群昵称/用户名]" not in item for item in fp_texts)
     finally:
         mod.store.close()
+
+
+def test_audit_filters_and_counts_hide_unkicked_and_revoked_from_active_tabs(tmp_path: Path) -> None:
+    mod = _make_module(tmp_path, auto_moderation_mode="enforce")
+    try:
+        # 1) 封禁 u1、u2，随后解封 u1 并标误判
+        ban_u1 = mod.store.record_action(
+            {
+                "created_at": "2026-12-18 01:00:00",
+                "action": "auto_ban",
+                "status": "success",
+                "source": "auto_moderation",
+                "chat_id": "-100123",
+                "target_id": "1001",
+                "target_name": "用户A",
+                "detector": "join_profile",
+            }
+        )
+        ban_u2 = mod.store.record_action(
+            {
+                "created_at": "2026-12-18 01:01:00",
+                "action": "auto_ban",
+                "status": "success",
+                "source": "auto_moderation",
+                "chat_id": "-100123",
+                "target_id": "1002",
+                "target_name": "广告号B",
+                "detector": "fingerprint",
+            }
+        )
+        # 2) 警告 u3（后续撤销标误判）与 u4（保持有效）
+        warn_u3 = mod.store.record_action(
+            {
+                "created_at": "2026-12-18 01:02:00",
+                "action": "auto_warn",
+                "status": "success",
+                "source": "auto_moderation",
+                "chat_id": "-100123",
+                "target_id": "1003",
+                "target_name": "群友C",
+                "trigger_text": "OKK！",
+                "detector": "local_ml",
+            }
+        )
+        mod.store.record_warning(
+            {
+                "created_at": "2026-12-18 01:02:00",
+                "chat_id": "-100123",
+                "target_id": "1003",
+                "target_name": "群友C",
+                "message_text": "OKK！",
+                "action_id": warn_u3,
+            }
+        )
+        warn_u4 = mod.store.record_action(
+            {
+                "created_at": "2026-12-18 01:03:00",
+                "action": "auto_warn",
+                "status": "success",
+                "source": "auto_moderation",
+                "chat_id": "-100123",
+                "target_id": "1004",
+                "target_name": "灰产号D",
+                "trigger_text": "招收中介来合作",
+                "detector": "local_ml",
+            }
+        )
+        mod.store.record_warning(
+            {
+                "created_at": "2026-12-18 01:03:00",
+                "chat_id": "-100123",
+                "target_id": "1004",
+                "target_name": "灰产号D",
+                "message_text": "招收中介来合作",
+                "action_id": warn_u4,
+            }
+        )
+
+        # 3) 解封 u1，并把 ban_u1 与 warn_u3 标为误判
+        unkick_u1 = mod.store.record_action(
+            {
+                "created_at": "2026-12-18 01:05:00",
+                "action": "unkick",
+                "status": "success",
+                "source": "admin_ui",
+                "chat_id": "-100123",
+                "target_id": "1001",
+                "target_name": "用户A",
+            }
+        )
+        mod.store.mark_action_false_positive(ban_u1, revoked_at="2026-12-18 01:05:01")
+        mod.store.mark_action_false_positive(warn_u3, revoked_at="2026-12-18 01:05:02")
+
+        counts = mod.store.counts()
+        assert counts["kick"] == 2
+        assert counts["active_kick"] == 1
+        assert counts["active_auto_ban"] == 1
+        assert counts["auto_warn"] == 2
+        assert counts["active_warn"] == 1
+        assert counts["unkick"] == 1
+        assert counts["false_positive"] == 2
+        assert counts["revoked_or_fp"] == 2
+        assert counts["unique_banned_targets"] == 1
+
+        # 已封禁筛选不再包含已解封/误判的 ban_u1
+        kick_ids = [item["id"] for item in mod.query_actions(filter_key="kick")["items"]]
+        assert kick_ids == [ban_u2]
+
+        # 警告筛选不再包含已撤销/误判的 warn_u3
+        warn_ids = [item["id"] for item in mod.query_actions(filter_key="warn")["items"]]
+        assert warn_ids == [warn_u4]
+
+        # 误判/已撤销筛选包含 ban_u1 与 warn_u3
+        fp_ids = [item["id"] for item in mod.query_actions(filter_key="false_positive")["items"]]
+        assert set(fp_ids) == {ban_u1, warn_u3}
+
+        # 全部流水中保留完整历史，并准确标注 is_unkicked / is_revoked
+        all_by_id = {item["id"]: item for item in mod.query_actions(filter_key="all")["items"]}
+        assert all_by_id[ban_u1]["is_unkicked"] is True
+        assert all_by_id[ban_u2]["is_unkicked"] is False
+        assert all_by_id[warn_u3]["is_revoked"] is True
+        assert all_by_id[warn_u4]["is_revoked"] is False
+        assert unkick_u1 in all_by_id
+
+        # 若 u1 之后再次被封，新封禁应重新进入有效封禁且 is_unkicked=False
+        reban_u1 = mod.store.record_action(
+            {
+                "created_at": "2026-12-18 01:10:00",
+                "action": "kick",
+                "status": "success",
+                "source": "command",
+                "chat_id": "-100123",
+                "target_id": "1001",
+                "target_name": "用户A",
+            }
+        )
+        kick_items = mod.query_actions(filter_key="kick")["items"]
+        assert [item["id"] for item in kick_items] == [reban_u1, ban_u2]
+        assert kick_items[0]["is_unkicked"] is False
+        assert mod.store.counts()["active_kick"] == 2
+
+        # 前端静态页面具备「误判/已撤销」筛选与已解封/已撤销状态渲染
+        index_html = (ROOT / "telegram_bot" / "admin" / "static" / "index.html").read_text(encoding="utf-8")
+        app_js = (ROOT / "telegram_bot" / "admin" / "static" / "app.js").read_text(encoding="utf-8")
+        assert 'data-mod-filter="false_positive"' in index_html
+        assert "原封禁 · 已解封" in app_js
+        assert "原警告 · 已撤销" in app_js
+        assert "mod-audit-item-resolved" in app_js
+    finally:
+        mod.store.close()

@@ -8933,6 +8933,11 @@ svg.ui-badge-svg .ico-line {
   gap: 0.5rem;
 }
 
+.mod-audit-item-resolved {
+  opacity: 0.72;
+  border-style: dashed;
+}
+
 .mod-audit-head {
   display: flex;
   flex-wrap: wrap;
