@@ -801,7 +801,11 @@ class GroupModerationStore:
         """拉取近期被管理员标记为误判的正常发言，用于指纹排除与 AI 反例纠偏。"""
         safe_limit = max(1, min(_to_int(limit, 30), 200))
         cleaned_chat = str(chat_id or "").strip()
-        where_parts = ["a.false_positive = 1", "(a.trigger_text != '' OR m.raw_meta != '{}')"]
+        where_parts = [
+            "a.false_positive = 1",
+            "a.detector != 'join_profile'",
+            "(a.trigger_text != '' OR m.raw_meta != '{}')",
+        ]
         params: list[Any] = []
         if cleaned_chat:
             where_parts.append("a.chat_id = ?")

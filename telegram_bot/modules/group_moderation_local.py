@@ -32,6 +32,11 @@ _URL_MENTION_RE = re.compile(
     r"(?:https?://|t\.me/|telegram\.me/|(?<![A-Za-z0-9_])@[A-Za-z][A-Za-z0-9_]{3,31}\b)",
     re.I,
 )
+_ML_URL_STRIP_RE = re.compile(
+    r"(?:https?://[^\s<>\"'()]+|(?:t\.me|telegram\.me)/[A-Za-z0-9_+/\-?=&#.%]+)",
+    re.I,
+)
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 
 # 常见广告反过滤形近字/繁简/大写数字折叠表（仅用于内部匹配，不改展示原文）
 _HOMOGLYPH_TRANS = str.maketrans(
@@ -221,6 +226,32 @@ def count_letters_or_cjk(value: str) -> int:
     return sum(1 for ch in value if ("\u4e00" <= ch <= "\u9fff") or ("a" <= ch <= "z"))
 
 
+def _is_word_char(ch: str) -> bool:
+    return (
+        ("\u4e00" <= ch <= "\u9fff")
+        or ("0" <= ch <= "9")
+        or ("a" <= ch <= "z")
+        or ("A" <= ch <= "Z")
+    )
+
+
+def _count_obfuscation_zero_width(raw: str) -> int:
+    """统计用于规避过滤的异常零宽字符数，忽略复合 Emoji 内部正常的 ZWJ(U+200D) 连接符。"""
+    if not raw:
+        return 0
+    count = 0
+    length = len(raw)
+    for match in _ZERO_WIDTH_OBFUS_RE.finditer(raw):
+        if match.group(0) == "\u200d":
+            idx = match.start()
+            prev_ch = raw[idx - 1] if idx > 0 else ""
+            next_ch = raw[idx + 1] if idx + 1 < length else ""
+            if prev_ch and next_ch and not _is_word_char(prev_ch) and not _is_word_char(next_ch):
+                continue
+        count += 1
+    return count
+
+
 def _match_custom_patterns(raw: str, normalized: str, patterns: list[str]) -> str:
     if not patterns:
         return ""
@@ -318,15 +349,16 @@ def evaluate_join_profile_spam(
             score = max(score, 0.93)
             reasons.append(f"昵称夹带引流账号 @{foreign_mentions[0]}")
 
-    # 6) 昵称密集拆字穿插 + 广告词根（如 大.学/生/bao/养. / 萝-莉-学-生-御-姐）
+    # 6) 昵称密集拆字穿插或零宽字符伪装 + 广告词根（如 大.学/生/bao/养. / 萝-莉-学-生-御-姐）
     if raw_name and len(raw_name) <= 60:
         sep_pairs = len(_SPLIT_SEP_PAIR_RE.findall(raw_name))
         if sep_pairs >= 3 and norm_name and _JOIN_NAME_SPLIT_HINT_RE.search(norm_name):
             score = max(score, 0.94)
             reasons.append(f"昵称密集拆字伪装({sep_pairs}处)")
-        if len(_ZERO_WIDTH_OBFUS_RE.findall(raw_name)) >= 3:
+        zw_count = _count_obfuscation_zero_width(raw_name)
+        if zw_count >= 3 and norm_name and _JOIN_NAME_SPLIT_HINT_RE.search(norm_name):
             score = max(score, 0.92)
-            reasons.append("昵称包含异常零宽隐藏字符")
+            reasons.append(f"昵称零宽字符伪装广告词({zw_count}处)")
 
     # 7) @username 本身包含极其明确的中文黑灰产/色情/赌博拼音
     if clean_username and _JOIN_USERNAME_HARD_AD_RE.search(clean_username):
@@ -480,7 +512,7 @@ def evaluate_local_rules(
         has_obfuscation = True
         reasons.append("数字中混入字母O仿冒0")
 
-    zw_count = len(_ZERO_WIDTH_OBFUS_RE.findall(raw))
+    zw_count = _count_obfuscation_zero_width(raw)
     if zw_count >= 3:
         score += 0.42
         has_obfuscation = True
@@ -520,7 +552,8 @@ def extract_local_ml_features(
 ) -> list[str]:
     """提取字符 2-gram / 3-gram 与结构伪装特征（纯 Python，无需分词库）。"""
     raw = str(raw_text or "").strip()
-    norm = normalize_spam_text(raw)
+    # 先剥离 URL 再切字符 N-gram，避免随机邀请码哈希污染英文字母切片，同时保留 __has_link__ 结构特征
+    norm = normalize_spam_text(_ML_URL_STRIP_RE.sub(" ", raw))
     tmpl = spam_text_template(norm)
     feats: list[str] = []
     seen: set[str] = set()
@@ -547,7 +580,7 @@ def extract_local_ml_features(
     # 结构特征
     if raw and _DIGIT_O_SPOOF_RE.search(raw):
         _add("__o_spoof__")
-    if len(_ZERO_WIDTH_OBFUS_RE.findall(raw)) >= 3:
+    if _count_obfuscation_zero_width(raw) >= 3:
         _add("__zw_obfus__")
     if raw and len(raw) <= 45 and len(_SPLIT_SEP_PAIR_RE.findall(raw)) >= 2:
         _add("__split_cjk__")
@@ -852,6 +885,14 @@ class LocalSpamBayesModel:
         if not feats:
             return {"prob": 0.0, "matched_features": [], "contribution": 0.0}
 
+        raw = str(raw_text or "").strip()
+        cleaned_norm = normalize_spam_text(_ML_URL_STRIP_RE.sub(" ", raw))
+        cjk_count = len(_CJK_CHAR_RE.findall(cleaned_norm))
+        has_struct = any(tok.startswith("__") for tok in feats)
+        # 无结构异常信号时，极短文本（< 4 字）与纯非中文文本（如 OKK！/yyds/版本号）不单独由中文 N-gram 模型出分
+        if not has_struct and (len(cleaned_norm) < 4 or cjk_count == 0):
+            return {"prob": 0.0, "matched_features": [], "contribution": 0.0}
+
         alpha = 1.0
         denom_spam = float(self.spam_token_total) + alpha * float(self.vocab_size)
         denom_ham = float(self.ham_token_total) + alpha * float(self.vocab_size)
@@ -859,6 +900,7 @@ class LocalSpamBayesModel:
         log_odds = -1.2
         matched_spam_feats: list[tuple[float, str]] = []
         observed_in_vocab = 0
+        cjk_observed_in_vocab = 0
 
         for tok in feats:
             sc = self.spam_counts.get(tok, 0)
@@ -866,6 +908,8 @@ class LocalSpamBayesModel:
             if sc == 0 and hc == 0:
                 continue
             observed_in_vocab += 1
+            if _CJK_CHAR_RE.search(tok):
+                cjk_observed_in_vocab += 1
             p_spam = (float(sc) + alpha) / denom_spam
             p_ham = (float(hc) + alpha) / denom_ham
             llr = math.log(p_spam / p_ham)
@@ -874,6 +918,8 @@ class LocalSpamBayesModel:
                 matched_spam_feats.append((llr, tok))
 
         if observed_in_vocab < 2:
+            return {"prob": 0.0, "matched_features": [], "contribution": 0.0}
+        if not has_struct and cjk_observed_in_vocab == 0 and observed_in_vocab < 6:
             return {"prob": 0.0, "matched_features": [], "contribution": 0.0}
 
         # 归一化长度，防止超长正常文本极端放大或缩小

@@ -28,6 +28,7 @@ from telegram_bot.modules.group_moderation_local import (
     LocalSpamBayesModel,
     evaluate_join_profile_spam,
     evaluate_local_rules,
+    extract_local_ml_features,
 )
 from telegram_bot.persistence import ChatHistoryStore
 from telegram_bot.telegram.client import TelegramAdapter
@@ -2360,5 +2361,111 @@ def test_external_reply_with_contact_media_bans_and_preserves_cover_text_hygiene
         # 验证审计搜索可按名片内容检索命中
         search_res = mod.query_actions(query="假钞源头")
         assert search_res["filtered_total"] >= 1
+    finally:
+        mod.store.close()
+
+
+def test_join_profile_zero_width_requires_ad_hint_and_ignores_emoji_zwj() -> None:
+    # 含零宽装饰或复合 Emoji ZWJ 的普通中文名不应在入群时被误封
+    for normal_name in (
+        "\u200d梓\u200d \u200c刘\u200c",
+        "\u200b小\u200b明\u200b",
+        "👨‍👩‍👧‍👦 小明",
+        "👩🏻‍💻 开发者",
+    ):
+        res = evaluate_join_profile_spam(display_name=normal_name, username="")
+        assert res["is_spam"] is False, f"unexpected join ban for {normal_name!r}: {res}"
+
+    # 零宽字符隐藏广告词根或硬广告词时仍应高确定性入群直封
+    for ad_name in (
+        "\u200b代\u200b收\u200b",
+        "\u200d点\u200d头\u200d像\u200d",
+        "\u200b大\u200c学\u200d生\u200b包\u200c养",
+    ):
+        res = evaluate_join_profile_spam(display_name=ad_name, username="")
+        assert res["is_spam"] is True, f"expected join ban for {ad_name!r}: {res}"
+        assert res["score"] >= 0.90
+
+    # 消息中正常的复合 Emoji 不应触发异常零宽字符加分
+    emoji_rule = evaluate_local_rules("👨‍👩‍👧‍👦 👩🏻‍💻 周末愉快")
+    assert emoji_rule["score"] == 0.0
+    assert emoji_rule["has_obfuscation"] is False
+
+
+def test_local_ml_strips_urls_and_prevents_short_or_ascii_false_positives(tmp_path: Path) -> None:
+    # URL 随机邀请码哈希不得污染英文字母切片，同时保留 __has_link__ 结构特征
+    url_feats = extract_local_ml_features("干代收日入八千 https://t.me/+Yydafqf8Q-tkNDYx")
+    assert "__has_link__" in url_feats
+    assert "3:yyd" not in url_feats
+    assert "2:yy" not in url_feats
+
+    model = LocalSpamBayesModel(tmp_path / "short_guard_model.json")
+    spam_samples = [
+        {"text": f"yangmaokkkkkk https://t.me/+n-N07qFxpqEyODY{i} 干死狗庄招收中介来合作", "weight": 3}
+        for i in range(1, 25)
+    ] + [
+        {"text": "新人可带 稳赚不亏日入过千", "weight": 3},
+        {"text": "来人合作 搞钱项目免押金", "weight": 3},
+        {"text": "缺米的看我 一天八千私聊", "weight": 3},
+        {"text": "抠逼喷水全骡徽心kkb040", "weight": 3},
+        {"text": "佳维 sx111505 可约 yy yyds", "weight": 3},
+    ]
+    ham_samples = [
+        {"text": f"Emby 电影刮削和元数据刷新设置第 {i} 项怎么开启", "weight": 1}
+        for i in range(1, 30)
+    ]
+    meta = model.train(spam_samples, ham_samples)
+    assert meta["ready"] is True
+
+    # 正常超短回复、纯英文缩写、版本号等无结构异常文本不得被本地模型误判
+    for benign in ("OKK！", "okk", "okkk", "yyds", "gkd", "tql", "R410 - v3.0.0.59", "嗯okk", "收到啦"):
+        pred = model.predict(benign, sender_name="Maple")
+        assert pred["prob"] == 0.0, f"expected 0.0 for {benign!r}, got {pred}"
+        assert pred["contribution"] == 0.0
+
+    # 真实中文短广告仍应保持高风险识别
+    for spam_txt in ("干死狗庄 招收中介来合作", "新人可带日入过千", "来人合作搞钱项目"):
+        pred = model.predict(spam_txt)
+        assert pred["prob"] >= 0.70, f"expected spam for {spam_txt!r}, got {pred}"
+
+
+def test_join_profile_false_positive_excluded_from_message_fp_texts(tmp_path: Path) -> None:
+    mod = _make_module(tmp_path, auto_moderation_mode="enforce")
+    try:
+        join_aid = mod.store.record_action(
+            {
+                "created_at": "2026-12-17 17:24:09",
+                "action": "auto_ban",
+                "status": "success",
+                "source": "auto_moderation",
+                "chat_id": "-100123",
+                "target_id": "8813177242",
+                "target_name": "\u200d梓\u200d \u200c刘\u200c",
+                "trigger_text": "[入群昵称/用户名] \u200d梓\u200d \u200c刘\u200c",
+                "detector": "join_profile",
+                "category": "入群广告昵称",
+                "reason": "昵称包含异常零宽隐藏字符",
+            }
+        )
+        msg_aid = mod.store.record_action(
+            {
+                "created_at": "2026-12-17 17:48:05",
+                "action": "auto_warn",
+                "status": "success",
+                "source": "auto_moderation",
+                "chat_id": "-100123",
+                "target_id": "752494543",
+                "target_name": "Maple",
+                "trigger_text": "OKK！",
+                "detector": "local_ml",
+                "category": "广告推广",
+                "reason": "本地模型风险分 98%",
+            }
+        )
+        mod.store.mark_action_false_positive(join_aid, revoked_at="2026-12-18 01:00:00")
+        mod.store.mark_action_false_positive(msg_aid, revoked_at="2026-12-18 01:00:00")
+        fp_texts = mod.store.list_false_positive_texts()
+        assert "OKK！" in fp_texts
+        assert all("[入群昵称/用户名]" not in item for item in fp_texts)
     finally:
         mod.store.close()
