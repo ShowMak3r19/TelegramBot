@@ -836,12 +836,58 @@ class GroupModerationStore:
 
         for row in rows:
             meta = _json_loads(row["msg_raw_meta"], {})
-            ext_txt = str(meta.get("external_reply_text") or "").strip() if isinstance(meta, dict) else ""
-            if ext_txt and _append_candidate(ext_txt):
-                break
+            if isinstance(meta, dict):
+                ext_txt = str(meta.get("external_reply_text") or "").strip()
+                if ext_txt and _append_candidate(ext_txt):
+                    break
+                contact_name = str(meta.get("contact_name") or "").strip()
+                if contact_name and _append_candidate(contact_name):
+                    break
             if _append_candidate(row["trigger_text"]):
                 break
         return texts
+
+    def list_false_positive_contact_meta(
+        self,
+        *,
+        chat_id: str = "",
+        limit: int = 200,
+    ) -> list[dict[str, str]]:
+        """拉取被标记为误判的名片元数据，确保误判名片的手机号与联系人 ID 从指纹库中排除。"""
+        safe_limit = max(1, min(_to_int(limit, 200), 1000))
+        cleaned_chat = str(chat_id or "").strip()
+        where_parts = ["a.false_positive = 1", "m.raw_meta LIKE '%contact_%'"]
+        params: list[Any] = []
+        if cleaned_chat:
+            where_parts.append("a.chat_id = ?")
+            params.append(cleaned_chat)
+        where_sql = "WHERE " + " AND ".join(where_parts)
+        with self._lock:
+            if self._missing_disk_db():
+                return []
+            with self._connection() as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT m.raw_meta
+                    FROM moderation_actions a
+                    INNER JOIN banned_user_messages m ON m.action_id = a.id
+                    {where_sql}
+                    ORDER BY a.id DESC, m.id DESC
+                    LIMIT ?
+                    """,
+                    [*params, safe_limit],
+                ).fetchall()
+        items: list[dict[str, str]] = []
+        for row in rows:
+            meta = _json_loads(row["raw_meta"], {})
+            if not isinstance(meta, dict):
+                continue
+            phone = str(meta.get("contact_phone") or "").strip()
+            uid = str(meta.get("contact_user_id") or "").strip()
+            name = str(meta.get("contact_name") or "").strip()
+            if phone or uid or name:
+                items.append({"contact_phone": phone, "contact_user_id": uid, "contact_name": name})
+        return items
 
     def latest_action(self) -> dict[str, Any] | None:
         with self._lock:
@@ -946,12 +992,12 @@ class GroupModerationStore:
                 "EXISTS ("
                 "  SELECT 1 FROM banned_user_messages m "
                 "  WHERE m.action_id = a.id AND ("
-                "    m.text LIKE ? ESCAPE '\\' OR m.extracted_links LIKE ? ESCAPE '\\'"
+                "    m.text LIKE ? ESCAPE '\\' OR m.extracted_links LIKE ? ESCAPE '\\' OR m.raw_meta LIKE ? ESCAPE '\\'"
                 "  )"
                 ")"
                 ")"
             )
-            params.extend([like] * 12)
+            params.extend([like] * 13)
 
         where_sql = f"WHERE {' AND '.join(where_parts)}" if where_parts else ""
 

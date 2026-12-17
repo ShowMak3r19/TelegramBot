@@ -833,7 +833,7 @@ function renderDashboardKpis(data) {
     window.uiStudio?.onSettingsUpdated?.(tg.monitored_groups || []);
   }
   if (topbarVersion) {
-    const versionText = project.version ? `v${project.version}` : "v1.11.3";
+    const versionText = project.version ? `v${project.version}` : "v1.11.4";
     const versionTextEl = document.getElementById("topbarVersionText");
     if (versionTextEl) {
       versionTextEl.textContent = versionText;
@@ -2795,6 +2795,7 @@ const GROUP_MOD_DETECTOR_LABELS = {
   manual: "人工指令",
   fingerprint: "广告指纹",
   sticker_fingerprint: "贴纸指纹",
+  contact_fingerprint: "名片指纹",
   join_profile: "入群昵称/用户名",
   custom_rule: "自定义黑名单",
   local_rule: "本地规则",
@@ -4894,7 +4895,7 @@ function renderTopbarVersionUpdateIndicator() {
 
   const project = state.status?.project || {};
   const update = state.imageUpdate || changelogState.data?.update || null;
-  const versionText = project.version ? `v${project.version}` : "v1.11.3";
+  const versionText = project.version ? `v${project.version}` : "v1.11.4";
   const hasUpdate = Boolean(update?.update_available && update?.latest_tag);
 
   topbarVersion.classList.toggle("has-update", hasUpdate);
@@ -5095,9 +5096,9 @@ function renderChangelogDialog() {
 
   const data = changelogState.data;
   const update = state.imageUpdate || data?.update || null;
-  const fallbackVersion = String(state.status?.project?.version || "1.11.3").replace(/^v/i, "");
+  const fallbackVersion = String(state.status?.project?.version || "1.11.4").replace(/^v/i, "");
   const currentVersion = String(data?.current_version || fallbackVersion).replace(/^v/i, "");
-  const currentTag = currentVersion ? `v${currentVersion}` : "v1.11.3";
+  const currentTag = currentVersion ? `v${currentVersion}` : "v1.11.4";
   if (badgeEl) badgeEl.textContent = `当前 ${currentTag}`;
   if (subtitleEl && data?.intro) subtitleEl.textContent = data.intro;
   if (refreshBtn) {

@@ -91,8 +91,8 @@
                 <span id="sidebarTgDot" class="pulse-dot" aria-hidden="true"></span>
                 <span id="sidebarTgState">连接中</span>
               </button>
-              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.11.3，点击查看更新日志" aria-haspopup="dialog">
-                <span id="topbarVersionText">v1.11.3</span>
+              <button id="topbarVersion" type="button" class="topbar-meta-pill topbar-version-pill" title="点击查看各版本更新日志" aria-label="当前版本 v1.11.4，点击查看更新日志" aria-haspopup="dialog">
+                <span id="topbarVersionText">v1.11.4</span>
                 <span id="topbarVersionBadge" class="version-update-badge hidden" aria-hidden="true">新</span>
               </button>
               <div class="service-cluster">
@@ -1357,7 +1357,7 @@
                       <input name="warn_message_delete_after_seconds" type="number" min="0" max="600" step="5" />
                     </label>
                     <label class="inline-setting toggle-row wide-field">
-                      <div><span>允许高确定性广告直接封禁并删全历史</span><small>命中已封禁广告指纹、广告贴纸、多号同文案复读或达到直封风险分时，跳过警告阶梯直接封禁</small></div>
+                      <div><span>允许高确定性广告直接封禁并删全历史</span><small>命中已封禁广告指纹、广告贴纸、广告名片、多号同文案/同名片复读或达到直封风险分时，跳过警告阶梯直接封禁</small></div>
                       <input name="direct_ban_high_confidence" type="checkbox" />
                     </label>
                     <label class="inline-setting toggle-row wide-field">
@@ -1365,7 +1365,7 @@
                       <input name="auto_kick_ad_username_on_join" type="checkbox" />
                     </label>
                     <label class="inline-setting toggle-row wide-field">
-                      <div><span>第一层：启用已封禁广告指纹与贴纸快筛</span><small>自动比对已封禁广告的反混淆文案、换数字变体模板与广告贴纸，毫秒级高确定性拦截</small></div>
+                      <div><span>第一层：启用已封禁广告指纹、贴纸与名片快筛</span><small>自动比对已封禁广告的反混淆文案、换数字变体模板、广告贴纸与广告名片（手机号/联系人 ID/名片名称），毫秒级高确定性拦截</small></div>
                       <input name="enable_fingerprint_fast_match" type="checkbox" />
                     </label>
                     <label class="inline-setting toggle-row wide-field">
@@ -3176,7 +3176,7 @@
             <div>
               <div class="changelog-head-row">
                 <h2 id="changelogDialogTitle">版本更新日志</h2>
-                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.11.3</span>
+                <span id="changelogCurrentBadge" class="changelog-current-pill">当前 v1.11.4</span>
                 <span id="changelogUpdateHeaderBadge" class="changelog-update-pill hidden"></span>
               </div>
               <p id="changelogDialogSubtitle">记录 Telebot 各版本的功能更新、问题修复与架构演进</p>

@@ -299,6 +299,32 @@ def _extract_webpage_info(source_obj: Any) -> dict[str, str]:
     return info
 
 
+def _normalize_contact_phone(value: Any) -> str:
+    digits = re.sub(r"\D+", "", str(value or ""))
+    return digits if len(digits) >= 6 else ""
+
+
+def _normalize_contact_user_id(value: Any) -> str:
+    text = str(value or "").strip()
+    if text.isdigit() and int(text) > 0:
+        return str(int(text))
+    return ""
+
+
+def _extract_vcard_display_name(vcard: Any) -> str:
+    raw = str(vcard or "")
+    if not raw:
+        return ""
+    for line in raw.splitlines():
+        cleaned = line.strip()
+        if cleaned.upper().startswith("FN"):
+            _, _, val = cleaned.partition(":")
+            val = val.strip()
+            if val:
+                return val[:120]
+    return ""
+
+
 def _extract_sticker_and_contact_meta(source_obj: Any) -> dict[str, Any]:
     if source_obj is None:
         return {}
@@ -341,13 +367,15 @@ def _extract_sticker_and_contact_meta(source_obj: Any) -> dict[str, Any]:
         c_first = str(getattr(contact_obj, "first_name", "") or "").strip()
         c_last = str(getattr(contact_obj, "last_name", "") or "").strip()
         c_name = " ".join(part for part in (c_first, c_last) if part).strip()
-        c_uid = getattr(contact_obj, "user_id", None)
+        if not c_name:
+            c_name = _extract_vcard_display_name(getattr(contact_obj, "vcard", ""))
+        c_uid = _normalize_contact_user_id(getattr(contact_obj, "user_id", None))
         if c_phone:
             meta["contact_phone"] = c_phone[:40]
         if c_name:
             meta["contact_name"] = c_name[:120]
-        if c_uid is not None:
-            meta["contact_user_id"] = str(c_uid)
+        if c_uid:
+            meta["contact_user_id"] = c_uid
     return meta
 
 
@@ -493,6 +521,27 @@ def _compose_external_reply_text(raw_meta: dict[str, Any] | None) -> str:
     return "\n".join(parts)
 
 
+def _compose_contact_text(raw_meta: dict[str, Any] | None) -> str:
+    if not isinstance(raw_meta, dict):
+        return ""
+    name = str(raw_meta.get("contact_name") or "").strip()
+    if not name or _looks_like_int(name):
+        return ""
+    return name[:200]
+
+
+def _format_contact_preview(raw_meta: dict[str, Any] | None) -> str:
+    if not isinstance(raw_meta, dict):
+        return ""
+    name = str(raw_meta.get("contact_name") or "").strip()
+    phone = str(raw_meta.get("contact_phone") or "").strip()
+    if not name and not phone:
+        return ""
+    if name and phone:
+        return f"[名片] {name} ({phone})"
+    return f"[名片] {name or phone}"
+
+
 def _compose_moderation_eval_text(text: str, raw_meta: dict[str, Any] | None) -> str:
     parts: list[str] = []
     body = str(text or "").strip()
@@ -503,6 +552,9 @@ def _compose_moderation_eval_text(text: str, raw_meta: dict[str, Any] | None) ->
             val = str(raw_meta.get(key) or "").strip()
             if val and not any(val in existing for existing in parts):
                 parts.append(val)
+        contact_text = _compose_contact_text(raw_meta)
+        if contact_text and not any(contact_text in existing for existing in parts):
+            parts.append(contact_text)
         ext_text = _compose_external_reply_text(raw_meta)
         if ext_text and not any(ext_text in existing for existing in parts):
             parts.append(ext_text)
@@ -510,24 +562,34 @@ def _compose_moderation_eval_text(text: str, raw_meta: dict[str, Any] | None) ->
 
 
 def _format_trigger_preview(text: str, raw_meta: dict[str, Any] | None) -> str:
+    parts: list[str] = []
     body = str(text or "").strip()
-    if not isinstance(raw_meta, dict) or not raw_meta.get("external_reply"):
-        return body
-    ext_from = str(raw_meta.get("external_reply_from") or "").strip()
-    ext_body = str(raw_meta.get("external_reply_text") or "").strip()
-    if not ext_body:
-        wp_parts = [
-            str(raw_meta.get("external_reply_webpage_title") or "").strip(),
-            str(raw_meta.get("external_reply_webpage_description") or "").strip(),
-        ]
-        ext_body = " - ".join(p for p in wp_parts if p)
-    if not ext_body and raw_meta.get("external_reply_media_type"):
-        ext_body = f"[{raw_meta['external_reply_media_type']}]"
-    label = f"外部引用 · {ext_from}" if ext_from else "外部引用"
-    ext_line = f"[{label}] {ext_body}" if ext_body else f"[{label}]"
     if body:
-        return f"{body}\n{ext_line}"[:2000]
-    return ext_line[:2000]
+        parts.append(body)
+    if not isinstance(raw_meta, dict):
+        return body
+    contact_line = _format_contact_preview(raw_meta)
+    contact_embedded_in_ext = False
+    if raw_meta.get("external_reply"):
+        ext_from = str(raw_meta.get("external_reply_from") or "").strip()
+        ext_body = str(raw_meta.get("external_reply_text") or "").strip()
+        if not ext_body:
+            wp_parts = [
+                str(raw_meta.get("external_reply_webpage_title") or "").strip(),
+                str(raw_meta.get("external_reply_webpage_description") or "").strip(),
+            ]
+            ext_body = " - ".join(p for p in wp_parts if p)
+        if not ext_body and raw_meta.get("external_reply_media_type") == "contact" and contact_line:
+            ext_body = contact_line
+            contact_embedded_in_ext = True
+        elif not ext_body and raw_meta.get("external_reply_media_type"):
+            ext_body = f"[{raw_meta['external_reply_media_type']}]"
+        label = f"外部引用 · {ext_from}" if ext_from else "外部引用"
+        ext_line = f"[{label}] {ext_body}" if ext_body else f"[{label}]"
+        parts.append(ext_line)
+    if contact_line and not contact_embedded_in_ext:
+        parts.append(contact_line)
+    return "\n".join(parts)[:2000]
 
 
 def _extract_training_texts_from_row(row: dict[str, Any]) -> list[str]:
@@ -536,21 +598,25 @@ def _extract_training_texts_from_row(row: dict[str, Any]) -> list[str]:
     if meta.get("exclude_text_from_training"):
         return []
     body_text = str(row.get("text") or "").strip()
+    contact_text = _compose_contact_text(meta)
+    candidates: list[str] = []
+
+    def _push(val: str) -> None:
+        cleaned = str(val or "").strip()
+        if cleaned and cleaned not in candidates:
+            candidates.append(cleaned)
+
     if meta.get("external_reply"):
-        candidates: list[str] = []
-
-        def _push(val: str) -> None:
-            cleaned = str(val or "").strip()
-            if cleaned and cleaned not in candidates:
-                candidates.append(cleaned)
-
         _push(str(meta.get("external_reply_text") or ""))
         _push(_compose_external_reply_text(meta))
+        _push(contact_text)
         # 仅当掩护正文自身也具有明显广告特征时才并入训练，绝不将“牛啊”“不错”等正常短语训为垃圾样本
         if body_text and evaluate_local_rules(body_text)["score"] >= 0.45:
             _push(body_text)
         return candidates
-    return [body_text] if body_text else []
+    _push(body_text)
+    _push(contact_text)
+    return candidates
 
 
 def _extract_links_and_meta(
@@ -623,6 +689,9 @@ def _extract_links_and_meta(
         meta["via_bot_id"] = str(via_bot_id)
 
     meta.update(_extract_sticker_and_contact_meta(message))
+    is_fwd, fwd_from = _extract_forward_info(message)
+    if is_fwd and fwd_from and fwd_from != "forwarded" and not _looks_like_int(fwd_from):
+        meta["forward_from_name"] = fwd_from[:180]
 
     ext_info = (
         dict(external_reply_override)
@@ -640,6 +709,13 @@ def _extract_links_and_meta(
             for key, val in rm_extra.items():
                 if key not in meta:
                     meta[key] = val
+
+    contact_name_val = str(meta.get("contact_name") or "").strip()
+    if contact_name_val:
+        for match in _URL_RE.findall(contact_name_val):
+            _add(match)
+        for match in _MENTION_RE.findall(contact_name_val):
+            _add(match)
 
     return links[:50], meta
 
@@ -1190,8 +1266,11 @@ class GroupModerationModule:
         if self._fingerprint_cache is not None:
             return self._fingerprint_cache
         fp_texts = self.store.list_false_positive_texts(limit=100)
+        fp_contacts = self.store.list_false_positive_contact_meta(limit=200)
         excluded_norms: set[str] = set()
         excluded_templates: set[str] = set()
+        excluded_contact_phones: set[str] = set()
+        excluded_contact_user_ids: set[str] = set()
         for txt in fp_texts:
             norm = normalize_spam_text(txt)
             if norm:
@@ -1199,11 +1278,28 @@ class GroupModerationModule:
                 tmpl = spam_text_template(norm)
                 if tmpl:
                     excluded_templates.add(tmpl)
+        for cmeta in fp_contacts:
+            p_norm = _normalize_contact_phone(cmeta.get("contact_phone"))
+            if p_norm:
+                excluded_contact_phones.add(p_norm)
+            u_norm = _normalize_contact_user_id(cmeta.get("contact_user_id"))
+            if u_norm:
+                excluded_contact_user_ids.add(u_norm)
+            cname = str(cmeta.get("contact_name") or "").strip()
+            if cname:
+                cnorm = normalize_spam_text(cname)
+                if cnorm:
+                    excluded_norms.add(cnorm)
+                    ctmpl = spam_text_template(cnorm)
+                    if ctmpl:
+                        excluded_templates.add(ctmpl)
 
         confirmed = self.store.list_confirmed_spam_messages(limit=2000)
         exact_norms: set[str] = set()
         templates: set[str] = set()
         sticker_doc_ids: set[str] = set()
+        contact_user_ids: set[str] = set()
+        contact_phones: set[str] = set()
         few_shot_samples: list[str] = []
         seen_few_shot: set[str] = set()
 
@@ -1212,6 +1308,12 @@ class GroupModerationModule:
             s_doc_id = str(meta.get("sticker_document_id") or "").strip()
             if s_doc_id:
                 sticker_doc_ids.add(s_doc_id)
+            c_uid = _normalize_contact_user_id(meta.get("contact_user_id"))
+            if c_uid and c_uid not in excluded_contact_user_ids:
+                contact_user_ids.add(c_uid)
+            c_phone = _normalize_contact_phone(meta.get("contact_phone"))
+            if c_phone and c_phone not in excluded_contact_phones:
+                contact_phones.add(c_phone)
             for text in _extract_training_texts_from_row(row):
                 norm = normalize_spam_text(text)
                 if norm and norm not in excluded_norms:
@@ -1236,14 +1338,28 @@ class GroupModerationModule:
             "exact_norms": exact_norms,
             "templates": templates,
             "sticker_doc_ids": sticker_doc_ids,
+            "contact_user_ids": contact_user_ids,
+            "contact_phones": contact_phones,
+            "excluded_contact_user_ids": excluded_contact_user_ids,
+            "excluded_contact_phones": excluded_contact_phones,
             "few_shot_samples": few_shot_samples[:50],
             "false_positive_samples": fp_texts[:10],
         }
         return self._fingerprint_cache
 
-    def _record_and_count_burst(self, chat_id: str, burst_key: str, target_id: str, now_ts: float) -> int:
+    def _record_and_count_burst(
+        self,
+        chat_id: str,
+        burst_key: str,
+        target_id: str,
+        now_ts: float,
+        *,
+        structured: bool = False,
+    ) -> int:
         window = max(0, int(self.config.duplicate_burst_window_seconds))
-        if window <= 0 or not burst_key or len(burst_key) < 5 or _count_letters_or_cjk(burst_key) < 4:
+        if window <= 0 or not burst_key:
+            return 1
+        if not structured and (len(burst_key) < 5 or _count_letters_or_cjk(burst_key) < 4):
             return 1
         key = (chat_id, burst_key)
         dq = self._burst_windows.get(key)
@@ -1632,6 +1748,7 @@ class GroupModerationModule:
         links: list[str],
         raw_meta: dict[str, Any],
         burst_accounts: int = 1,
+        contact_burst_accounts: int = 1,
     ) -> dict[str, Any]:
         """三层纯本地综合评估（指纹快筛 + 反混淆特征规则 + 本地自学习模型），返回完整明细。"""
         norm = normalize_spam_text(text)
@@ -1657,7 +1774,7 @@ class GroupModerationModule:
                 "reason": rule_res["reasons"][0],
                 "reasons": list(rule_res["reasons"]),
                 "normalized_text": norm,
-                "burst_accounts": burst_accounts,
+                "burst_accounts": max(burst_accounts, contact_burst_accounts),
                 "fingerprint_hit": False,
                 "rule_score": 0.0,
                 "ml_prob": 0.0,
@@ -1665,7 +1782,7 @@ class GroupModerationModule:
                 "ml_matched_features": [],
             }
 
-        # 第一层：已封禁广告文案/模板指纹与贴纸快筛（高确定性直封）
+        # 第一层：已封禁广告文案/模板指纹、广告贴纸与广告名片快筛（高确定性直封）
         if self.config.enable_fingerprint_fast_match:
             sticker_doc_id = str(raw_meta.get("sticker_document_id") or "").strip()
             if sticker_doc_id and sticker_doc_id in cache["sticker_doc_ids"]:
@@ -1678,9 +1795,45 @@ class GroupModerationModule:
                     "reason": "命中已封禁广告贴纸特征",
                     "reasons": ["命中已封禁广告贴纸特征"],
                     "normalized_text": norm,
-                    "burst_accounts": burst_accounts,
+                    "burst_accounts": max(burst_accounts, contact_burst_accounts),
                     "fingerprint_hit": True,
                     "rule_score": 0.0,
+                    "ml_prob": 0.0,
+                    "ml_contribution": 0.0,
+                    "ml_matched_features": [],
+                }
+            c_uid = _normalize_contact_user_id(raw_meta.get("contact_user_id"))
+            if c_uid and c_uid in cache["contact_user_ids"]:
+                return {
+                    "is_spam": True,
+                    "score": 0.99,
+                    "high_confidence": True,
+                    "detector": "contact_fingerprint",
+                    "category": "广告名片",
+                    "reason": "命中已封禁广告名片账号特征",
+                    "reasons": ["命中已封禁广告名片账号特征"],
+                    "normalized_text": norm,
+                    "burst_accounts": max(burst_accounts, contact_burst_accounts),
+                    "fingerprint_hit": True,
+                    "rule_score": rule_res["score"] if self.config.enable_local_rules else 0.0,
+                    "ml_prob": 0.0,
+                    "ml_contribution": 0.0,
+                    "ml_matched_features": [],
+                }
+            c_phone = _normalize_contact_phone(raw_meta.get("contact_phone"))
+            if c_phone and c_phone in cache["contact_phones"]:
+                return {
+                    "is_spam": True,
+                    "score": 0.99,
+                    "high_confidence": True,
+                    "detector": "contact_fingerprint",
+                    "category": "广告名片",
+                    "reason": "命中已封禁广告名片手机号特征",
+                    "reasons": ["命中已封禁广告名片手机号特征"],
+                    "normalized_text": norm,
+                    "burst_accounts": max(burst_accounts, contact_burst_accounts),
+                    "fingerprint_hit": True,
+                    "rule_score": rule_res["score"] if self.config.enable_local_rules else 0.0,
                     "ml_prob": 0.0,
                     "ml_contribution": 0.0,
                     "ml_matched_features": [],
@@ -1688,6 +1841,11 @@ class GroupModerationModule:
             fp_candidates: list[tuple[str, str]] = []
             if norm:
                 fp_candidates.append((norm, tmpl))
+            contact_raw = _compose_contact_text(raw_meta)
+            if contact_raw:
+                c_norm = normalize_spam_text(contact_raw)
+                if c_norm and all(c_norm != existing[0] for existing in fp_candidates):
+                    fp_candidates.append((c_norm, spam_text_template(c_norm)))
             if raw_meta.get("external_reply"):
                 for ext_raw in (
                     str(raw_meta.get("external_reply_text") or "").strip(),
@@ -1708,7 +1866,7 @@ class GroupModerationModule:
                         "reason": "命中已封禁广告文案指纹",
                         "reasons": ["命中已封禁广告文案指纹"],
                         "normalized_text": cand_norm,
-                        "burst_accounts": burst_accounts,
+                        "burst_accounts": max(burst_accounts, contact_burst_accounts),
                         "fingerprint_hit": True,
                         "rule_score": rule_res["score"] if self.config.enable_local_rules else 0.0,
                         "ml_prob": 0.0,
@@ -1726,7 +1884,7 @@ class GroupModerationModule:
                         "reason": "命中已封禁广告数字变体模板",
                         "reasons": ["命中已封禁广告数字变体模板"],
                         "normalized_text": cand_norm,
-                        "burst_accounts": burst_accounts,
+                        "burst_accounts": max(burst_accounts, contact_burst_accounts),
                         "fingerprint_hit": True,
                         "rule_score": rule_res["score"] if self.config.enable_local_rules else 0.0,
                         "ml_prob": 0.0,
@@ -1762,15 +1920,28 @@ class GroupModerationModule:
             if ml_contribution > 0:
                 reasons.append(f"本地模型风险分 {round(ml_prob * 100)}%")
 
-        # 多号同文案群控复读加权（需同时存在一定可疑特征，或 >=3 个不同新号短时间复读长文本，防止误伤普通复读）
+        # 多号同文案/同名片群控复读加权
         burst_boost = 0.0
-        if burst_accounts >= 2:
+        if contact_burst_accounts >= 2:
+            burst_boost = 0.88
+            reasons.append(f"多号同发相同联系人名片({contact_burst_accounts}个账号)")
+            category = "广告名片"
+        elif burst_accounts >= 2:
             if rule_score >= 0.30 or ml_prob >= 0.65:
                 burst_boost = 0.45
                 reasons.append(f"多号同文案复读({burst_accounts}个账号)")
             elif burst_accounts >= 3 and len(norm) >= 6 and _count_letters_or_cjk(norm) >= 4:
                 burst_boost = 0.58
                 reasons.append(f"多号密集同文案刷屏({burst_accounts}个账号)")
+
+        # 联系人名片广告载体加权：仅当已命中实质广告规则或本地模型高风险时加分，普通无广告词名片保守放行
+        contact_boost = 0.0
+        has_contact_meta = bool(raw_meta.get("contact_phone") or raw_meta.get("contact_name"))
+        if has_contact_meta and (rule_score >= 0.45 or ml_prob >= 0.70 or ml_contribution >= 0.20):
+            contact_boost = 0.25
+            reasons.append("联系人名片夹带广告引流")
+            if category == "广告推广":
+                category = "广告名片"
 
         # 跨群外部引用轻度加权：仅当已命中实质广告规则或本地模型风险时加分，避免误杀正常跨群引用
         external_reply_boost = 0.0
@@ -1780,14 +1951,18 @@ class GroupModerationModule:
             if category == "广告推广":
                 category = "外部引用广告"
 
-        total_score = round(min(1.0, rule_score + ml_contribution + burst_boost + external_reply_boost), 4)
+        total_score = round(
+            min(1.0, rule_score + ml_contribution + burst_boost + contact_boost + external_reply_boost),
+            4,
+        )
         warn_th = float(self.config.warn_score_threshold)
         direct_th = float(self.config.direct_ban_score_threshold)
         is_spam = total_score >= warn_th
+        effective_burst = max(burst_accounts, contact_burst_accounts)
         high_conf = is_spam and (
             blacklisted
             or total_score >= direct_th
-            or (burst_boost > 0 and burst_accounts >= 2)
+            or (burst_boost > 0 and effective_burst >= 2)
         )
 
         if blacklisted:
@@ -1810,7 +1985,7 @@ class GroupModerationModule:
             "reason": "；".join(reasons[:4]) if reasons else "未命中广告特征",
             "reasons": reasons,
             "normalized_text": norm,
-            "burst_accounts": burst_accounts,
+            "burst_accounts": effective_burst,
             "fingerprint_hit": False,
             "rule_score": round(rule_score, 4),
             "ml_prob": round(ml_prob, 4),
@@ -2149,6 +2324,8 @@ class GroupModerationModule:
         eval_text = _compose_moderation_eval_text(text, raw_meta)
         ext_text = _compose_external_reply_text(raw_meta)
         norm = normalize_spam_text(eval_text)
+        now_ts = time.time()
+        target_id_str = str(target_info.get("target_id") or "")
         burst_source = ext_text if (raw_meta.get("external_reply") and ext_text) else eval_text
         burst_norm = normalize_spam_text(burst_source)
         burst_tmpl = spam_text_template(burst_norm)
@@ -2156,9 +2333,35 @@ class GroupModerationModule:
         burst_accounts = self._record_and_count_burst(
             chat_id_str,
             burst_key,
-            str(target_info.get("target_id") or ""),
-            time.time(),
+            target_id_str,
+            now_ts,
         )
+        cache = self._load_fingerprint_cache()
+        contact_burst_accounts = 1
+        c_uid = _normalize_contact_user_id(raw_meta.get("contact_user_id"))
+        if c_uid and c_uid not in cache["excluded_contact_user_ids"]:
+            contact_burst_accounts = max(
+                contact_burst_accounts,
+                self._record_and_count_burst(
+                    chat_id_str,
+                    f"contact_uid:{c_uid}",
+                    target_id_str,
+                    now_ts,
+                    structured=True,
+                ),
+            )
+        c_phone = _normalize_contact_phone(raw_meta.get("contact_phone"))
+        if c_phone and c_phone not in cache["excluded_contact_phones"]:
+            contact_burst_accounts = max(
+                contact_burst_accounts,
+                self._record_and_count_burst(
+                    chat_id_str,
+                    f"contact_phone:{c_phone}",
+                    target_id_str,
+                    now_ts,
+                    structured=True,
+                ),
+            )
         has_contact_info = bool(raw_meta.get("contact_phone") or raw_meta.get("contact_name"))
         has_sticker_id = bool(raw_meta.get("sticker_document_id"))
         has_external_signal = bool(raw_meta.get("external_reply") and (ext_text or links or has_contact_info or has_sticker_id))
@@ -2173,6 +2376,7 @@ class GroupModerationModule:
             links=links,
             raw_meta=raw_meta,
             burst_accounts=burst_accounts,
+            contact_burst_accounts=contact_burst_accounts,
         )
         if not evaluated["is_spam"]:
             return None
@@ -2184,7 +2388,7 @@ class GroupModerationModule:
             "category": str(evaluated["category"]),
             "reason": str(evaluated["reason"]),
             "normalized_text": str(evaluated["normalized_text"]),
-            "burst_accounts": burst_accounts,
+            "burst_accounts": int(evaluated.get("burst_accounts") or max(burst_accounts, contact_burst_accounts)),
         }
 
     async def _send_group_notice(self, client: Any, chat_peer: Any, html_text: str) -> None:
@@ -3055,6 +3259,17 @@ class GroupModerationModule:
                             existing_meta[k] = v
                     if rec.get("extracted_links") and not existing.get("extracted_links"):
                         existing["extracted_links"] = list(rec["extracted_links"])
+                for k in (
+                    "contact_phone",
+                    "contact_name",
+                    "contact_user_id",
+                    "sticker_document_id",
+                    "sticker_emoji",
+                    "sticker_set_id",
+                    "sticker_set_short_name",
+                ):
+                    if k in rec_meta and k not in existing_meta:
+                        existing_meta[k] = rec_meta[k]
 
         if replied is not None:
             replied_ext = (

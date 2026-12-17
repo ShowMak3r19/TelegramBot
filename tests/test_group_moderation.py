@@ -2007,3 +2007,358 @@ def test_external_reply_fallback_fetch_channel_name_and_webpage_description(tmp_
         assert res3.status == "handled"
     finally:
         mod.store.close()
+
+
+def test_contact_ad_direct_and_forwarded_ban_while_normal_contact_passes(tmp_path: Path) -> None:
+    # 先核验本地规则对违禁/偷拍高薪词与正常讨论的区分，避免误伤普通聊天
+    assert evaluate_local_rules("装一台摄像头赚8千")["score"] >= 0.70
+    assert evaluate_local_rules("假钞源头工厂")["score"] >= 0.70
+    assert evaluate_local_rules("我家门口刚装了一台摄像头，清晰度不错")["score"] < 0.55
+    assert evaluate_local_rules("收到假钞怎么报警处理")["score"] < 0.55
+    assert evaluate_local_rules("今年买基金赚了8千，开心")["score"] < 0.55
+
+    chat_id = -1009876543230
+    chat = SimpleNamespace(id=9876543230, title="交流群", username="chat_demo", megagroup=True)
+    mod = _make_module(tmp_path, allowed_groups=[str(chat_id)], auto_moderation_mode="enforce")
+    try:
+        client = FakeTelegramClient()
+
+        # 1) 直接发送偷拍装摄像头高薪广告名片 -> 一次高置信直接封禁并生成名片摘要
+        s1 = SimpleNamespace(id=910001, first_name="Demo User A", username="")
+        m1 = FakeMessage(
+            msg_id=600001,
+            chat_id=chat_id,
+            text="",
+            sender_id=s1.id,
+            sender=s1,
+            chat=chat,
+            contact=SimpleNamespace(
+                phone_number="+999 00 111 22 33",
+                first_name="装一台摄像头赚8千",
+                last_name="",
+                user_id=7000001,
+            ),
+        )
+        r1 = asyncio.run(mod.handle_message(FakeEvent(m1, client, chat=chat)))
+        assert r1.status == "handled"
+        act1 = mod.store.latest_action()
+        assert act1 is not None and act1["action"] == "auto_ban"
+        assert act1["confidence"] >= 0.85
+        assert "[名片] 装一台摄像头赚8千 (+999 00 111 22 33)" in act1["trigger_text"]
+        assert any(op == "edit_permissions" and payload["user"] == s1.id for op, payload in client.ops)
+
+        # 2) 转发的假钞源头广告名片（带 fwd_from）-> 一次高置信直接封禁
+        s2 = SimpleNamespace(id=910002, first_name="Demo User B", username="")
+        m2 = FakeMessage(
+            msg_id=600002,
+            chat_id=chat_id,
+            text="",
+            sender_id=s2.id,
+            sender=s2,
+            chat=chat,
+            fwd_from=SimpleNamespace(from_name="源头渠道", from_id=None),
+            contact=SimpleNamespace(
+                phone_number="+999002223344",
+                first_name="假钞源头工厂",
+                last_name="",
+                user_id=7000002,
+            ),
+        )
+        r2 = asyncio.run(mod.handle_message(FakeEvent(m2, client, chat=chat)))
+        assert r2.status == "handled"
+        act2 = mod.store.latest_action()
+        assert act2 is not None and act2["action"] == "auto_ban"
+        assert "[名片] 假钞源头工厂 (+999002223344)" in act2["trigger_text"]
+
+        # 3) 仅含引流引导词的广告名片（点我头像联系）-> 一次高置信直接封禁
+        s3 = SimpleNamespace(id=910003, first_name="Demo User C", username="")
+        m3 = FakeMessage(
+            msg_id=600003,
+            chat_id=chat_id,
+            text="",
+            sender_id=s3.id,
+            sender=s3,
+            chat=chat,
+            contact=SimpleNamespace(
+                phone_number="+999003334455",
+                first_name="客服小美（点我头像联系）",
+                last_name="",
+                user_id=7000003,
+            ),
+        )
+        r3 = asyncio.run(mod.handle_message(FakeEvent(m3, client, chat=chat)))
+        assert r3.status == "handled"
+        act3 = mod.store.latest_action()
+        assert act3 is not None and act3["action"] == "auto_ban"
+
+        # 4) 普通无广告词陌生名片（单次、非已封指纹）-> 保守策略安全放行
+        normal = SimpleNamespace(id=910004, first_name="新人甲", username="")
+        m4 = FakeMessage(
+            msg_id=600004,
+            chat_id=chat_id,
+            text="",
+            sender_id=normal.id,
+            sender=normal,
+            chat=chat,
+            contact=SimpleNamespace(
+                phone_number="+8613800001111",
+                first_name="张三",
+                last_name="",
+                user_id=7000004,
+            ),
+        )
+        r4 = asyncio.run(mod.handle_message(FakeEvent(m4, client, chat=chat)))
+        assert r4.status == "ignored"
+        assert not any(op == "edit_permissions" and payload["user"] == normal.id for op, payload in client.ops)
+    finally:
+        mod.store.close()
+
+
+def test_contact_fingerprint_phone_uid_template_and_false_positive_exclusion(tmp_path: Path) -> None:
+    chat_id = -1009876543231
+    chat = SimpleNamespace(id=9876543231, title="交流群", username="chat_demo", megagroup=True)
+    mod = _make_module(tmp_path, allowed_groups=[str(chat_id)], auto_moderation_mode="enforce")
+    try:
+        client = FakeTelegramClient()
+
+        # 1) 管理员手动 /kick 封禁一张隐晦广告名片（未命中内置关键词）
+        s1 = SimpleNamespace(id=920001, first_name="隐晦号1", username="")
+        ad_contact_msg = FakeMessage(
+            msg_id=610001,
+            chat_id=chat_id,
+            text="",
+            sender_id=s1.id,
+            sender=s1,
+            chat=chat,
+            contact=SimpleNamespace(
+                phone_number="+999 11 222 33 44",
+                first_name="专车接送6000元",
+                last_name="",
+                user_id=7100001,
+            ),
+        )
+        cmd = FakeMessage(
+            msg_id=610002,
+            chat_id=chat_id,
+            text="/kick",
+            out=True,
+            sender_id=10001,
+            reply_message=ad_contact_msg,
+            chat=chat,
+        )
+        rk = asyncio.run(mod.handle_message(FakeEvent(cmd, client, chat=chat)))
+        assert rk.status == "handled"
+        kick_act = mod.store.latest_action()
+        assert kick_act is not None and "[名片] 专车接送6000元" in kick_act["trigger_text"]
+
+        # 2) 新号换名片名字但发同一手机号（不同空格/加号格式）-> 命中 contact_fingerprint 秒封
+        s2 = SimpleNamespace(id=920002, first_name="马甲号2", username="")
+        m2 = FakeMessage(
+            msg_id=610003,
+            chat_id=chat_id,
+            text="",
+            sender_id=s2.id,
+            sender=s2,
+            chat=chat,
+            contact=SimpleNamespace(
+                phone_number="999112223344",
+                first_name="李四",
+                last_name="",
+                user_id=0,
+            ),
+        )
+        r2 = asyncio.run(mod.handle_message(FakeEvent(m2, client, chat=chat)))
+        assert r2.status == "handled"
+        act2 = mod.store.latest_action()
+        assert act2 is not None and act2["action"] == "auto_ban"
+        assert act2["detector"] == "contact_fingerprint"
+
+        # 3) 新号换手机号与名字但发同一 contact_user_id -> 命中 contact_fingerprint 秒封
+        s3 = SimpleNamespace(id=920003, first_name="马甲号3", username="")
+        m3 = FakeMessage(
+            msg_id=610004,
+            chat_id=chat_id,
+            text="",
+            sender_id=s3.id,
+            sender=s3,
+            chat=chat,
+            contact=SimpleNamespace(
+                phone_number="+999887776655",
+                first_name="王五",
+                last_name="",
+                user_id=7100001,
+            ),
+        )
+        r3 = asyncio.run(mod.handle_message(FakeEvent(m3, client, chat=chat)))
+        assert r3.status == "handled"
+        act3 = mod.store.latest_action()
+        assert act3 is not None and act3["action"] == "auto_ban"
+        assert act3["detector"] == "contact_fingerprint"
+
+        # 4) 新号换手机号与新 user_id 但发同款数字变体名片文案 -> 命中文案模板指纹秒封
+        s4 = SimpleNamespace(id=920004, first_name="马甲号4", username="")
+        m4 = FakeMessage(
+            msg_id=610005,
+            chat_id=chat_id,
+            text="",
+            sender_id=s4.id,
+            sender=s4,
+            chat=chat,
+            contact=SimpleNamespace(
+                phone_number="+999776665544",
+                first_name="专车接送8500元",
+                last_name="",
+                user_id=7100099,
+            ),
+        )
+        r4 = asyncio.run(mod.handle_message(FakeEvent(m4, client, chat=chat)))
+        assert r4.status == "handled"
+        act4 = mod.store.latest_action()
+        assert act4 is not None and act4["action"] == "auto_ban"
+        assert act4["detector"] == "fingerprint"
+
+        # 5) 确认 user_id=0 绝不会污染 contact_user_ids，普通无 TG 账号名片不被误封
+        cache = mod._load_fingerprint_cache()
+        assert "0" not in cache["contact_user_ids"]
+        normal_no_uid = SimpleNamespace(id=920005, first_name="正常人", username="")
+        m5 = FakeMessage(
+            msg_id=610006,
+            chat_id=chat_id,
+            text="",
+            sender_id=normal_no_uid.id,
+            sender=normal_no_uid,
+            chat=chat,
+            contact=SimpleNamespace(
+                phone_number="+8613900002222",
+                first_name="物业前台",
+                last_name="",
+                user_id=0,
+            ),
+        )
+        r5 = asyncio.run(mod.handle_message(FakeEvent(m5, client, chat=chat)))
+        assert r5.status == "ignored"
+
+        # 6) 管理员将 act2 标记为误判后，对应手机号从指纹库排除，后续不再误封
+        fp_res = mod.mark_action_false_positive(act2["id"], reason="测试名片误判排除")
+        assert fp_res["ok"] is True
+        s6 = SimpleNamespace(id=920006, first_name="测试员6", username="")
+        m6 = FakeMessage(
+            msg_id=610007,
+            chat_id=chat_id,
+            text="",
+            sender_id=s6.id,
+            sender=s6,
+            chat=chat,
+            contact=SimpleNamespace(
+                phone_number="+999112223344",
+                first_name="普通联系人",
+                last_name="",
+                user_id=0,
+            ),
+        )
+        r6 = asyncio.run(mod.handle_message(FakeEvent(m6, client, chat=chat)))
+        assert r6.status == "ignored"
+    finally:
+        mod.store.close()
+
+
+def test_contact_multi_account_burst_bans_even_without_ad_keywords(tmp_path: Path) -> None:
+    chat_id = -1009876543232
+    chat = SimpleNamespace(id=9876543232, title="交流群", username="chat_demo", megagroup=True)
+    mod = _make_module(tmp_path, allowed_groups=[str(chat_id)], auto_moderation_mode="enforce")
+    try:
+        client = FakeTelegramClient()
+
+        # 第 1 个新号发普通名字陌生名片 -> 保守放行
+        s1 = SimpleNamespace(id=930001, first_name="号1", username="")
+        m1 = FakeMessage(
+            msg_id=620001,
+            chat_id=chat_id,
+            text="",
+            sender_id=s1.id,
+            sender=s1,
+            chat=chat,
+            contact=SimpleNamespace(
+                phone_number="+999555666777",
+                first_name="小王",
+                last_name="",
+                user_id=7200001,
+            ),
+        )
+        r1 = asyncio.run(mod.handle_message(FakeEvent(m1, client, chat=chat)))
+        assert r1.status == "ignored"
+
+        # 短时间第 2 个不同新号换名发同一手机号名片 -> 触发多号群控复读直接封禁
+        s2 = SimpleNamespace(id=930002, first_name="号2", username="")
+        m2 = FakeMessage(
+            msg_id=620002,
+            chat_id=chat_id,
+            text="",
+            sender_id=s2.id,
+            sender=s2,
+            chat=chat,
+            contact=SimpleNamespace(
+                phone_number="+999 55 566 67 77",
+                first_name="小李",
+                last_name="",
+                user_id=0,
+            ),
+        )
+        r2 = asyncio.run(mod.handle_message(FakeEvent(m2, client, chat=chat)))
+        assert r2.status == "handled"
+        act2 = mod.store.latest_action()
+        assert act2 is not None and act2["action"] == "auto_ban"
+        assert act2["detector"] == "local_burst"
+        assert "多号同发相同联系人名片" in act2["reason"]
+    finally:
+        mod.store.close()
+
+
+def test_external_reply_with_contact_media_bans_and_preserves_cover_text_hygiene(tmp_path: Path) -> None:
+    chat_id = -1009876543233
+    chat = SimpleNamespace(id=9876543233, title="交流群", username="chat_demo", megagroup=True)
+    mod = _make_module(tmp_path, allowed_groups=[str(chat_id)], auto_moderation_mode="enforce")
+    try:
+        client = FakeTelegramClient()
+        s1 = SimpleNamespace(id=940001, first_name="外引名片号", username="")
+        ext_contact_media = SimpleNamespace(
+            phone_number="+999444333222",
+            first_name="假钞源头工厂",
+            last_name="",
+            user_id=7300001,
+        )
+        m1 = FakeMessage(
+            msg_id=630001,
+            chat_id=chat_id,
+            text="牛啊",
+            sender_id=s1.id,
+            sender=s1,
+            chat=chat,
+            reply_to=SimpleNamespace(
+                reply_to_msg_id=88001,
+                reply_to_peer_id=SimpleNamespace(channel_id=666777),
+                reply_from=SimpleNamespace(from_name="某外部群", from_id=None, post_author=""),
+                reply_media=ext_contact_media,
+                quote=False,
+                quote_text="",
+                quote_entities=[],
+            ),
+        )
+        r1 = asyncio.run(mod.handle_message(FakeEvent(m1, client, chat=chat)))
+        assert r1.status == "handled"
+        act1 = mod.store.latest_action()
+        assert act1 is not None and act1["action"] == "auto_ban"
+        assert "[名片] 假钞源头工厂" in act1["trigger_text"]
+
+        # 确认掩护词“牛啊”不会进入指纹库，而名片文案、手机号与联系人 ID 已入库
+        cache = mod._load_fingerprint_cache()
+        assert normalize_spam_text("牛啊") not in cache["exact_norms"]
+        assert normalize_spam_text("假钞源头工厂") in cache["exact_norms"]
+        assert "999444333222" in cache["contact_phones"]
+        assert "7300001" in cache["contact_user_ids"]
+
+        # 验证审计搜索可按名片内容检索命中
+        search_res = mod.query_actions(query="假钞源头")
+        assert search_res["filtered_total"] >= 1
+    finally:
+        mod.store.close()

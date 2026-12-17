@@ -136,10 +136,11 @@ _MONEY_TAIL_RE = re.compile(
 )
 _EARN_HEAD_RE = re.compile(
     r"(?:日入\d|日赚\d|日结|日争\d|每日挣\d|一天\d{3,}|一天\d+千|一天\d+k|一天\d+w|一天一万|一天[三五六七八九]千|"
-    r"一小时[一二三四五六七八九]千|一单1结|一单结|来捡钱|能赚|想赚钱|想发财)"
+    r"一小时[一二三四五六七八九]千|(?:每|一)[台个单次套部](?:稳|可|能|必)?(?:赚|挣|入|拿)\d*(?:千|万|k|w|\d{3,})|"
+    r"一单1结|一单结|来捡钱|能赚|想赚钱|想发财)"
 )
 _EARN_TAIL_RE = re.compile(
-    r"(?:新人|新手|靠谱|上手|居家|闲鱼|拍|来|私聊|干|兼职|熬夜|单|稳|易学|轻松|有码|微信|收款|煮叶|主页|竹页|点券|合作)"
+    r"(?:新人|新手|靠谱|上手|居家|闲鱼|拍|来|私聊|干|兼职|熬夜|单|稳|易学|轻松|有码|微信|收款|煮叶|主页|竹页|点券|合作|联系|头像|源头|直出|工厂)"
 )
 
 _ADULT_STRONG_RE = re.compile(
@@ -156,11 +157,19 @@ _GAMBLE_PROMO_HEAD_RE = re.compile(r"(?:红单|菠菜|盘口|引流|投流|各�
 _GAMBLE_PROMO_TAIL_RE = re.compile(
     r"(?:进群|领红包|渠道|合作|测试|大群|开卡|公众号|出售|收购|靠谱|私聊|交流群|点我头像|全覆盖|投放|tme)"
 )
+# 高确定性违禁黑产（假钞售卖/偷拍装摄像头高薪灰产/社工查档定位等，避免误伤普通新闻讨论）
+_ILLICIT_STRONG_RE = re.compile(
+    r"(?:一比一假钞|假钞出售|假钞直出|假钞源头|假钞工厂|源头.{0,4}假钞|品质.{0,4}假钞|高仿假钞|高仿币|"
+    r"出假钞|卖假钞|买假钞|假币出售|假币直出|假币源头|免税烟|盗u|假u|黑u|trx转u|"
+    r"(?:装|安|安装).{0,6}(?:摄像头|针孔|偷拍).{0,6}(?:赚|挣|给|奖|日入|日赚|千|万|k|w|\d{3,})|"
+    r"(?:摄像头|针孔).{0,4}(?:一[台个次]|日|每).{0,4}(?:赚|挣|千|万|k|w|\d{3,})|"
+    r"查开房|查户籍|查定位|查轨迹|定位找人|手机定位|监听定位|三网定位|代查信息|社工库)"
+)
 _EXACT_SHORT_SPAM = frozenset({"各种账号", "微信号出售", "收微信号", "出微信号", "一单1结", "单1结"})
 
 _SENDER_NAME_SPAM_RE = re.compile(
-    r"(?:点头像|点我头像|看简介|看我简介|看签名|看我签名|看主页|看我主页|看煮叶|看竹页|"
-    r"卡号商|一手号商|包养|萝莉.*御姐|约炮|红单|稳台|跑分|代收|洗米|洗钱|广告代发)"
+    r"(?:点头像|点我头像|头像联系|主页联系|简介联系|签名联系|看简介|看我简介|看签名|看我签名|看主页|看我主页|看煮叶|看竹页|"
+    r"卡号商|一手号商|假钞|假币|盗u|假u|黑u|trx转u|包养|萝莉.*御姐|约炮|红单|稳台|跑分|代收|洗米|洗钱|广告代发)"
 )
 
 # ===== 新成员入群昵称/用户名高确定性广告规则（宁漏勿错，绝不对普通或随机英文名下手） =====
@@ -408,7 +417,7 @@ def evaluate_local_rules(
         reasons.append("色情引流组合")
         category = category or "色情引流"
 
-    # 5) 赌博 / 推广 / 黑产卖号
+    # 5) 赌博 / 推广 / 黑产卖号 / 违禁黑产
     if _GAMBLE_PROMO_STRONG_RE.search(norm):
         score += 0.68
         reasons.append("赌博/引流/黑产强特征")
@@ -422,10 +431,20 @@ def evaluate_local_rules(
         reasons.append("黑产短广告")
         category = category or "灰产卖号"
 
-    # 6) 昵称/外部引用来源/名片广告信号
+    if _ILLICIT_STRONG_RE.search(norm):
+        score += 0.72
+        reasons.append("违禁黑产/假钞/灰产强特征")
+        category = category or "违禁黑产"
+
+    # 6) 昵称/转发来源/外部引用来源/名片广告信号（普通无广告词名片不强行加分，避免误杀）
     if name_norm and _SENDER_NAME_SPAM_RE.search(name_norm):
         score += 0.45
         reasons.append("发送者昵称含广告引导")
+        category = category or "广告引流"
+    fwd_from_norm = normalize_spam_text(str(meta.get("forward_from_name") or ""))
+    if fwd_from_norm and _SENDER_NAME_SPAM_RE.search(fwd_from_norm):
+        score += 0.45
+        reasons.append("转发来源名称含广告引导")
         category = category or "广告引流"
     ext_from_norm = normalize_spam_text(str(meta.get("external_reply_from") or ""))
     if ext_from_norm and _SENDER_NAME_SPAM_RE.search(ext_from_norm):
@@ -433,14 +452,26 @@ def evaluate_local_rules(
         reasons.append("外部引用来源名称含广告引导")
         category = category or "外部引用广告"
     if meta.get("contact_phone") or meta.get("contact_name"):
-        contact_norm = normalize_spam_text(f"{meta.get('contact_name', '')} {meta.get('contact_phone', '')}")
-        if _SENDER_NAME_SPAM_RE.search(contact_norm) or _MONEY_STRONG_RE.search(contact_norm) or _ADULT_STRONG_RE.search(contact_norm):
-            score += 0.65
+        contact_raw_name = str(meta.get("contact_name") or "").strip()
+        contact_norm = normalize_spam_text(contact_raw_name)
+        contact_has_ad = bool(
+            contact_norm
+            and (
+                _SENDER_NAME_SPAM_RE.search(contact_norm)
+                or _JOIN_NAME_HARD_AD_RE.search(contact_norm)
+                or _MONEY_STRONG_RE.search(contact_norm)
+                or _ADULT_STRONG_RE.search(contact_norm)
+                or _GAMBLE_PROMO_STRONG_RE.search(contact_norm)
+                or _ILLICIT_STRONG_RE.search(contact_norm)
+            )
+        ) or bool(
+            contact_raw_name
+            and (_JOIN_NAME_URL_RE.search(contact_raw_name) or _JOIN_NAME_MENTION_RE.search(contact_raw_name))
+        )
+        if contact_has_ad:
+            if score < 0.65:
+                score = 0.65
             reasons.append("名片含违规广告特征")
-            category = category or "广告名片"
-        else:
-            score += 0.30
-            reasons.append("新账号发送联系人名片")
             category = category or "广告名片"
 
     # 7) 结构抗混淆放大器（正常聊天极少出现，与业务词叠加即可直推高置信度）
