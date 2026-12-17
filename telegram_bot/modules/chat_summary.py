@@ -86,6 +86,7 @@ class SummaryMessage:
     text: str
     reply_to_message_id: int | None = None
     is_outgoing: bool = False
+    chat_id: int | None = None
 
 
 class ChatSummaryModule:
@@ -377,10 +378,16 @@ class ChatSummaryModule:
             except Exception:
                 logger.exception("Chat summary local archive query failed; falling back to Telegram: chat_id=%s", chat_id)
 
+        numeric_current_chat = _as_int_or_none(chat_id)
         archived_messages = [
             _summary_message_from_stored(row, archived_profiles)
             for row in archived_rows
-            if not _should_skip_message(row.message_id, row.text, cmd_message_id, self.config)
+            if not _should_skip_message(
+                row.message_id,
+                row.text,
+                cmd_message_id if (numeric_current_chat is None or row.chat_id == numeric_current_chat) else None,
+                self.config,
+            )
         ]
 
         needs_live = False
@@ -418,6 +425,7 @@ class ChatSummaryModule:
             live_messages,
             limit=fetch_limit,
             from_reply=(command.scope_kind == "from_reply"),
+            primary_chat_id=numeric_current_chat,
         )
         # 回复起点模式下确保被回复消息本身包含在内（如果它有正文）
         if (
@@ -495,6 +503,7 @@ class ChatSummaryModule:
                         text=item.text,
                         reply_to_message_id=item.reply_to_message_id,
                         is_outgoing=item.is_outgoing,
+                        chat_id=item.chat_id,
                     )
                 )
             else:
@@ -1189,28 +1198,68 @@ def _merge_messages(
     *,
     limit: int,
     from_reply: bool,
+    primary_chat_id: int | None = None,
 ) -> list[SummaryMessage]:
-    merged: dict[int, SummaryMessage] = {item.message_id: item for item in archived}
-    for item in live:
-        existing = merged.get(item.message_id)
-        if existing is None:
-            merged[item.message_id] = item
-        else:
-            merged[item.message_id] = SummaryMessage(
-                message_id=item.message_id,
-                sender_id=item.sender_id if item.sender_id is not None else existing.sender_id,
-                sender_name=item.sender_name or existing.sender_name,
-                sender_username=item.sender_username or existing.sender_username,
-                sent_at=item.sent_at or existing.sent_at,
-                text=item.text or existing.text,
-                reply_to_message_id=(
-                    item.reply_to_message_id
-                    if item.reply_to_message_id is not None
-                    else existing.reply_to_message_id
-                ),
-                is_outgoing=item.is_outgoing or existing.is_outgoing,
-            )
-    ordered = sorted(merged.values(), key=lambda row: row.message_id)
+    all_chat_ids = {item.chat_id for item in archived if item.chat_id is not None}
+    all_chat_ids.update(item.chat_id for item in live if item.chat_id is not None)
+    multi_chat = len(all_chat_ids) > 1
+    if not multi_chat:
+        merged: dict[int, SummaryMessage] = {item.message_id: item for item in archived}
+        for item in live:
+            existing = merged.get(item.message_id)
+            if existing is None:
+                merged[item.message_id] = item
+            else:
+                merged[item.message_id] = SummaryMessage(
+                    message_id=item.message_id,
+                    sender_id=item.sender_id if item.sender_id is not None else existing.sender_id,
+                    sender_name=item.sender_name or existing.sender_name,
+                    sender_username=item.sender_username or existing.sender_username,
+                    sent_at=item.sent_at or existing.sent_at,
+                    text=item.text or existing.text,
+                    reply_to_message_id=(
+                        item.reply_to_message_id
+                        if item.reply_to_message_id is not None
+                        else existing.reply_to_message_id
+                    ),
+                    is_outgoing=item.is_outgoing or existing.is_outgoing,
+                    chat_id=item.chat_id if item.chat_id is not None else existing.chat_id,
+                )
+        ordered = sorted(merged.values(), key=lambda row: row.message_id)
+    else:
+        merged_multi: dict[tuple[int | None, int], SummaryMessage] = {}
+        for item in archived:
+            key = (item.chat_id if item.chat_id is not None else primary_chat_id, item.message_id)
+            merged_multi[key] = item
+        for item in live:
+            key = (item.chat_id if item.chat_id is not None else primary_chat_id, item.message_id)
+            existing = merged_multi.get(key)
+            if existing is None:
+                merged_multi[key] = item
+            else:
+                merged_multi[key] = SummaryMessage(
+                    message_id=item.message_id,
+                    sender_id=item.sender_id if item.sender_id is not None else existing.sender_id,
+                    sender_name=item.sender_name or existing.sender_name,
+                    sender_username=item.sender_username or existing.sender_username,
+                    sent_at=item.sent_at or existing.sent_at,
+                    text=item.text or existing.text,
+                    reply_to_message_id=(
+                        item.reply_to_message_id
+                        if item.reply_to_message_id is not None
+                        else existing.reply_to_message_id
+                    ),
+                    is_outgoing=item.is_outgoing or existing.is_outgoing,
+                    chat_id=item.chat_id if item.chat_id is not None else existing.chat_id,
+                )
+        ordered = sorted(
+            merged_multi.values(),
+            key=lambda row: (
+                1 if (primary_chat_id is not None and row.chat_id == primary_chat_id) else 0,
+                row.sent_at.timestamp() if row.sent_at is not None else 0.0,
+                row.message_id,
+            ),
+        )
     if len(ordered) <= limit:
         return ordered
     return ordered[:limit] if from_reply else ordered[-limit:]
@@ -1230,6 +1279,7 @@ def _summary_message_from_stored(
         text=row.text.strip(),
         reply_to_message_id=row.reply_to_message_id,
         is_outgoing=row.is_outgoing,
+        chat_id=row.chat_id,
     )
 
 
@@ -1258,7 +1308,17 @@ def _summary_message_from_live(message: Any) -> SummaryMessage | None:
         text=text,
         reply_to_message_id=int(reply_to) if reply_to is not None else None,
         is_outgoing=bool(getattr(message, "out", False)),
+        chat_id=_as_int_or_none(getattr(message, "chat_id", None)),
     )
+
+
+def _as_int_or_none(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _entity_name_parts(entity: Any) -> tuple[str, str]:

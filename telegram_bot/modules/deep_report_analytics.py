@@ -46,6 +46,7 @@ class ReportMessage:
     reply_to_message_id: int | None = None
     is_outgoing: bool = False
     link: str = ""
+    chat_id: int | None = None
 
     @property
     def speaker_label(self) -> str:

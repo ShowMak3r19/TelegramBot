@@ -157,12 +157,16 @@ class TelegramAdapter:
         proxy_config: ProxyConfig | None = None,
         deleted_callback: MessageCallback | None = None,
         chat_action_callback: MessageCallback | None = None,
+        chat_migration_callback: Callable[[str, str, str], Awaitable[None]] | None = None,
+        chat_meta_update_callback: Callable[[str, str, str], Awaitable[None]] | None = None,
     ) -> None:
         self.config = config
         self.project_root = project_root
         self.callback = callback
         self.deleted_callback = deleted_callback
         self.chat_action_callback = chat_action_callback
+        self.chat_migration_callback = chat_migration_callback
+        self.chat_meta_update_callback = chat_meta_update_callback
         self.proxy_config = proxy_config
         self.client: Any | None = None
         self._programmatic_messages = ProgrammaticMessageTracker()
@@ -190,6 +194,7 @@ class TelegramAdapter:
         self._monitored_cache_key: tuple[str, ...] | None = None
         self._monitored_id_set: frozenset[str] = frozenset()
         self._monitored_username_set: frozenset[str] = frozenset()
+        self._seen_migrations: set[tuple[str, str]] = set()
 
     def add_reconnect_listener(self, listener: Callable[[], Any]) -> None:
         """看门狗重连成功后回调（断线期间的消息不会自动补发，需要的模块自行补漏）。"""
@@ -294,6 +299,11 @@ class TelegramAdapter:
                 @client.on(events_mod.ChatAction)
                 async def _on_chat_action(event: Any) -> None:
                     await self._handle_chat_action_event(event)
+
+            if hasattr(events_mod, "Raw"):
+                @client.on(events_mod.Raw)
+                async def _on_raw_update(update: Any) -> None:
+                    await self._handle_raw_update(update)
         try:
             setattr(client, "_tgbot_handlers_attached", True)
         except Exception:
@@ -458,6 +468,14 @@ class TelegramAdapter:
         await self.deleted_callback(event)
 
     async def _handle_chat_action_event(self, event: Any) -> None:
+        new_title = str(getattr(event, "new_title", "") or "").strip()
+        if new_title and self._should_monitor(event):
+            chat_id = _normalise_chat_id(getattr(event, "chat_id", None))
+            if chat_id is not None:
+                chat = getattr(event, "chat", None)
+                username = str(getattr(chat, "username", "") or "").strip() if chat is not None else ""
+                await self._notify_chat_meta_update(chat_id, new_title, username)
+
         if self.chat_action_callback is None:
             return
         if not (bool(getattr(event, "user_joined", False)) or bool(getattr(event, "user_added", False))):
@@ -471,6 +489,69 @@ class TelegramAdapter:
             bool(getattr(event, "user_added", False)),
         )
         await self.chat_action_callback(event)
+
+    async def _handle_raw_update(self, update: Any) -> None:
+        message = getattr(update, "message", None)
+        if message is None:
+            return
+        action = getattr(message, "action", None)
+        if action is None:
+            return
+        action_name = type(action).__name__
+        if action_name == "MessageActionChatMigrateTo":
+            peer = getattr(message, "peer_id", None)
+            raw_old = getattr(peer, "chat_id", None)
+            if raw_old is None:
+                raw_old = getattr(message, "chat_id", None)
+            old_chat_id = _format_basic_group_id(raw_old)
+            new_chat_id = _format_channel_id(getattr(action, "channel_id", None))
+            if old_chat_id and new_chat_id and old_chat_id != new_chat_id:
+                await self._notify_chat_migration(old_chat_id, new_chat_id, "")
+        elif action_name == "MessageActionChannelMigrateFrom":
+            peer = getattr(message, "peer_id", None)
+            raw_new = getattr(peer, "channel_id", None)
+            if raw_new is None:
+                raw_new = getattr(message, "chat_id", None)
+            old_chat_id = _format_basic_group_id(getattr(action, "chat_id", None))
+            new_chat_id = _format_channel_id(raw_new)
+            title = str(getattr(action, "title", "") or "").strip()
+            if old_chat_id and new_chat_id and old_chat_id != new_chat_id:
+                await self._notify_chat_migration(old_chat_id, new_chat_id, title)
+
+    async def _notify_chat_migration(self, old_chat_id: str, new_chat_id: str, title: str) -> None:
+        pair = (old_chat_id, new_chat_id)
+        if pair in self._seen_migrations:
+            return
+        self._seen_migrations.add(pair)
+        logger.info("Telegram group migration detected: old_chat_id=%s new_chat_id=%s title=%s", old_chat_id, new_chat_id, title)
+        if self.chat_migration_callback is None:
+            return
+        try:
+            await self.chat_migration_callback(old_chat_id, new_chat_id, title)
+        except Exception:
+            self._seen_migrations.discard(pair)
+            logger.exception("Telegram chat migration callback failed: %s -> %s", old_chat_id, new_chat_id)
+
+    async def _notify_chat_meta_update(self, chat_id: str, title: str, username: str) -> None:
+        existing = self.config.monitored_group_meta.get(chat_id)
+        kind = str(existing.get("kind") or "group").strip() if isinstance(existing, dict) else "group"
+        prev_username = str(existing.get("username") or "").strip() if isinstance(existing, dict) else ""
+        prev_title = str(existing.get("title") or "").strip() if isinstance(existing, dict) else ""
+        resolved_username = username or prev_username
+        if prev_title == title and prev_username == resolved_username and chat_id in self.config.monitored_group_meta:
+            return
+        self.config.monitored_group_meta[chat_id] = {
+            "title": title,
+            "username": resolved_username,
+            "kind": kind,
+        }
+        logger.info("Monitored Telegram group renamed: chat_id=%s title=%s", chat_id, title)
+        if self.chat_meta_update_callback is None:
+            return
+        try:
+            await self.chat_meta_update_callback(chat_id, title, resolved_username)
+        except Exception:
+            logger.exception("Telegram chat metadata update callback failed: chat_id=%s", chat_id)
 
     async def stop(self) -> None:
         await self._cleanup_qr_flow()
@@ -745,14 +826,25 @@ class TelegramAdapter:
                 logger.warning("Failed to remove session file %s: %s", candidate, exc)
 
     async def list_groups(self) -> list[dict[str, Any]]:
+        groups, _ = await self.list_groups_with_reconcile_info()
+        return groups
+
+    async def list_groups_with_reconcile_info(self) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         if not self.client or not self.connected:
             raise RuntimeError("Telegram client is not connected")
 
         selected = {str(item).strip() for item in self.config.monitored_groups if str(item).strip()}
-        groups: list[dict[str, Any]] = []
         dialogs = await self.client.get_dialogs()
+        reconcile = self._extract_dialog_reconcile_info(dialogs)
+        migrations: dict[str, str] = reconcile["migrations"]
+        migrated_selected_targets = {migrations[old_id] for old_id in selected if old_id in migrations}
+        effective_selected = selected | migrated_selected_targets
+
+        groups: list[dict[str, Any]] = []
         for dialog in dialogs:
             entity = dialog.entity
+            if _is_migrated_or_deactivated_chat(entity):
+                continue
             is_group = bool(getattr(dialog, "is_group", False))
             is_channel = bool(getattr(dialog, "is_channel", False))
             megagroup = bool(getattr(entity, "megagroup", False))
@@ -774,11 +866,129 @@ class TelegramAdapter:
                     "kind": "channel" if broadcast else "group",
                     "megagroup": megagroup,
                     "broadcast": broadcast,
-                    "selected": bool(selected & targets),
+                    "selected": bool(effective_selected & targets),
                 }
             )
         groups.sort(key=lambda item: item["title"].lower())
-        return groups
+        return groups, reconcile
+
+    async def inspect_reconcile_info(self) -> dict[str, Any]:
+        """Fetch live dialogs and inspect basic-group migrations & latest group metadata."""
+        if not self.client or not self.connected:
+            return {"migrations": {}, "meta": {}, "username_to_id": {}}
+        dialogs = await asyncio.wait_for(self.client.get_dialogs(), timeout=25.0)
+        info = self._extract_dialog_reconcile_info(dialogs)
+        migrations: dict[str, str] = info["migrations"]
+        meta: dict[str, dict[str, str]] = info["meta"]
+
+        # 已从对话列表消失的普通群，兜底用 get_entity 核查是否已迁移为超级群
+        for raw_id in list(self.config.monitored_groups):
+            cleaned = str(raw_id or "").strip()
+            if not _is_basic_group_id(cleaned) or cleaned in migrations:
+                continue
+            if not hasattr(self.client, "get_entity"):
+                continue
+            try:
+                entity = await asyncio.wait_for(self.client.get_entity(int(cleaned)), timeout=10.0)
+            except Exception as exc:
+                logger.debug("Failed to inspect monitored basic group %s: %s", cleaned, exc)
+                continue
+            migrated_to = _entity_migrated_to_chat_id(entity)
+            if migrated_to and migrated_to != cleaned:
+                migrations[cleaned] = migrated_to
+                if migrated_to not in meta:
+                    fetched = await self.get_chat_meta(migrated_to)
+                    if fetched is not None:
+                        meta[migrated_to] = fetched
+        return info
+
+    def _extract_dialog_reconcile_info(self, dialogs: Any) -> dict[str, Any]:
+        migrations: dict[str, str] = {}
+        meta: dict[str, dict[str, str]] = {}
+        username_to_id: dict[str, str] = {}
+        for dialog in dialogs or ():
+            entity = getattr(dialog, "entity", None)
+            if entity is None:
+                continue
+            is_group = bool(getattr(dialog, "is_group", False))
+            is_channel = bool(getattr(dialog, "is_channel", False))
+            megagroup = bool(getattr(entity, "megagroup", False))
+            broadcast = bool(getattr(entity, "broadcast", False))
+            if not (is_group or megagroup or broadcast):
+                continue
+            chat_id = _dialog_peer_id(dialog, entity, is_group, is_channel, megagroup, broadcast)
+            if not chat_id:
+                continue
+            migrated_to = _entity_migrated_to_chat_id(entity)
+            if migrated_to and migrated_to != chat_id:
+                migrations[chat_id] = migrated_to
+            if _is_migrated_or_deactivated_chat(entity):
+                continue
+            username = str(getattr(entity, "username", "") or "").strip()
+            title = str(getattr(dialog, "title", "") or getattr(entity, "title", "") or chat_id).strip()
+            kind = "channel" if broadcast else "group"
+            meta[chat_id] = {"title": title, "username": username, "kind": kind}
+            if username:
+                username_to_id[username.lower()] = chat_id
+        return {
+            "migrations": migrations,
+            "meta": meta,
+            "username_to_id": username_to_id,
+        }
+
+    async def get_chat_meta(self, chat_id: str) -> dict[str, str] | None:
+        if not self.client or not self.connected or not hasattr(self.client, "get_entity"):
+            return None
+        cleaned = str(chat_id or "").strip()
+        if not cleaned:
+            return None
+        entity_arg: Any = int(cleaned) if _looks_like_int(cleaned) else cleaned
+        try:
+            entity = await asyncio.wait_for(self.client.get_entity(entity_arg), timeout=10.0)
+        except Exception:
+            return None
+        title = str(getattr(entity, "title", "") or "").strip()
+        username = str(getattr(entity, "username", "") or "").strip()
+        broadcast = bool(getattr(entity, "broadcast", False))
+        if not title and not username:
+            return None
+        return {
+            "title": title or cleaned,
+            "username": username,
+            "kind": "channel" if broadcast else "group",
+        }
+
+    async def get_migrated_from_chat_id(self, chat_id: str) -> tuple[str, int] | None:
+        """Query ChannelFull to find the basic group ID this supergroup migrated from, if any."""
+        if not self.client or not self.connected:
+            return None
+        cleaned = str(chat_id or "").strip()
+        if not cleaned.startswith("-100") or not _looks_like_int(cleaned):
+            return None
+        if not hasattr(self.client, "get_input_entity") or not callable(self.client):
+            return None
+        try:
+            from telethon.tl.functions.channels import GetFullChannelRequest
+        except ImportError:
+            return None
+        try:
+            input_entity = await asyncio.wait_for(self.client.get_input_entity(int(cleaned)), timeout=15.0)
+            full = await asyncio.wait_for(self.client(GetFullChannelRequest(input_entity)), timeout=15.0)
+        except Exception as exc:
+            logger.debug("Failed to query ChannelFull migration source: chat_id=%s err=%s", cleaned, exc)
+            return None
+        full_chat = getattr(full, "full_chat", None)
+        raw_old = getattr(full_chat, "migrated_from_chat_id", None)
+        if not raw_old:
+            return None
+        old_chat_id = _format_basic_group_id(raw_old)
+        if not old_chat_id:
+            return None
+        try:
+            max_id = max(0, int(getattr(full_chat, "migrated_from_max_id", 0) or 0))
+        except (TypeError, ValueError):
+            max_id = 0
+        return old_chat_id, max_id
 
     async def list_targets(self) -> list[dict[str, Any]]:
         if not self.client or not self.connected:
@@ -787,8 +997,12 @@ class TelegramAdapter:
         selected = {str(item).strip() for item in self.config.monitored_groups if str(item).strip()}
         targets: list[dict[str, Any]] = []
         dialogs = await self.client.get_dialogs()
+        migrations: dict[str, str] = self._extract_dialog_reconcile_info(dialogs)["migrations"]
+        effective_selected = selected | {migrations[old_id] for old_id in selected if old_id in migrations}
         for dialog in dialogs:
             entity = dialog.entity
+            if _is_migrated_or_deactivated_chat(entity):
+                continue
             is_group = bool(getattr(dialog, "is_group", False))
             is_channel = bool(getattr(dialog, "is_channel", False))
             megagroup = bool(getattr(entity, "megagroup", False))
@@ -809,7 +1023,7 @@ class TelegramAdapter:
                     "title": getattr(dialog, "title", "") or username or target_id,
                     "username": username,
                     "kind": "bot" if is_bot else "channel" if broadcast else "group",
-                    "selected": bool(selected & aliases),
+                    "selected": bool(effective_selected & aliases),
                 }
             )
         targets.sort(key=lambda item: item["title"].lower())
@@ -1044,6 +1258,54 @@ def _clean_group_meta(group_meta: dict[str, Any], selected_groups: list[str]) ->
 
 def _looks_like_int(value: str) -> bool:
     return value.startswith("-") and value[1:].isdigit() or value.isdigit()
+
+
+def _is_basic_group_id(value: str) -> bool:
+    cleaned = str(value or "").strip()
+    return cleaned.startswith("-") and not cleaned.startswith("-100") and cleaned[1:].isdigit()
+
+
+def _format_basic_group_id(raw: Any) -> str | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        numeric = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if numeric == 0:
+        return None
+    if str(numeric).startswith("-100"):
+        return None
+    return f"-{abs(numeric)}"
+
+
+def _format_channel_id(raw: Any) -> str | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if cleaned.startswith("-100") and cleaned[4:].isdigit():
+        return cleaned
+    try:
+        numeric = int(cleaned)
+    except (TypeError, ValueError):
+        return None
+    if numeric == 0:
+        return None
+    return f"-100{abs(numeric)}"
+
+
+def _entity_migrated_to_chat_id(entity: Any) -> str | None:
+    migrated_to = getattr(entity, "migrated_to", None)
+    if migrated_to is None:
+        return None
+    channel_id = getattr(migrated_to, "channel_id", None)
+    if channel_id is None:
+        return None
+    return _format_channel_id(channel_id)
+
+
+def _is_migrated_or_deactivated_chat(entity: Any) -> bool:
+    return bool(getattr(entity, "deactivated", False)) or (_entity_migrated_to_chat_id(entity) is not None)
 
 
 def _operation_target(args: tuple[Any, ...], kwargs: dict[str, Any]) -> str | None:

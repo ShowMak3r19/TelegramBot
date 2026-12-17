@@ -1006,9 +1006,19 @@ class DeepReportModule:
                 logger.exception("Deep report local archive read failed; falling back to Telegram: chat_id=%s", chat_id)
 
         archived_msgs = [
-            _report_message_from_stored(row, archived_profiles, chat_id, chat_username)
+            _report_message_from_stored(
+                row,
+                archived_profiles,
+                row.chat_id,
+                chat_username if row.chat_id == chat_id else "",
+            )
             for row in archived_rows
-            if not _should_skip_report_message(row.message_id, row.text, cmd_message_id, self.config)
+            if not _should_skip_report_message(
+                row.message_id,
+                row.text,
+                cmd_message_id if row.chat_id == chat_id else None,
+                self.config,
+            )
         ]
 
         needs_live = False
@@ -1034,7 +1044,7 @@ class DeepReportModule:
                 config=self.config,
             )
 
-        merged = _merge_report_messages(archived_msgs, live_msgs, limit=fetch_limit)
+        merged = _merge_report_messages(archived_msgs, live_msgs, limit=fetch_limit, primary_chat_id=chat_id)
         return await self._enrich_missing_sender_names(client, merged)
 
     async def _enrich_missing_sender_names(
@@ -1085,6 +1095,7 @@ class DeepReportModule:
                 reply_to_message_id=item.reply_to_message_id,
                 is_outgoing=item.is_outgoing,
                 link=item.link,
+                chat_id=item.chat_id,
             )
             for item in messages
         ]
@@ -2373,6 +2384,7 @@ def _report_message_from_stored(
         reply_to_message_id=row.reply_to_message_id,
         is_outgoing=row.is_outgoing,
         link=build_message_link(chat_id, row.message_id, chat_username),
+        chat_id=row.chat_id,
     )
 
 
@@ -2421,6 +2433,7 @@ async def _fetch_live_report_messages(
                     reply_to_message_id=int(reply_to) if reply_to is not None else None,
                     is_outgoing=bool(getattr(raw, "out", False)),
                     link=build_message_link(chat_id, int(msg_id), chat_username),
+                    chat_id=chat_id,
                 )
             )
     except Exception:
@@ -2434,29 +2447,70 @@ def _merge_report_messages(
     live: list[ReportMessage],
     *,
     limit: int,
+    primary_chat_id: int | None = None,
 ) -> list[ReportMessage]:
-    merged: dict[int, ReportMessage] = {item.message_id: item for item in archived}
-    for item in live:
-        existing = merged.get(item.message_id)
-        if existing is None:
-            merged[item.message_id] = item
-        else:
-            merged[item.message_id] = ReportMessage(
-                message_id=item.message_id,
-                sender_id=item.sender_id if item.sender_id is not None else existing.sender_id,
-                sender_name=item.sender_name or existing.sender_name,
-                sender_username=item.sender_username or existing.sender_username,
-                sent_at=item.sent_at or existing.sent_at,
-                text=item.text or existing.text,
-                reply_to_message_id=(
-                    item.reply_to_message_id
-                    if item.reply_to_message_id is not None
-                    else existing.reply_to_message_id
-                ),
-                is_outgoing=item.is_outgoing or existing.is_outgoing,
-                link=item.link or existing.link,
-            )
-    ordered = sorted(merged.values(), key=lambda row: row.message_id)
+    all_chat_ids = {item.chat_id for item in archived if item.chat_id is not None}
+    all_chat_ids.update(item.chat_id for item in live if item.chat_id is not None)
+    multi_chat = len(all_chat_ids) > 1
+    if not multi_chat:
+        merged: dict[int, ReportMessage] = {item.message_id: item for item in archived}
+        for item in live:
+            existing = merged.get(item.message_id)
+            if existing is None:
+                merged[item.message_id] = item
+            else:
+                merged[item.message_id] = ReportMessage(
+                    message_id=item.message_id,
+                    sender_id=item.sender_id if item.sender_id is not None else existing.sender_id,
+                    sender_name=item.sender_name or existing.sender_name,
+                    sender_username=item.sender_username or existing.sender_username,
+                    sent_at=item.sent_at or existing.sent_at,
+                    text=item.text or existing.text,
+                    reply_to_message_id=(
+                        item.reply_to_message_id
+                        if item.reply_to_message_id is not None
+                        else existing.reply_to_message_id
+                    ),
+                    is_outgoing=item.is_outgoing or existing.is_outgoing,
+                    link=item.link or existing.link,
+                    chat_id=item.chat_id if item.chat_id is not None else existing.chat_id,
+                )
+        ordered = sorted(merged.values(), key=lambda row: row.message_id)
+    else:
+        merged_multi: dict[tuple[int | None, int], ReportMessage] = {}
+        for item in archived:
+            key = (item.chat_id if item.chat_id is not None else primary_chat_id, item.message_id)
+            merged_multi[key] = item
+        for item in live:
+            key = (item.chat_id if item.chat_id is not None else primary_chat_id, item.message_id)
+            existing = merged_multi.get(key)
+            if existing is None:
+                merged_multi[key] = item
+            else:
+                merged_multi[key] = ReportMessage(
+                    message_id=item.message_id,
+                    sender_id=item.sender_id if item.sender_id is not None else existing.sender_id,
+                    sender_name=item.sender_name or existing.sender_name,
+                    sender_username=item.sender_username or existing.sender_username,
+                    sent_at=item.sent_at or existing.sent_at,
+                    text=item.text or existing.text,
+                    reply_to_message_id=(
+                        item.reply_to_message_id
+                        if item.reply_to_message_id is not None
+                        else existing.reply_to_message_id
+                    ),
+                    is_outgoing=item.is_outgoing or existing.is_outgoing,
+                    link=item.link or existing.link,
+                    chat_id=item.chat_id if item.chat_id is not None else existing.chat_id,
+                )
+        ordered = sorted(
+            merged_multi.values(),
+            key=lambda row: (
+                1 if (primary_chat_id is not None and row.chat_id == primary_chat_id) else 0,
+                row.sent_at.timestamp() if row.sent_at is not None else 0.0,
+                row.message_id,
+            ),
+        )
     return ordered[-limit:] if len(ordered) > limit else ordered
 
 

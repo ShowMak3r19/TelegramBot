@@ -25,6 +25,7 @@ class ChatHistoryBackfillJob:
         self.telegram = telegram
         self.store = store
         self._task: asyncio.Task[None] | None = None
+        self._rerun_requested = False
         self.current_chat_id = ""
         self.scanned_messages = 0
         self.stored_messages = 0
@@ -39,15 +40,19 @@ class ChatHistoryBackfillJob:
             logger.warning("Chat history backfill skipped because Telegram is not connected")
             return
         if self._task is not None and not self._task.done():
+            self._rerun_requested = True
+            logger.info("Chat history backfill already running; queued follow-up pass")
             return
         groups = self._monitored_groups()
         if not groups:
             logger.info("Chat history backfill skipped because no monitored groups are configured")
             return
-        self._task = asyncio.create_task(self._run(groups), name="chat-history-backfill")
+        self._rerun_requested = False
+        self._task = asyncio.create_task(self._run(), name="chat-history-backfill")
         logger.info("Chat history backfill scheduled: groups=%s", len(groups))
 
     async def stop(self) -> None:
+        self._rerun_requested = False
         task = self._task
         self._task = None
         if task is None or task.done():
@@ -70,29 +75,90 @@ class ChatHistoryBackfillJob:
             "last_error_chat_id": self.last_error_chat_id,
         }
 
-    async def _run(self, groups: list[str]) -> None:
+    async def _run(self) -> None:
         try:
-            for chat_id in groups:
-                if not _is_numeric_chat_id(chat_id):
-                    logger.warning("Chat history backfill skipped non-numeric chat target: %s", chat_id)
-                    continue
-                self.current_chat_id = chat_id
-                try:
-                    await self._backfill_chat(chat_id)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    self.last_error = str(exc)
-                    self.last_error_chat_id = chat_id
+            while True:
+                self._rerun_requested = False
+                groups = self._monitored_groups()
+                for chat_id in groups:
+                    if not _is_numeric_chat_id(chat_id):
+                        logger.warning("Chat history backfill skipped non-numeric chat target: %s", chat_id)
+                        continue
+                    self.current_chat_id = chat_id
                     try:
-                        await asyncio.to_thread(self.store.mark_backfill_failed, chat_id, str(exc))
-                    except Exception:
-                        logger.exception("Failed to record backfill error state: chat_id=%s", chat_id)
-                    logger.exception("Chat history backfill failed: chat_id=%s", chat_id)
+                        await self._backfill_chat(chat_id)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        self.last_error = str(exc)
+                        self.last_error_chat_id = chat_id
+                        try:
+                            await asyncio.to_thread(self.store.mark_backfill_failed, chat_id, str(exc))
+                        except Exception:
+                            logger.exception("Failed to record backfill error state: chat_id=%s", chat_id)
+                        logger.exception("Chat history backfill failed: chat_id=%s", chat_id)
+                if not self._rerun_requested:
+                    break
         finally:
             self.current_chat_id = ""
 
     async def _backfill_chat(self, chat_id: str) -> None:
+        predecessors: list[str] = []
+        if chat_id.startswith("-100"):
+            stored_ancestors = await asyncio.to_thread(self.store.get_migrated_from_chat_ids, chat_id)
+            predecessors = [str(cid) for cid in stored_ancestors]
+            if not predecessors and hasattr(self.telegram, "get_migrated_from_chat_id"):
+                current_state = await asyncio.to_thread(self.store.get_backfill_state, chat_id)
+                if current_state is None:
+                    info = await self.telegram.get_migrated_from_chat_id(chat_id)
+                    if info is not None:
+                        old_chat_id, max_id = info
+                        await asyncio.to_thread(
+                            self.store.record_chat_migration,
+                            old_chat_id,
+                            chat_id,
+                            migrated_from_max_id=max_id,
+                        )
+                        predecessors = [old_chat_id]
+            for old_chat_id in predecessors:
+                await self._backfill_predecessor_if_needed(old_chat_id, chat_id)
+
+        discovered_old = await self._backfill_single_chat(chat_id)
+        if discovered_old and discovered_old not in predecessors and discovered_old != chat_id:
+            await asyncio.to_thread(self.store.record_chat_migration, discovered_old, chat_id)
+            await self._backfill_predecessor_if_needed(discovered_old, chat_id)
+
+    async def _backfill_predecessor_if_needed(self, old_chat_id: str, new_chat_id: str) -> None:
+        if not _is_numeric_chat_id(old_chat_id):
+            return
+        old_state = await asyncio.to_thread(self.store.get_backfill_state, old_chat_id)
+        if old_state is not None and old_state.is_complete:
+            return
+        prev_current = self.current_chat_id
+        self.current_chat_id = old_chat_id
+        try:
+            logger.info(
+                "Chat history backfill importing pre-migration group history: old_chat_id=%s -> new_chat_id=%s",
+                old_chat_id,
+                new_chat_id,
+            )
+            await self._backfill_single_chat(old_chat_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            try:
+                await asyncio.to_thread(self.store.mark_backfill_failed, old_chat_id, str(exc))
+            except Exception:
+                logger.exception("Failed to record predecessor backfill error: chat_id=%s", old_chat_id)
+            logger.warning(
+                "Pre-migration chat history backfill skipped/failed (continuing supergroup): old_chat_id=%s error=%s",
+                old_chat_id,
+                exc,
+            )
+        finally:
+            self.current_chat_id = prev_current
+
+    async def _backfill_single_chat(self, chat_id: str) -> str | None:
         state = await asyncio.to_thread(self.store.get_backfill_state, chat_id)
         checkpoint = state.last_message_id if state is not None else 0
         await asyncio.to_thread(self.store.mark_backfill_started, chat_id)
@@ -101,6 +167,7 @@ class ChatHistoryBackfillJob:
         last_message_id = checkpoint
         scanned_for_chat = 0
         stored_for_chat = 0
+        discovered_old_chat_id: str | None = None
         logger.info(
             "Chat history backfill started: chat_id=%s min_id=%s batch_size=%s",
             chat_id,
@@ -109,6 +176,8 @@ class ChatHistoryBackfillJob:
         )
 
         async for message in self.telegram.iter_history_messages(chat_id, min_id=checkpoint):
+            if discovered_old_chat_id is None and chat_id.startswith("-100"):
+                discovered_old_chat_id = _migrated_from_chat_id(message)
             batch.append(message)
             message_id = _message_id(message)
             if message_id is not None:
@@ -135,6 +204,7 @@ class ChatHistoryBackfillJob:
             scanned_for_chat,
             stored_for_chat,
         )
+        return discovered_old_chat_id
 
     async def _flush_batch(self, chat_id: str, batch: list[Any], last_message_id: int) -> int:
         stored = await asyncio.to_thread(
@@ -180,3 +250,17 @@ def _message_id(message: Any) -> int | None:
     except (TypeError, ValueError, OverflowError):
         return None
     return value if value > 0 else None
+
+
+def _migrated_from_chat_id(message: Any) -> str | None:
+    action = getattr(message, "action", None)
+    if action is None or type(action).__name__ != "MessageActionChannelMigrateFrom":
+        return None
+    raw_old = getattr(action, "chat_id", None)
+    try:
+        numeric = int(str(raw_old).strip())
+    except (TypeError, ValueError):
+        return None
+    if numeric == 0:
+        return None
+    return f"-{abs(numeric)}"

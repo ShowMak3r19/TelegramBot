@@ -1447,19 +1447,21 @@ def collect_archived_profile_samples(
     command_prefixes: list[str],
     chat_username: str = "",
 ) -> list[ProfileSample]:
+    numeric_chat_id = _as_int_or_none(chat_id)
     scan_limit = None if sample_size is None else max(sample_size, min(sample_size * 3, 5000))
     stored = store.get_user_messages(chat_id, target, scan_limit)
     samples: list[ProfileSample] = []
     for item in stored:
         if _matches_any_command(item.text, command_prefixes):
             continue
+        same_chat = numeric_chat_id is None or item.chat_id == numeric_chat_id
         samples.append(
             ProfileSample(
                 message_id=item.message_id,
                 date=item.sent_at,
                 text=item.text if sample_size is None else _clip(item.text, 480),
                 kind="text",
-                link=build_message_link(chat_id, item.message_id, chat_username),
+                link=build_message_link(item.chat_id, item.message_id, chat_username if same_chat else ""),
                 chat_id=item.chat_id,
                 raw_message_id=item.message_id,
                 reply_to_message_id=item.reply_to_message_id,
@@ -1478,19 +1480,27 @@ def collect_archived_profile_samples_across_chats(
     by_chat_id = {item.chat_id: item for item in chats}
     stored = store.get_user_messages_across_chats(list(by_chat_id), target)
     samples: list[ProfileSample] = []
+    canonical_cache: dict[int, int | None] = {}
     for item in stored:
         if _matches_any_command(item.text, command_prefixes):
             continue
         source = by_chat_id.get(item.chat_id)
         if source is None:
+            if item.chat_id not in canonical_cache:
+                canonical_cache[item.chat_id] = store.resolve_canonical_chat_id(item.chat_id)
+            canonical_id = canonical_cache[item.chat_id]
+            if canonical_id is not None:
+                source = by_chat_id.get(canonical_id)
+        if source is None:
             continue
+        same_chat = item.chat_id == source.chat_id
         samples.append(
             ProfileSample(
                 message_id=len(samples) + 1,
                 date=item.sent_at,
                 text=item.text,
                 kind="text",
-                link=build_message_link(item.chat_id, item.message_id, source.username),
+                link=build_message_link(item.chat_id, item.message_id, source.username if same_chat else ""),
                 source_label=source.title,
                 chat_id=item.chat_id,
                 raw_message_id=item.message_id,
@@ -1559,10 +1569,28 @@ def merge_profile_samples(
     telegram_samples: list[ProfileSample],
     sample_size: int,
 ) -> list[ProfileSample]:
-    by_message_id = {sample.message_id: sample for sample in archived_samples}
+    chat_ids = {sample.chat_id for sample in archived_samples if sample.chat_id is not None}
+    chat_ids.update(sample.chat_id for sample in telegram_samples if sample.chat_id is not None)
+    if len(chat_ids) <= 1:
+        by_message_id = {sample.message_id: sample for sample in archived_samples}
+        for sample in telegram_samples:
+            by_message_id[sample.message_id] = sample
+        ordered = sorted(by_message_id.values(), key=lambda sample: sample.message_id)
+        return ordered[-max(1, sample_size) :]
+
+    by_key: dict[tuple[int | None, int], ProfileSample] = {}
+    for sample in archived_samples:
+        by_key[(sample.chat_id, sample.message_id)] = sample
     for sample in telegram_samples:
-        by_message_id[sample.message_id] = sample
-    ordered = sorted(by_message_id.values(), key=lambda sample: sample.message_id)
+        by_key[(sample.chat_id, sample.message_id)] = sample
+    ordered = sorted(
+        by_key.values(),
+        key=lambda sample: (
+            sample.date.timestamp() if sample.date is not None else 0.0,
+            sample.chat_id or 0,
+            sample.message_id,
+        ),
+    )
     return ordered[-max(1, sample_size) :]
 
 

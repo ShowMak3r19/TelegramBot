@@ -309,3 +309,229 @@ def test_chat_history_recent_messages_and_batch_lookup_by_ids(tmp_path: Path) ->
     assert found[2].text == "群A消息 2"
     assert found[5].text == "群A消息 5"
     store.close()
+
+
+def test_chat_migrations_link_queries_and_keep_chronological_order(tmp_path: Path) -> None:
+    store = ChatHistoryStore(
+        ChatHistoryConfig(database_path=str(tmp_path / "chat-history.sqlite3")),
+        tmp_path,
+    )
+    old_chat = -500111222
+    new_chat = -1009998887776
+    base = datetime(2026, 12, 17, 9, 0, tzinfo=timezone.utc)
+
+    # 迁移前普通群消息 ID 更大（全局编号），但时间更早
+    store.record_events(
+        [
+            SimpleNamespace(
+                id=119455,
+                chat_id=old_chat,
+                sender_id=101,
+                sender=SimpleNamespace(id=101, username="alice", first_name="Alice", last_name=""),
+                raw_text="迁移前第一条",
+                message="迁移前第一条",
+                date=base,
+                edit_date=None,
+                reply_to_msg_id=None,
+                out=False,
+            ),
+            SimpleNamespace(
+                id=119457,
+                chat_id=old_chat,
+                sender_id=102,
+                sender=SimpleNamespace(id=102, username="bob", first_name="Bob", last_name=""),
+                raw_text="迁移前第二条",
+                message="迁移前第二条",
+                date=base + timedelta(minutes=1),
+                edit_date=None,
+                reply_to_msg_id=None,
+                out=False,
+            ),
+        ],
+        fallback_chat_id=old_chat,
+    )
+    # 迁移后超级群消息 ID 从 1 重新起算，时间更晚
+    store.record_event(_event("迁移后第一条", chat_id=new_chat, message_id=2, sender_id=101, date=base + timedelta(hours=1)))
+    store.record_event(_event("迁移后第二条", chat_id=new_chat, message_id=3, sender_id=101, date=base + timedelta(hours=2)))
+    assert store.record_chat_migration(old_chat, new_chat, migrated_from_max_id=119458) is True
+
+    assert store.get_migrated_from_chat_ids(new_chat) == [old_chat]
+    assert store.resolve_canonical_chat_id(old_chat) == new_chat
+    assert store.count_user_messages(new_chat, 101) == 3
+    assert store.count_user_messages_across_chats([new_chat], 101) == {new_chat: 3}
+
+    user_msgs = store.get_user_messages(new_chat, 101, None)
+    assert [(m.chat_id, m.message_id, m.text) for m in user_msgs] == [
+        (old_chat, 119455, "迁移前第一条"),
+        (new_chat, 2, "迁移后第一条"),
+        (new_chat, 3, "迁移后第二条"),
+    ]
+
+    recent = store.get_recent_chat_messages(new_chat, limit=3)
+    assert [(m.chat_id, m.message_id) for m in recent] == [
+        (old_chat, 119457),
+        (new_chat, 2),
+        (new_chat, 3),
+    ]
+
+    # 范围查询（带新群 max_message_id）仍能无缝拼接迁移前消息，不被新群 max_message_id 过滤
+    ranged = store.get_chat_messages_range(new_chat, max_message_id=3, limit=10)
+    assert [(m.chat_id, m.message_id) for m in ranged] == [
+        (old_chat, 119455),
+        (old_chat, 119457),
+        (new_chat, 2),
+    ]
+
+    # 指定 min_message_id（from_reply）仅查当前超级群
+    from_reply = store.get_chat_messages_range(new_chat, min_message_id=2, limit=10)
+    assert [(m.chat_id, m.message_id) for m in from_reply] == [(new_chat, 2), (new_chat, 3)]
+
+    # 发言人资料也随批量回填同步入库，且跨迁移可解析
+    assert store.resolve_sender_id_by_ref(new_chat, "bob") == 102
+    active = store.get_active_senders(new_chat, limit=10)
+    assert [item["sender_id"] for item in active] == [101, 102]
+    assert active[0]["count"] == 3
+    store.close()
+
+
+def test_history_backfill_imports_pre_migration_group_and_reruns_when_queued(tmp_path: Path) -> None:
+    old_chat = "-500111222"
+    new_chat = "-1009998887776"
+    extra_chat = "-1009999999999"
+    base = datetime(2026, 12, 17, 9, 0, tzinfo=timezone.utc)
+    histories = {
+        old_chat: [
+            _event("旧群历史1", chat_id=int(old_chat), message_id=100, sender_id=11, date=base).message,
+            _event("旧群历史2", chat_id=int(old_chat), message_id=101, sender_id=11, date=base + timedelta(minutes=1)).message,
+        ],
+        new_chat: [
+            _event("新群消息1", chat_id=int(new_chat), message_id=2, sender_id=11, date=base + timedelta(hours=1)).message,
+        ],
+        extra_chat: [
+            _event("追加群消息", chat_id=int(extra_chat), message_id=5, sender_id=22, date=base + timedelta(hours=2)).message,
+        ],
+    }
+
+    class FakeTelegram:
+        connected = True
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, int]] = []
+            self.in_new_chat = asyncio.Event()
+            self.allow_finish = asyncio.Event()
+
+        async def get_migrated_from_chat_id(self, chat_id: str) -> tuple[str, int] | None:
+            if chat_id == new_chat:
+                return old_chat, 102
+            return None
+
+        async def iter_history_messages(self, target: str, *, min_id: int = 0):
+            self.calls.append((target, min_id))
+            if target == new_chat:
+                self.in_new_chat.set()
+                await self.allow_finish.wait()
+            for msg in histories.get(target, []):
+                if msg.id > min_id:
+                    yield msg
+
+    async def scenario() -> ChatHistoryStore:
+        telegram = FakeTelegram()
+        config = ChatHistoryConfig(
+            database_path=str(tmp_path / "chat-history.sqlite3"),
+            backfill_enabled=True,
+            backfill_batch_size=10,
+        )
+        store = ChatHistoryStore(config, tmp_path)
+        tg_config = AppConfig().telegram
+        tg_config.monitored_groups = [new_chat]
+        job = ChatHistoryBackfillJob(config, tg_config, telegram, store)
+
+        await job.start()
+        await asyncio.wait_for(telegram.in_new_chat.wait(), timeout=2.0)
+        # 在回填运行期间新增监听群并触发 start()，应自动排队追加回填
+        tg_config.monitored_groups.append(extra_chat)
+        await job.start()
+        telegram.allow_finish.set()
+        assert job._task is not None
+        await job._task
+        return store
+
+    store = asyncio.run(scenario())
+    assert store.get_migrated_from_chat_ids(new_chat) == [int(old_chat)]
+    assert store.count_user_messages(new_chat, 11) == 3
+    assert store.count_user_messages(extra_chat, 22) == 1
+    assert store.get_backfill_state(old_chat).is_complete is True  # type: ignore[union-attr]
+    assert store.get_backfill_state(new_chat).is_complete is True  # type: ignore[union-attr]
+    assert store.get_backfill_state(extra_chat).is_complete is True  # type: ignore[union-attr]
+    store.close()
+
+
+def test_chat_summary_deep_report_and_user_profile_handle_migrated_chat_history(tmp_path: Path) -> None:
+    from telegram_bot.modules.chat_summary import SummaryMessage, _merge_messages
+    from telegram_bot.modules.deep_report import _merge_report_messages
+    from telegram_bot.modules.deep_report_analytics import ReportMessage
+    from telegram_bot.modules.user_profile import (
+        ProfileChatScope,
+        collect_archived_profile_samples,
+        collect_archived_profile_samples_across_chats,
+        merge_profile_samples,
+    )
+
+    old_chat = -500111222
+    new_chat = -1009998887776
+    t0 = datetime(2026, 12, 17, 9, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 12, 17, 11, 0, tzinfo=timezone.utc)
+
+    store = ChatHistoryStore(
+        ChatHistoryConfig(database_path=str(tmp_path / "chat-history.sqlite3")),
+        tmp_path,
+    )
+    store.record_event(_event("旧群消息", chat_id=old_chat, message_id=119457, sender_id=88, date=t0))
+    store.record_event(_event("新群消息", chat_id=new_chat, message_id=5, sender_id=88, date=t1))
+    store.record_chat_migration(old_chat, new_chat)
+
+    # chat_summary 跨迁移合并排序
+    merged_summary = _merge_messages(
+        [
+            SummaryMessage(119457, 88, "A", "", t0, "旧群消息", chat_id=old_chat),
+            SummaryMessage(5, 88, "A", "", t1, "新群消息", chat_id=new_chat),
+        ],
+        [],
+        limit=10,
+        from_reply=False,
+        primary_chat_id=new_chat,
+    )
+    assert [(m.chat_id, m.message_id) for m in merged_summary] == [(old_chat, 119457), (new_chat, 5)]
+
+    # deep_report 跨迁移合并排序
+    merged_report = _merge_report_messages(
+        [
+            ReportMessage(119457, 88, "A", "", t0, "旧群消息", chat_id=old_chat),
+            ReportMessage(5, 88, "A", "", t1, "新群消息", chat_id=new_chat),
+        ],
+        [],
+        limit=10,
+        primary_chat_id=new_chat,
+    )
+    assert [(m.chat_id, m.message_id) for m in merged_report] == [(old_chat, 119457), (new_chat, 5)]
+
+    # user_profile 单群与跨群画像均能保留旧群消息，且旧普通群不生成错误 t.me/c 链接
+    single_samples = collect_archived_profile_samples(store, new_chat, 88, 10, [])
+    assert [(s.chat_id, s.raw_message_id, s.link) for s in single_samples] == [
+        (old_chat, 119457, ""),
+        (new_chat, 5, "https://t.me/c/9998887776/5"),
+    ]
+    merged_samples = merge_profile_samples(single_samples, [], 10)
+    assert [(s.chat_id, s.raw_message_id) for s in merged_samples] == [(old_chat, 119457), (new_chat, 5)]
+
+    across = collect_archived_profile_samples_across_chats(
+        store,
+        [ProfileChatScope(new_chat, "新群名", "")],
+        88,
+        [],
+    )
+    assert [(s.source_label, s.chat_id, s.raw_message_id, s.link) for s in across] == [
+        ("新群名", old_chat, 119457, ""),
+        ("新群名", new_chat, 5, "https://t.me/c/9998887776/5"),
+    ]
+    store.close()

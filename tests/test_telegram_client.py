@@ -332,3 +332,176 @@ def test_qr_login_2fa_password_flow(tmp_path: Path) -> None:
         await adapter.stop()
 
     asyncio.run(scenario())
+
+
+def test_raw_migration_events_deduplicate_and_trigger_callback(tmp_path: Path) -> None:
+    class MessageActionChatMigrateTo:
+        def __init__(self, channel_id: int) -> None:
+            self.channel_id = channel_id
+
+    class MessageActionChannelMigrateFrom:
+        def __init__(self, title: str, chat_id: int) -> None:
+            self.title = title
+            self.chat_id = chat_id
+
+    captured: list[tuple[str, str, str]] = []
+
+    async def on_migration(old_id: str, new_id: str, title: str) -> None:
+        captured.append((old_id, new_id, title))
+
+    adapter = TelegramAdapter(
+        TelegramConfig(monitored_groups=["-500111222"]),
+        tmp_path,
+        lambda event: asyncio.sleep(0),
+        chat_migration_callback=on_migration,
+    )
+
+    update_to = SimpleNamespace(
+        message=SimpleNamespace(
+            peer_id=SimpleNamespace(chat_id=500111222),
+            action=MessageActionChatMigrateTo(9998887776),
+        )
+    )
+    update_from = SimpleNamespace(
+        message=SimpleNamespace(
+            peer_id=SimpleNamespace(channel_id=9998887776),
+            action=MessageActionChannelMigrateFrom("Old Title", 500111222),
+        )
+    )
+
+    async def scenario() -> None:
+        await adapter._handle_raw_update(update_to)
+        await adapter._handle_raw_update(update_from)
+
+    asyncio.run(scenario())
+    assert captured == [("-500111222", "-1009998887776", "")]
+
+
+def test_chat_action_new_title_updates_monitored_group_meta(tmp_path: Path) -> None:
+    updates: list[tuple[str, str, str]] = []
+
+    async def on_meta(chat_id: str, title: str, username: str) -> None:
+        updates.append((chat_id, title, username))
+
+    cfg = TelegramConfig(
+        monitored_groups=["-100123456"],
+        monitored_group_meta={"-100123456": {"title": "旧群名", "username": "old_user", "kind": "group"}},
+    )
+    adapter = TelegramAdapter(
+        cfg,
+        tmp_path,
+        lambda event: asyncio.sleep(0),
+        chat_meta_update_callback=on_meta,
+    )
+    rename_event = SimpleNamespace(
+        chat_id=-100123456,
+        new_title="新群名",
+        user_joined=False,
+        user_added=False,
+        chat=SimpleNamespace(username="new_user"),
+    )
+
+    asyncio.run(adapter._handle_chat_action_event(rename_event))
+
+    assert cfg.monitored_group_meta["-100123456"] == {
+        "title": "新群名",
+        "username": "new_user",
+        "kind": "group",
+    }
+    assert updates == [("-100123456", "新群名", "new_user")]
+
+
+def test_list_groups_skips_migrated_basic_group_and_marks_target_selected(tmp_path: Path) -> None:
+    dialogs = [
+        SimpleNamespace(
+            id=-5001,
+            title="旧普通群",
+            is_group=True,
+            is_channel=False,
+            entity=SimpleNamespace(
+                id=5001,
+                megagroup=False,
+                broadcast=False,
+                deactivated=True,
+                migrated_to=SimpleNamespace(channel_id=9001),
+                username="",
+            ),
+        ),
+        SimpleNamespace(
+            id=-1009001,
+            title="升级后的超级群",
+            is_group=True,
+            is_channel=True,
+            entity=SimpleNamespace(
+                id=9001,
+                megagroup=True,
+                broadcast=False,
+                deactivated=False,
+                migrated_to=None,
+                username="upgraded_chat",
+            ),
+        ),
+    ]
+
+    class FakeClient:
+        async def get_dialogs(self):
+            return dialogs
+
+    cfg = TelegramConfig(monitored_groups=["-5001"])
+    adapter = TelegramAdapter(cfg, tmp_path, lambda event: asyncio.sleep(0))
+    adapter.client = FakeClient()
+    adapter.connected = True
+
+    groups, reconcile = asyncio.run(adapter.list_groups_with_reconcile_info())
+    assert [g["id"] for g in groups] == ["-1009001"]
+    assert groups[0]["selected"] is True
+    assert groups[0]["title"] == "升级后的超级群"
+    assert reconcile["migrations"] == {"-5001": "-1009001"}
+
+
+def test_application_reconcile_and_realtime_migration_updates_all_group_configs(tmp_path: Path) -> None:
+    from telegram_bot.app import TelegramBotApplication
+    from telegram_bot.config import AppConfig, CheckinTaskConfig
+
+    config = AppConfig()
+    config.chat_history.database_path = str(tmp_path / "chat-history.sqlite3")
+    config.telegram.monitored_groups = ["-5001", "-1009001", "@sample_group"]
+    config.telegram.monitored_group_meta = {
+        "-5001": {"title": "旧普通群", "username": "", "kind": "group"},
+        "-1009001": {"title": "旧名字", "username": "", "kind": "group"},
+    }
+    config.group_moderation.allowed_groups = ["-5001"]
+    config.send_red_packet.strict_min_packet_group_ids = ["-5001"]
+    config.magnet_import.watch_chats = ["-5001"]
+    config.checkin.tasks = [CheckinTaskConfig(id="t1", name="签到", target="-5001", target_title="旧普通群")]
+
+    config_path = tmp_path / "config.json"
+    app = TelegramBotApplication(config, config_path, project_root=tmp_path)
+    app.telegram.connected = True
+
+    async def fake_inspect() -> dict[str, object]:
+        return {
+            "migrations": {"-5001": "-1009001"},
+            "meta": {
+                "-1009001": {"title": "升级改名群", "username": "", "kind": "group"},
+                "-1008888": {"title": "样例群", "username": "sample_group", "kind": "group"},
+            },
+            "username_to_id": {"sample_group": "-1008888"},
+        }
+
+    app.telegram.inspect_reconcile_info = fake_inspect  # type: ignore[method-assign]
+
+    changed = asyncio.run(app.reconcile_monitored_groups(trigger_backfill=False))
+    assert changed is True
+    assert config.telegram.monitored_groups == ["-1009001", "-1008888"]
+    assert "-5001" not in config.telegram.monitored_group_meta
+    assert config.telegram.monitored_group_meta["-1009001"]["title"] == "升级改名群"
+    assert config.telegram.monitored_group_meta["-1008888"]["title"] == "样例群"
+    assert config.group_moderation.allowed_groups == ["-1009001"]
+    assert config.send_red_packet.strict_min_packet_group_ids == ["-1009001"]
+    assert config.magnet_import.watch_chats == ["-1009001"]
+    assert config.checkin.tasks[0].target == "-1009001"
+    assert config.checkin.tasks[0].target_title == "升级改名群"
+    assert app.chat_history.get_migrated_from_chat_ids(-1009001) == [-5001]
+    assert config_path.exists()
+    app.chat_history.close()

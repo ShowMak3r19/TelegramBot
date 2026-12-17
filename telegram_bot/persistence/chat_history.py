@@ -571,7 +571,16 @@ class ChatHistoryStore:
 
         upserts: list[tuple[Any, ...]] = []
         deletions: list[tuple[int, int]] = []
+        sender_profiles: dict[int, tuple[str, str]] = {}
         for event in events:
+            profile = _extract_sender_profile(event)
+            if profile is not None:
+                sid, uname, dname = profile
+                prev = sender_profiles.get(sid)
+                if prev is None:
+                    sender_profiles[sid] = (uname, dname)
+                else:
+                    sender_profiles[sid] = (uname or prev[0], dname or prev[1])
             normalized = self._normalize_event(event, fallback_chat_id=fallback_chat_id)
             if normalized is None:
                 continue
@@ -594,6 +603,8 @@ class ChatHistoryStore:
                     )
                 if upserts:
                     connection.executemany(_UPSERT_MESSAGE_SQL, upserts)
+                for sid, (uname, dname) in sender_profiles.items():
+                    self._upsert_sender_profile_locked(connection, sid, uname, dname)
                 connection.execute("COMMIT")
             except BaseException:
                 connection.execute("ROLLBACK")
@@ -657,6 +668,108 @@ class ChatHistoryStore:
                 (chat_id, message_id),
             )
 
+    def record_chat_migration(
+        self,
+        old_chat_id: Any,
+        new_chat_id: Any,
+        *,
+        migrated_from_max_id: int | None = None,
+    ) -> bool:
+        """Record a Telegram basic-group -> supergroup migration mapping."""
+        if not self.config.enabled:
+            return False
+        old_id = _as_int(old_chat_id)
+        new_id = _as_int(new_chat_id)
+        if old_id is None or new_id is None or old_id == new_id:
+            return False
+        max_id = _as_int(migrated_from_max_id) if migrated_from_max_id is not None else None
+        if max_id is not None and max_id <= 0:
+            max_id = None
+        now = time.time()
+        with self._lock:
+            if self._closed:
+                return False
+            self._connect().execute(
+                """
+                INSERT INTO chat_migrations (old_chat_id, new_chat_id, migrated_from_max_id, migrated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(old_chat_id) DO UPDATE SET
+                    new_chat_id = excluded.new_chat_id,
+                    migrated_from_max_id = COALESCE(excluded.migrated_from_max_id, chat_migrations.migrated_from_max_id),
+                    migrated_at = excluded.migrated_at
+                """,
+                (old_id, new_id, max_id, now),
+            )
+        return True
+
+    def get_migrated_from_chat_ids(self, chat_id: Any) -> list[int]:
+        """Return ancestor chat IDs migrated into ``chat_id``, ordered oldest-first."""
+        if not self.config.enabled or not self.path.exists():
+            return []
+        numeric_chat_id = _as_int(chat_id)
+        if numeric_chat_id is None:
+            return []
+        with self._read_lock:
+            if self._closed:
+                return []
+            lineage = self._chat_lineage_locked(self._connect_read(), numeric_chat_id)
+        return [cid for cid in lineage if cid != numeric_chat_id]
+
+    def resolve_canonical_chat_id(self, chat_id: Any) -> int | None:
+        """Follow migration links forward from an old basic group ID to its current supergroup ID."""
+        numeric_chat_id = _as_int(chat_id)
+        if numeric_chat_id is None:
+            return None
+        if not self.config.enabled or not self.path.exists():
+            return numeric_chat_id
+        with self._read_lock:
+            if self._closed:
+                return numeric_chat_id
+            return self._resolve_canonical_locked(self._connect_read(), numeric_chat_id)
+
+    def _chat_lineage_locked(self, connection: sqlite3.Connection, numeric_chat_id: int) -> list[int]:
+        """Return [oldest_ancestor, ..., numeric_chat_id] without cycles."""
+        ancestors: list[int] = []
+        visited: set[int] = {numeric_chat_id}
+        frontier = [numeric_chat_id]
+        while frontier:
+            current = frontier.pop(0)
+            rows = connection.execute(
+                """
+                SELECT old_chat_id
+                FROM chat_migrations
+                WHERE new_chat_id = ?
+                ORDER BY migrated_at ASC, old_chat_id ASC
+                """,
+                (current,),
+            ).fetchall()
+            for row in rows:
+                old_id = int(row[0])
+                if old_id in visited:
+                    continue
+                visited.add(old_id)
+                ancestors.append(old_id)
+                frontier.append(old_id)
+        ancestors.reverse()
+        ancestors.append(numeric_chat_id)
+        return ancestors
+
+    def _resolve_canonical_locked(self, connection: sqlite3.Connection, numeric_chat_id: int) -> int:
+        current = numeric_chat_id
+        visited: set[int] = {current}
+        while True:
+            row = connection.execute(
+                "SELECT new_chat_id FROM chat_migrations WHERE old_chat_id = ?",
+                (current,),
+            ).fetchone()
+            if row is None or row[0] is None:
+                return current
+            nxt = int(row[0])
+            if nxt in visited:
+                return current
+            visited.add(nxt)
+            current = nxt
+
     def count_user_messages(self, chat_id: Any, sender_id: Any) -> int:
         """Fast index-backed count of stored text messages for one user in one chat."""
         if not self.config.enabled or not self.path.exists():
@@ -668,10 +781,19 @@ class ChatHistoryStore:
         with self._read_lock:
             if self._closed:
                 return 0
-            row = self._connect_read().execute(
-                "SELECT COUNT(*) FROM chat_messages WHERE chat_id = ? AND sender_id = ?",
-                (numeric_chat_id, numeric_sender_id),
-            ).fetchone()
+            conn = self._connect_read()
+            lineage = self._chat_lineage_locked(conn, numeric_chat_id)
+            if len(lineage) == 1:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM chat_messages WHERE chat_id = ? AND sender_id = ?",
+                    (numeric_chat_id, numeric_sender_id),
+                ).fetchone()
+            else:
+                placeholders = ",".join("?" for _ in lineage)
+                row = conn.execute(
+                    f"SELECT COUNT(*) FROM chat_messages WHERE chat_id IN ({placeholders}) AND sender_id = ?",
+                    (*lineage, numeric_sender_id),
+                ).fetchone()
         return int(row[0]) if row is not None and row[0] is not None else 0
 
     def count_user_messages_across_chats(
@@ -692,20 +814,33 @@ class ChatHistoryStore:
         numeric_sender_id = _as_int(sender_id)
         if not numeric_chat_ids or numeric_sender_id is None:
             return {}
-        placeholders = ",".join("?" for _ in numeric_chat_ids)
         with self._read_lock:
             if self._closed:
                 return {}
-            rows = self._connect_read().execute(
+            conn = self._connect_read()
+            owner_by_member: dict[int, int] = {}
+            all_members: list[int] = []
+            for cid in numeric_chat_ids:
+                for member in self._chat_lineage_locked(conn, cid):
+                    if member not in owner_by_member or member != cid:
+                        owner_by_member[member] = cid
+                    if member not in all_members:
+                        all_members.append(member)
+            placeholders = ",".join("?" for _ in all_members)
+            rows = conn.execute(
                 f"""
                 SELECT chat_id, COUNT(*)
                 FROM chat_messages
                 WHERE chat_id IN ({placeholders}) AND sender_id = ?
                 GROUP BY chat_id
                 """,
-                (*numeric_chat_ids, numeric_sender_id),
+                (*all_members, numeric_sender_id),
             ).fetchall()
-        return {int(row[0]): int(row[1]) for row in rows}
+        counts: dict[int, int] = {}
+        for row in rows:
+            owner = owner_by_member.get(int(row[0]), int(row[0]))
+            counts[owner] = counts.get(owner, 0) + int(row[1])
+        return counts
 
     def get_recalled_messages(
         self,
@@ -725,9 +860,12 @@ class ChatHistoryStore:
         with self._read_lock:
             if self._closed:
                 return []
+            conn = self._connect_read()
+            lineage = self._chat_lineage_locked(conn, numeric_chat_id)
+            chat_clause = "r.chat_id = ?" if len(lineage) == 1 else f"r.chat_id IN ({','.join('?' for _ in lineage)})"
             if numeric_sender_id is not None:
-                rows = self._connect_read().execute(
-                    """
+                rows = conn.execute(
+                    f"""
                     SELECT
                         r.id, r.chat_id, r.message_id, r.sender_id,
                         CASE WHEN r.sender_username != '' THEN r.sender_username ELSE COALESCE(p.username, '') END,
@@ -736,15 +874,15 @@ class ChatHistoryStore:
                         r.reply_to_message_id, r.is_outgoing
                     FROM recalled_messages r
                     LEFT JOIN chat_sender_profiles p ON p.sender_id = r.sender_id
-                    WHERE r.chat_id = ? AND r.sender_id = ?
+                    WHERE {chat_clause} AND r.sender_id = ?
                     ORDER BY r.recalled_at DESC, r.id DESC
                     LIMIT ?
                     """,
-                    (numeric_chat_id, numeric_sender_id, bounded_limit),
+                    (*lineage, numeric_sender_id, bounded_limit),
                 ).fetchall()
             else:
-                rows = self._connect_read().execute(
-                    """
+                rows = conn.execute(
+                    f"""
                     SELECT
                         r.id, r.chat_id, r.message_id, r.sender_id,
                         CASE WHEN r.sender_username != '' THEN r.sender_username ELSE COALESCE(p.username, '') END,
@@ -753,11 +891,11 @@ class ChatHistoryStore:
                         r.reply_to_message_id, r.is_outgoing
                     FROM recalled_messages r
                     LEFT JOIN chat_sender_profiles p ON p.sender_id = r.sender_id
-                    WHERE r.chat_id = ?
+                    WHERE {chat_clause}
                     ORDER BY r.recalled_at DESC, r.id DESC
                     LIMIT ?
                     """,
-                    (numeric_chat_id, bounded_limit),
+                    (*lineage, bounded_limit),
                 ).fetchall()
         return [
             StoredRecalledMessage(
@@ -784,13 +922,22 @@ class ChatHistoryStore:
         with self._read_lock:
             if self._closed:
                 return 0
+            conn = self._connect_read()
             if numeric_chat_id is not None:
-                row = self._connect_read().execute(
-                    "SELECT COUNT(*) FROM recalled_messages WHERE chat_id = ?",
-                    (numeric_chat_id,),
-                ).fetchone()
+                lineage = self._chat_lineage_locked(conn, numeric_chat_id)
+                if len(lineage) == 1:
+                    row = conn.execute(
+                        "SELECT COUNT(*) FROM recalled_messages WHERE chat_id = ?",
+                        (numeric_chat_id,),
+                    ).fetchone()
+                else:
+                    placeholders = ",".join("?" for _ in lineage)
+                    row = conn.execute(
+                        f"SELECT COUNT(*) FROM recalled_messages WHERE chat_id IN ({placeholders})",
+                        tuple(lineage),
+                    ).fetchone()
             else:
-                row = self._connect_read().execute(
+                row = conn.execute(
                     "SELECT COUNT(*) FROM recalled_messages"
                 ).fetchone()
         return int(row[0]) if row is not None and row[0] is not None else 0
@@ -810,26 +957,47 @@ class ChatHistoryStore:
         with self._read_lock:
             if self._closed:
                 return []
+            conn = self._connect_read()
+            lineage = self._chat_lineage_locked(conn, numeric_chat_id)
             # sent_at 为 Unix 时间戳（>0），SQLite 中 NULL 在 DESC 排最后，直接按索引顺序避免临时 B-Tree 排序
-            query = """
-                SELECT
-                    chat_id,
-                    message_id,
-                    sender_id,
-                    sent_at,
-                    edited_at,
-                    text,
-                    is_outgoing,
-                    reply_to_message_id
-                FROM chat_messages
-                WHERE chat_id = ? AND sender_id = ?
-                ORDER BY sent_at DESC, message_id DESC
-            """
-            parameters: tuple[Any, ...] = (numeric_chat_id, numeric_sender_id)
+            if len(lineage) == 1:
+                query = """
+                    SELECT
+                        chat_id,
+                        message_id,
+                        sender_id,
+                        sent_at,
+                        edited_at,
+                        text,
+                        is_outgoing,
+                        reply_to_message_id
+                    FROM chat_messages
+                    WHERE chat_id = ? AND sender_id = ?
+                    ORDER BY sent_at DESC, message_id DESC
+                """
+                parameters: tuple[Any, ...] = (numeric_chat_id, numeric_sender_id)
+            else:
+                placeholders = ",".join("?" for _ in lineage)
+                rank_cases = " ".join(f"WHEN ? THEN {idx}" for idx in range(len(lineage)))
+                query = f"""
+                    SELECT
+                        chat_id,
+                        message_id,
+                        sender_id,
+                        sent_at,
+                        edited_at,
+                        text,
+                        is_outgoing,
+                        reply_to_message_id
+                    FROM chat_messages
+                    WHERE chat_id IN ({placeholders}) AND sender_id = ?
+                    ORDER BY COALESCE(sent_at, 0) DESC, CASE chat_id {rank_cases} ELSE 0 END DESC, message_id DESC
+                """
+                parameters = (*lineage, numeric_sender_id, *lineage)
             if limit is not None:
                 query += " LIMIT ?"
                 parameters += (max(1, int(limit)),)
-            rows = self._connect_read().execute(query, parameters).fetchall()
+            rows = conn.execute(query, parameters).fetchall()
 
         messages = [
             StoredChatMessage(
@@ -865,27 +1033,33 @@ class ChatHistoryStore:
         numeric_sender_id = _as_int(sender_id)
         if not numeric_chat_ids or numeric_sender_id is None:
             return []
-        placeholders = ",".join("?" for _ in numeric_chat_ids)
-        query = f"""
-            SELECT
-                chat_id,
-                message_id,
-                sender_id,
-                sent_at,
-                edited_at,
-                text,
-                is_outgoing,
-                reply_to_message_id
-            FROM chat_messages
-            WHERE chat_id IN ({placeholders}) AND sender_id = ?
-            ORDER BY sent_at ASC, chat_id ASC, message_id ASC
-        """
         with self._read_lock:
             if self._closed:
                 return []
-            rows = self._connect_read().execute(
+            conn = self._connect_read()
+            expanded_ids: list[int] = []
+            for cid in numeric_chat_ids:
+                for member in self._chat_lineage_locked(conn, cid):
+                    if member not in expanded_ids:
+                        expanded_ids.append(member)
+            placeholders = ",".join("?" for _ in expanded_ids)
+            query = f"""
+                SELECT
+                    chat_id,
+                    message_id,
+                    sender_id,
+                    sent_at,
+                    edited_at,
+                    text,
+                    is_outgoing,
+                    reply_to_message_id
+                FROM chat_messages
+                WHERE chat_id IN ({placeholders}) AND sender_id = ?
+                ORDER BY sent_at ASC, chat_id ASC, message_id ASC
+            """
+            rows = conn.execute(
                 query,
-                (*numeric_chat_ids, numeric_sender_id),
+                (*expanded_ids, numeric_sender_id),
             ).fetchall()
         return [
             StoredChatMessage(
@@ -913,41 +1087,56 @@ class ChatHistoryStore:
         if numeric_chat_id is None:
             return []
         bounded_limit = max(1, int(limit))
+        chunks: list[list[StoredChatMessage]] = []
+        remaining = bounded_limit
         with self._read_lock:
             if self._closed:
                 return []
-            rows = self._connect_read().execute(
-                """
-                SELECT
-                    chat_id,
-                    message_id,
-                    sender_id,
-                    sent_at,
-                    edited_at,
-                    text,
-                    is_outgoing,
-                    reply_to_message_id
-                FROM chat_messages
-                WHERE chat_id = ?
-                ORDER BY message_id DESC
-                LIMIT ?
-                """,
-                (numeric_chat_id, bounded_limit),
-            ).fetchall()
-        messages = [
-            StoredChatMessage(
-                chat_id=int(row[0]),
-                message_id=int(row[1]),
-                sender_id=int(row[2]) if row[2] is not None else None,
-                sent_at=_from_timestamp(row[3]),
-                edited_at=_from_timestamp(row[4]),
-                text=str(row[5]),
-                is_outgoing=bool(row[6]),
-                reply_to_message_id=int(row[7]) if row[7] is not None else None,
-            )
-            for row in rows
-        ]
-        messages.reverse()
+            conn = self._connect_read()
+            lineage = self._chat_lineage_locked(conn, numeric_chat_id)
+            for member_cid in reversed(lineage):
+                if remaining <= 0:
+                    break
+                rows = conn.execute(
+                    """
+                    SELECT
+                        chat_id,
+                        message_id,
+                        sender_id,
+                        sent_at,
+                        edited_at,
+                        text,
+                        is_outgoing,
+                        reply_to_message_id
+                    FROM chat_messages
+                    WHERE chat_id = ?
+                    ORDER BY message_id DESC
+                    LIMIT ?
+                    """,
+                    (member_cid, remaining),
+                ).fetchall()
+                if not rows:
+                    continue
+                part = [
+                    StoredChatMessage(
+                        chat_id=int(row[0]),
+                        message_id=int(row[1]),
+                        sender_id=int(row[2]) if row[2] is not None else None,
+                        sent_at=_from_timestamp(row[3]),
+                        edited_at=_from_timestamp(row[4]),
+                        text=str(row[5]),
+                        is_outgoing=bool(row[6]),
+                        reply_to_message_id=int(row[7]) if row[7] is not None else None,
+                    )
+                    for row in rows
+                ]
+                part.reverse()
+                chunks.append(part)
+                remaining -= len(part)
+        chunks.reverse()
+        messages: list[StoredChatMessage] = []
+        for part in chunks:
+            messages.extend(part)
         return messages
 
     def get_chat_messages_range(
@@ -969,62 +1158,87 @@ class ChatHistoryStore:
         min_id = _as_int(min_message_id) if min_message_id is not None else None
         max_id = _as_int(max_message_id) if max_message_id is not None else None
 
-        clauses = ["chat_id = ?"]
-        params: list[Any] = [numeric_chat_id]
         if min_id is not None:
-            clauses.append("message_id >= ?")
-            params.append(min_id)
-        if max_id is not None:
-            clauses.append("message_id < ?")
-            params.append(max_id)
+            clauses = ["chat_id = ?", "message_id >= ?"]
+            params: list[Any] = [numeric_chat_id, min_id]
+            if max_id is not None:
+                clauses.append("message_id < ?")
+                params.append(max_id)
+            params.append(bounded_limit)
+            with self._read_lock:
+                if self._closed:
+                    return []
+                rows = self._connect_read().execute(
+                    f"""
+                    SELECT
+                        chat_id,
+                        message_id,
+                        sender_id,
+                        sent_at,
+                        edited_at,
+                        text,
+                        is_outgoing,
+                        reply_to_message_id
+                    FROM chat_messages
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY message_id ASC
+                    LIMIT ?
+                    """,
+                    tuple(params),
+                ).fetchall()
+            return _filter_range_rows(rows, since_ts=since_ts, reverse_rows=False)
 
-        where_sql = " AND ".join(clauses)
-        # 指定起点消息时顺序往后取；否则倒序取最近 limit 条再翻转为正序，全程命中主键索引
-        ascending = min_id is not None
-        order_sql = "ORDER BY message_id ASC" if ascending else "ORDER BY message_id DESC"
-        params.append(bounded_limit)
-
+        chunks: list[list[StoredChatMessage]] = []
+        remaining = bounded_limit
         with self._read_lock:
             if self._closed:
                 return []
-            rows = self._connect_read().execute(
-                f"""
-                SELECT
-                    chat_id,
-                    message_id,
-                    sender_id,
-                    sent_at,
-                    edited_at,
-                    text,
-                    is_outgoing,
-                    reply_to_message_id
-                FROM chat_messages
-                WHERE {where_sql}
-                {order_sql}
-                LIMIT ?
-                """,
-                tuple(params),
-            ).fetchall()
-
+            conn = self._connect_read()
+            lineage = self._chat_lineage_locked(conn, numeric_chat_id)
+            for idx, member_cid in enumerate(reversed(lineage)):
+                if remaining <= 0:
+                    break
+                clauses = ["chat_id = ?"]
+                params = [member_cid]
+                if idx == 0 and max_id is not None:
+                    clauses.append("message_id < ?")
+                    params.append(max_id)
+                params.append(remaining)
+                rows = conn.execute(
+                    f"""
+                    SELECT
+                        chat_id,
+                        message_id,
+                        sender_id,
+                        sent_at,
+                        edited_at,
+                        text,
+                        is_outgoing,
+                        reply_to_message_id
+                    FROM chat_messages
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY message_id DESC
+                    LIMIT ?
+                    """,
+                    tuple(params),
+                ).fetchall()
+                if not rows:
+                    continue
+                hit_since_cutoff = False
+                if since_ts is not None:
+                    oldest_row_ts = float(rows[-1][3]) if rows[-1][3] is not None else None
+                    if oldest_row_ts is not None and oldest_row_ts < since_ts:
+                        hit_since_cutoff = True
+                part = _filter_range_rows(rows, since_ts=since_ts, reverse_rows=True)
+                if part:
+                    chunks.append(part)
+                    remaining -= len(part)
+                if hit_since_cutoff:
+                    break
+        chunks.reverse()
         messages: list[StoredChatMessage] = []
-        for row in rows:
-            sent_ts = float(row[3]) if row[3] is not None else None
-            if since_ts is not None and sent_ts is not None and sent_ts < since_ts:
-                continue
-            messages.append(
-                StoredChatMessage(
-                    chat_id=int(row[0]),
-                    message_id=int(row[1]),
-                    sender_id=int(row[2]) if row[2] is not None else None,
-                    sent_at=_from_timestamp(row[3]),
-                    edited_at=_from_timestamp(row[4]),
-                    text=str(row[5]),
-                    is_outgoing=bool(row[6]),
-                    reply_to_message_id=int(row[7]) if row[7] is not None else None,
-                )
-            )
-        if not ascending:
-            messages.reverse()
+        for part in chunks:
+            messages.extend(part)
         return messages
 
     def get_sender_profiles(self, sender_ids: list[Any]) -> dict[int, tuple[str, str]]:
@@ -1075,17 +1289,20 @@ class ChatHistoryStore:
         if numeric_chat_id is None:
             return []
         bounded_limit = max(1, min(int(limit or 60), 200))
-        clauses = ["m.chat_id = ?", "m.sender_id IS NOT NULL"]
-        params: list[Any] = [numeric_chat_id]
-        if since_ts is not None:
-            clauses.append("(m.sent_at IS NULL OR m.sent_at >= ?)")
-            params.append(float(since_ts))
-        where_sql = " AND ".join(clauses)
-        params.append(bounded_limit)
         with self._read_lock:
             if self._closed:
                 return []
-            rows = self._connect_read().execute(
+            conn = self._connect_read()
+            lineage = self._chat_lineage_locked(conn, numeric_chat_id)
+            chat_clause = "m.chat_id = ?" if len(lineage) == 1 else f"m.chat_id IN ({','.join('?' for _ in lineage)})"
+            clauses = [chat_clause, "m.sender_id IS NOT NULL"]
+            params: list[Any] = list(lineage)
+            if since_ts is not None:
+                clauses.append("(m.sent_at IS NULL OR m.sent_at >= ?)")
+                params.append(float(since_ts))
+            where_sql = " AND ".join(clauses)
+            params.append(bounded_limit)
+            rows = conn.execute(
                 f"""
                 SELECT
                     m.sender_id,
@@ -1137,33 +1354,36 @@ class ChatHistoryStore:
         with self._read_lock:
             if self._closed:
                 return None
-            row = self._connect_read().execute(
-                """
+            conn = self._connect_read()
+            lineage = self._chat_lineage_locked(conn, numeric_chat_id)
+            chat_clause = "m.chat_id = ?" if len(lineage) == 1 else f"m.chat_id IN ({','.join('?' for _ in lineage)})"
+            row = conn.execute(
+                f"""
                 SELECT m.sender_id, COUNT(*) AS cnt
                 FROM chat_messages m
                 JOIN chat_sender_profiles p ON p.sender_id = m.sender_id
-                WHERE m.chat_id = ?
+                WHERE {chat_clause}
                   AND (LOWER(p.username) = ? OR LOWER(p.display_name) = ?)
                 GROUP BY m.sender_id
                 ORDER BY cnt DESC
                 LIMIT 1
                 """,
-                (numeric_chat_id, needle, needle),
+                (*lineage, needle, needle),
             ).fetchone()
             if row is not None and row[0] is not None:
                 return int(row[0])
-            row = self._connect_read().execute(
-                """
+            row = conn.execute(
+                f"""
                 SELECT m.sender_id, COUNT(*) AS cnt
                 FROM chat_messages m
                 JOIN chat_sender_profiles p ON p.sender_id = m.sender_id
-                WHERE m.chat_id = ?
+                WHERE {chat_clause}
                   AND (LOWER(p.username) LIKE ? OR LOWER(p.display_name) LIKE ?)
                 GROUP BY m.sender_id
                 ORDER BY cnt DESC
                 LIMIT 1
                 """,
-                (numeric_chat_id, f"%{needle}%", f"%{needle}%"),
+                (*lineage, f"%{needle}%", f"%{needle}%"),
             ).fetchone()
             if row is not None and row[0] is not None:
                 return int(row[0])
@@ -1516,6 +1736,22 @@ class ChatHistoryStore:
                 ON recalled_messages (chat_id, sender_id, recalled_at DESC, id DESC)
                 """
             )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS chat_migrations (
+                    old_chat_id INTEGER PRIMARY KEY,
+                    new_chat_id INTEGER NOT NULL,
+                    migrated_from_max_id INTEGER,
+                    migrated_at REAL NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_chat_migrations_new_chat
+                ON chat_migrations (new_chat_id)
+                """
+            )
         except Exception:
             connection.close()
             raise
@@ -1523,6 +1759,34 @@ class ChatHistoryStore:
         self._schema_ready = True
         logger.info("Chat history database ready: path=%s", self.path)
         return connection
+
+
+def _filter_range_rows(
+    rows: list[Any],
+    *,
+    since_ts: float | None,
+    reverse_rows: bool,
+) -> list[StoredChatMessage]:
+    messages: list[StoredChatMessage] = []
+    for row in rows:
+        sent_ts = float(row[3]) if row[3] is not None else None
+        if since_ts is not None and sent_ts is not None and sent_ts < since_ts:
+            continue
+        messages.append(
+            StoredChatMessage(
+                chat_id=int(row[0]),
+                message_id=int(row[1]),
+                sender_id=int(row[2]) if row[2] is not None else None,
+                sent_at=_from_timestamp(row[3]),
+                edited_at=_from_timestamp(row[4]),
+                text=str(row[5]),
+                is_outgoing=bool(row[6]),
+                reply_to_message_id=int(row[7]) if row[7] is not None else None,
+            )
+        )
+    if reverse_rows:
+        messages.reverse()
+    return messages
 
 
 def extract_media_placeholder(message: Any) -> str:

@@ -87,8 +87,11 @@ class TelegramBotApplication:
             proxy_config=config.proxy,
             deleted_callback=self._on_telegram_deleted,
             chat_action_callback=self._on_telegram_chat_action,
+            chat_migration_callback=self._on_telegram_chat_migration,
+            chat_meta_update_callback=self._on_telegram_chat_meta_update,
         )
         self.telegram.add_authorized_listener(self._on_telegram_authorized)
+        self.telegram.add_reconnect_listener(self._on_telegram_reconnected)
         self.chat_history_backfill = ChatHistoryBackfillJob(
             config.chat_history,
             config.telegram,
@@ -161,6 +164,8 @@ class TelegramBotApplication:
     async def start_service(self) -> None:
         self.service_state = "starting"
         await self.telegram.start()
+        if self.telegram.connected:
+            await self.reconcile_monitored_groups(trigger_backfill=False)
         await self.chat_history_backfill.start()
         await self.modules.start_enabled()
         self.service_state = "running"
@@ -267,6 +272,239 @@ class TelegramBotApplication:
             await module.handle_chat_action(event)
         except Exception:
             logger.exception("Failed to handle group moderation join event")
+
+    async def _on_telegram_chat_meta_update(self, chat_id: str, title: str, username: str) -> None:
+        try:
+            self.config.save(self.config_path)
+        except Exception:
+            logger.exception("Failed to persist updated group metadata: chat_id=%s", chat_id)
+
+    async def _on_telegram_chat_migration(self, old_chat_id: str, new_chat_id: str, title: str = "") -> None:
+        relevant = self._is_chat_referenced(old_chat_id) or self._is_chat_referenced(new_chat_id)
+        if not relevant:
+            return
+        meta = await self.telegram.get_chat_meta(new_chat_id) if self.telegram.connected else None
+        resolved_title = (meta.get("title") if meta else "") or title
+        resolved_username = meta.get("username", "") if meta else ""
+        resolved_kind = meta.get("kind", "group") if meta else "group"
+
+        try:
+            await asyncio.to_thread(self.chat_history.record_chat_migration, old_chat_id, new_chat_id)
+        except Exception:
+            logger.exception("Failed to persist chat migration record: %s -> %s", old_chat_id, new_chat_id)
+
+        changed = self._migrate_chat_id_in_config(
+            old_chat_id,
+            new_chat_id,
+            title=resolved_title,
+            username=resolved_username,
+            kind=resolved_kind,
+        )
+        if changed:
+            self.config.save(self.config_path)
+            logger.info(
+                "Monitored group migrated automatically: old_chat_id=%s new_chat_id=%s title=%s",
+                old_chat_id,
+                new_chat_id,
+                resolved_title,
+            )
+        if self.telegram.connected and self.service_state == "running":
+            await self.chat_history_backfill.start()
+
+    async def _on_telegram_reconnected(self) -> None:
+        if not self.telegram.connected:
+            return
+        await self.reconcile_monitored_groups(trigger_backfill=False)
+        if self.service_state == "running":
+            await self.chat_history_backfill.start()
+
+    async def reconcile_monitored_groups(self, *, trigger_backfill: bool = False) -> bool:
+        """Align monitored groups with live Telegram dialogs (handle upgrades, renames, @username resolution)."""
+        if not self.telegram.connected or not hasattr(self.telegram, "inspect_reconcile_info"):
+            return False
+        if not self._has_any_configured_chats():
+            return False
+        try:
+            info = await self.telegram.inspect_reconcile_info()
+        except Exception as exc:
+            logger.warning("Failed to reconcile monitored groups with Telegram dialogs: %s", exc)
+            return False
+        return await self._apply_reconcile_info(info, trigger_backfill=trigger_backfill)
+
+    async def _apply_reconcile_info(self, info: dict[str, Any], *, trigger_backfill: bool = False) -> bool:
+        migrations: dict[str, str] = info.get("migrations") or {}
+        dialog_meta: dict[str, dict[str, str]] = info.get("meta") or {}
+        username_to_id: dict[str, str] = info.get("username_to_id") or {}
+
+        changed = False
+        migrated_any = False
+
+        for old_chat_id, new_chat_id in migrations.items():
+            if not (self._is_chat_referenced(old_chat_id) or self._is_chat_referenced(new_chat_id)):
+                continue
+            try:
+                await asyncio.to_thread(self.chat_history.record_chat_migration, old_chat_id, new_chat_id)
+            except Exception:
+                logger.exception("Failed to record reconciled chat migration: %s -> %s", old_chat_id, new_chat_id)
+            target_meta = dialog_meta.get(new_chat_id) or {}
+            if self._migrate_chat_id_in_config(
+                old_chat_id,
+                new_chat_id,
+                title=target_meta.get("title", ""),
+                username=target_meta.get("username", ""),
+                kind=target_meta.get("kind", "group"),
+            ):
+                changed = True
+                migrated_any = True
+                logger.info(
+                    "Reconciled migrated group: old_chat_id=%s new_chat_id=%s title=%s",
+                    old_chat_id,
+                    new_chat_id,
+                    target_meta.get("title", ""),
+                )
+
+        # 将以 @username 配置的监听项解析为稳定数字 chat_id，防止后续修改 @username 导致监控失效
+        if username_to_id and self.config.telegram.monitored_groups:
+            updated_groups: list[str] = []
+            resolved_usernames = False
+            for raw_item in self.config.telegram.monitored_groups:
+                cleaned = str(raw_item or "").strip()
+                if not cleaned:
+                    continue
+                target_id = cleaned
+                if not _is_numeric_id(cleaned):
+                    mapped = username_to_id.get(cleaned.lstrip("@").lower())
+                    if mapped:
+                        target_id = mapped
+                        resolved_usernames = True
+                        old_meta = self.config.telegram.monitored_group_meta.pop(cleaned, None)
+                        if isinstance(old_meta, dict) and target_id not in self.config.telegram.monitored_group_meta:
+                            self.config.telegram.monitored_group_meta[target_id] = old_meta
+                if target_id not in updated_groups:
+                    updated_groups.append(target_id)
+            if resolved_usernames:
+                self.config.telegram.monitored_groups = updated_groups
+                changed = True
+
+        # 刷新监控群最新群名与用户名，确保改名后管理后台与各模块立即同步
+        for raw_item in self.config.telegram.monitored_groups:
+            chat_id = str(raw_item or "").strip()
+            latest = dialog_meta.get(chat_id)
+            if not latest:
+                continue
+            current = self.config.telegram.monitored_group_meta.get(chat_id)
+            if current != latest:
+                self.config.telegram.monitored_group_meta[chat_id] = dict(latest)
+                changed = True
+
+        if changed:
+            self.config.save(self.config_path)
+            logger.info("Monitored groups metadata reconciled and saved")
+        if trigger_backfill and migrated_any and self.telegram.connected and self.service_state == "running":
+            await self.chat_history_backfill.start()
+        return changed
+
+    def _has_any_configured_chats(self) -> bool:
+        return bool(
+            self.config.telegram.monitored_groups
+            or self.config.group_moderation.allowed_groups
+            or self.config.send_red_packet.strict_min_packet_group_ids
+            or self.config.magnet_import.watch_chats
+            or self.config.magnet_import.channel_chat
+            or self.config.magnet_import.channel_export_chat
+            or self.config.rex_widget_sync.channel_chat
+            or any(str(task.target or "").strip() for task in self.config.checkin.tasks)
+        )
+
+    def _is_chat_referenced(self, chat_id: str) -> bool:
+        cleaned = str(chat_id or "").strip()
+        if not cleaned:
+            return False
+        if cleaned in {str(item).strip() for item in self.config.telegram.monitored_groups}:
+            return True
+        if cleaned in {str(item).strip() for item in self.config.group_moderation.allowed_groups}:
+            return True
+        if cleaned in {str(item).strip() for item in self.config.send_red_packet.strict_min_packet_group_ids}:
+            return True
+        if cleaned in {str(item).strip() for item in self.config.magnet_import.watch_chats}:
+            return True
+        if str(self.config.magnet_import.channel_chat or "").strip() == cleaned:
+            return True
+        if str(self.config.magnet_import.channel_export_chat or "").strip() == cleaned:
+            return True
+        if str(self.config.rex_widget_sync.channel_chat or "").strip() == cleaned:
+            return True
+        if any(str(task.target or "").strip() == cleaned for task in self.config.checkin.tasks):
+            return True
+        return False
+
+    def _migrate_chat_id_in_config(
+        self,
+        old_chat_id: str,
+        new_chat_id: str,
+        *,
+        title: str = "",
+        username: str = "",
+        kind: str = "group",
+    ) -> bool:
+        changed = False
+        tg = self.config.telegram
+        new_monitored, replaced = _replace_chat_id_in_list(tg.monitored_groups, old_chat_id, new_chat_id)
+        if replaced:
+            tg.monitored_groups = new_monitored
+            changed = True
+
+        old_meta = tg.monitored_group_meta.pop(old_chat_id, None)
+        if old_meta is not None:
+            changed = True
+        if new_chat_id in tg.monitored_groups:
+            existing_new = tg.monitored_group_meta.get(new_chat_id)
+            base_meta = existing_new if isinstance(existing_new, dict) else (old_meta if isinstance(old_meta, dict) else {})
+            merged_meta = {
+                "title": str(title or base_meta.get("title") or new_chat_id).strip(),
+                "username": str(username or base_meta.get("username") or "").strip(),
+                "kind": str(kind or base_meta.get("kind") or "group").strip(),
+            }
+            if tg.monitored_group_meta.get(new_chat_id) != merged_meta:
+                tg.monitored_group_meta[new_chat_id] = merged_meta
+                changed = True
+
+        new_allowed, mod_replaced = _replace_chat_id_in_list(
+            self.config.group_moderation.allowed_groups, old_chat_id, new_chat_id
+        )
+        if mod_replaced:
+            self.config.group_moderation.allowed_groups = new_allowed
+            changed = True
+
+        new_strict, rp_replaced = _replace_chat_id_in_list(
+            self.config.send_red_packet.strict_min_packet_group_ids, old_chat_id, new_chat_id
+        )
+        if rp_replaced:
+            self.config.send_red_packet.strict_min_packet_group_ids = new_strict
+            changed = True
+
+        new_watch, watch_replaced = _replace_chat_id_in_list(
+            self.config.magnet_import.watch_chats, old_chat_id, new_chat_id
+        )
+        if watch_replaced:
+            self.config.magnet_import.watch_chats = new_watch
+            changed = True
+        if str(self.config.magnet_import.channel_chat or "").strip() == old_chat_id:
+            self.config.magnet_import.channel_chat = new_chat_id
+            changed = True
+        if str(self.config.magnet_import.channel_export_chat or "").strip() == old_chat_id:
+            self.config.magnet_import.channel_export_chat = new_chat_id
+            changed = True
+        if str(self.config.rex_widget_sync.channel_chat or "").strip() == old_chat_id:
+            self.config.rex_widget_sync.channel_chat = new_chat_id
+            changed = True
+        for task in self.config.checkin.tasks:
+            if str(task.target or "").strip() == old_chat_id:
+                task.target = new_chat_id
+                if title:
+                    task.target_title = title
+                changed = True
+        return changed
 
     async def _on_telegram_message(self, event: Any) -> None:
         self.metrics.messages_seen += 1
@@ -529,6 +767,7 @@ class TelegramBotApplication:
             self.config.telegram.enabled = True
         self.config.save(self.config_path)
         if self.service_state == "running":
+            await self.reconcile_monitored_groups(trigger_backfill=False)
             await self.chat_history_backfill.start()
             await self.modules.start_enabled()
 
@@ -613,7 +852,15 @@ class TelegramBotApplication:
     def list_groups(self) -> list[dict[str, Any]]:
         if not self.loop:
             raise RuntimeError("Application loop is not ready")
-        future = asyncio.run_coroutine_threadsafe(self.telegram.list_groups(), self.loop)
+
+        async def _load_and_reconcile() -> list[dict[str, Any]]:
+            if hasattr(self.telegram, "list_groups_with_reconcile_info"):
+                groups, reconcile = await self.telegram.list_groups_with_reconcile_info()
+                await self._apply_reconcile_info(reconcile, trigger_backfill=False)
+                return groups
+            return await self.telegram.list_groups()
+
+        future = asyncio.run_coroutine_threadsafe(_load_and_reconcile(), self.loop)
         return future.result(timeout=30)
 
     def list_targets(self) -> list[dict[str, Any]]:
@@ -975,9 +1222,10 @@ class TelegramBotApplication:
         return module.query_channel_history(page=page, page_size=page_size, status=status, query=query)
 
     def update_settings(self, values: dict[str, Any]) -> dict[str, Any]:
-        def _apply() -> tuple[bool, bool]:
+        def _apply() -> tuple[bool, bool, bool]:
             tg_cfg = self.config.telegram
             proxy_cfg = self.config.proxy
+            prev_monitored = list(tg_cfg.monitored_groups)
             prev_tg_conn = (
                 tg_cfg.enabled,
                 tg_cfg.api_id,
@@ -1112,13 +1360,20 @@ class TelegramBotApplication:
             )
             reconnect_requested = bool(values.get("reconnect_telegram", True))
             needs_reconnect = reconnect_requested and (next_tg_conn != prev_tg_conn or next_tg_proxy != prev_tg_proxy)
-            return needs_reconnect, bool(self.loop and self.loop.is_running() and self.service_state == "running")
+            added_monitored = any(item not in prev_monitored for item in tg_cfg.monitored_groups)
+            return (
+                needs_reconnect,
+                bool(self.loop and self.loop.is_running() and self.service_state == "running"),
+                added_monitored,
+            )
 
-        needs_reconnect, can_reconnect = self._call_on_loop(_apply)
+        needs_reconnect, can_reconnect, added_monitored = self._call_on_loop(_apply)
         reconnected = False
         if needs_reconnect and can_reconnect:
             self.telegram_reconnect()
             reconnected = True
+        elif added_monitored and can_reconnect and self.telegram.connected and self.loop is not None:
+            asyncio.run_coroutine_threadsafe(self.chat_history_backfill.start(), self.loop)
         return {
             "reconnected": reconnected,
             "telegram": self.telegram.status(),
@@ -1467,6 +1722,28 @@ class TelegramBotApplication:
                 loop.add_signal_handler(sig, lambda: asyncio.create_task(self.shutdown()))
             except NotImplementedError:
                 pass
+
+
+def _is_numeric_id(value: str) -> bool:
+    cleaned = str(value or "").strip()
+    return bool(cleaned) and (cleaned.isdigit() or (cleaned.startswith("-") and cleaned[1:].isdigit()))
+
+
+def _replace_chat_id_in_list(items: list[str], old_chat_id: str, new_chat_id: str) -> tuple[list[str], bool]:
+    updated: list[str] = []
+    replaced = False
+    for raw in items:
+        cleaned = str(raw or "").strip()
+        if not cleaned:
+            continue
+        if cleaned == old_chat_id:
+            replaced = True
+            target = new_chat_id
+        else:
+            target = cleaned
+        if target not in updated:
+            updated.append(target)
+    return updated, replaced
 
 
 def _log_task_error(module_id: str, future: Any, notifications: NotificationCenter | None = None) -> None:
