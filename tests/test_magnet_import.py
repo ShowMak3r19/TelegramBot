@@ -851,3 +851,82 @@ def test_import_history_backfills_legacy_processed_state(tmp_path: Path) -> None
         "manual_old.csv",
         "x1080x_old.csv",
     ]
+
+
+def test_import_csv_sync_uses_query_params_and_routes_update_existing_to_import_jobs(tmp_path: Path, monkeypatch) -> None:
+    import httpx
+    from telegram_bot.shared.magnetboard_api import CSV_COLUMNS, clear_magnetboard_caches, import_csv_sync
+
+    clear_magnetboard_caches()
+    requests_log: list[tuple[str, str, dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        requests_log.append((request.method, request.url.path, params))
+        if request.url.path == "/api/auth/login":
+            return httpx.Response(200, json={"success": True})
+        if request.url.path == "/api/data/import":
+            return httpx.Response(
+                200,
+                json={"success": True, "data": {"imported_records": 2, "skipped_records": 1, "error_records": 0}},
+            )
+        if request.url.path == "/api/data/import-jobs":
+            return httpx.Response(200, json={"id": "job-42", "status": "processing", "stats": {}})
+        if request.url.path == "/api/data/import-jobs/job-42":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "job-42",
+                    "status": "completed",
+                    "stats": {"imported_records": 1, "updated_records": 2, "skipped_records": 0, "error_records": 0},
+                },
+            )
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    real_client = httpx.Client
+
+    def fake_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", fake_client)
+    csv_path = tmp_path / "sample.csv"
+    csv_path.write_text(",".join(CSV_COLUMNS) + "\n", encoding="utf-8")
+
+    # 1. update_existing=False 走 /api/data/import 且通过 URL Query 传参
+    res_add = import_csv_sync(
+        "http://127.0.0.1:8022",
+        "admin",
+        "pw",
+        csv_path,
+        "sample.csv",
+        update_existing=False,
+        skip_duplicates=True,
+    )
+    assert res_add["data"]["imported_records"] == 2
+    import_calls = [item for item in requests_log if item[1] == "/api/data/import"]
+    assert len(import_calls) == 1
+    assert import_calls[0][2] == {"update_existing": "false", "skip_duplicates": "true"}
+
+    # 2. update_existing=True 必须改走 /api/data/import-jobs，避免 momo v2.0.0 按假 id 覆盖串库
+    requests_log.clear()
+    res_upd = import_csv_sync(
+        "http://127.0.0.1:8022",
+        "admin",
+        "pw",
+        csv_path,
+        "sample.csv",
+        update_existing=True,
+        skip_duplicates=True,
+    )
+    assert res_upd == {
+        "success": True,
+        "data": {"imported_records": 1, "updated_records": 2, "skipped_records": 0, "error_records": 0},
+    }
+    assert all(path != "/api/data/import" for _, path, _ in requests_log)
+    job_create = [params for _, path, params in requests_log if path == "/api/data/import-jobs"]
+    assert len(job_create) == 1
+    assert job_create[0]["update_existing"] == "true"
+    assert job_create[0]["auto_push"] == "false"
+    assert any(path == "/api/data/import-jobs/job-42" for _, path, _ in requests_log)
+    clear_magnetboard_caches()

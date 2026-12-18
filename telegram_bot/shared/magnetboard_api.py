@@ -205,23 +205,40 @@ def import_csv_sync(
     skip_duplicates: bool = True,
     timeout: float = 1800.0,
 ) -> dict[str, Any]:
-    """同步登录并上传 CSV，返回导入接口的 JSON。请在 asyncio.to_thread 中调用。"""
+    """同步登录并上传 CSV，返回导入接口的 JSON。请在 asyncio.to_thread 中调用。
+
+    momo v2.0.0（Go）在 /api/data/import?update_existing=true 时会按数字主键 id 执行
+    ON CONFLICT(id) DO UPDATE；群聊/频道 CSV 往往携带行号、消息号或他人库 ID，
+    因此 update_existing=True 时统一走服务端按 url/import_identity 合并的 /api/data/import-jobs。
+    """
+    if update_existing:
+        return import_resource_csv_sync(
+            base_url,
+            username,
+            password,
+            file_path,
+            file_name,
+            update_existing=True,
+            timeout=timeout,
+        )
+
     import httpx  # openai SDK 的依赖，运行环境已安装
 
     base = ensure_http_url(base_url).rstrip("/")
     # 上传/导入耗时随文件大小增长，读超时放宽到 timeout；连接超时保持较短
     client_timeout = httpx.Timeout(timeout, connect=15.0)
+    params = {
+        "update_existing": "false",
+        "skip_duplicates": "true" if skip_duplicates else "false",
+    }
     with httpx.Client(timeout=client_timeout, follow_redirects=False) as client:
         headers, from_cache = _login_cached(client, base, username, password)
         with Path(file_path).open("rb") as fh:
             response = client.post(
                 f"{base}/api/data/import",
+                params=params,
                 headers=headers,
                 files={"file": (file_name, fh, "text/csv")},
-                data={
-                    "update_existing": "true" if update_existing else "false",
-                    "skip_duplicates": "true" if skip_duplicates else "false",
-                },
             )
         if response.status_code == 401 and from_cache:
             _invalidate_cached_auth(base, username, password)
@@ -231,12 +248,9 @@ def import_csv_sync(
             with Path(file_path).open("rb") as fh:
                 response = client.post(
                     f"{base}/api/data/import",
+                    params=params,
                     headers=headers,
                     files={"file": (file_name, fh, "text/csv")},
-                    data={
-                        "update_existing": "true" if update_existing else "false",
-                        "skip_duplicates": "true" if skip_duplicates else "false",
-                    },
                 )
         payload = _json_or_empty(response)
         if response.status_code >= 400 or payload.get("success") is False:
@@ -560,6 +574,14 @@ def _json_or_empty(response: Any) -> dict[str, Any]:
 def _error_text(payload: dict[str, Any], response: Any) -> str:
     for key in ("detail", "message", "error"):
         value = payload.get(key)
+        if isinstance(value, dict):
+            nested = next((str(value.get(k) or "").strip() for k in ("message", "detail", "error", "reason") if value.get(k)), "")
+            code = str(value.get("code") or "").strip()
+            if nested and code and code not in nested:
+                return f"{nested}（{code}）"
+            if nested or code:
+                return nested or code
+            return json.dumps(value, ensure_ascii=False)[:200]
         if value:
             return str(value)
     return str(getattr(response, "text", "") or "")[:200] or "未知错误"
@@ -1090,7 +1112,8 @@ def auto_push_subscribed_actors_sync(
                 }
                 continue
 
-            if push_resp.status_code >= 400 or push_payload.get("success") is False:
+            push_status = str(push_payload.get("status") or "").strip().lower()
+            if push_resp.status_code >= 400 or push_payload.get("success") is False or push_status == "failed":
                 err_msg = _error_text(push_payload, push_resp)
                 results[msg_id] = {
                     "status": "failed",
@@ -1100,8 +1123,46 @@ def auto_push_subscribed_actors_sync(
                 }
                 continue
 
+            if push_payload.get("needs_path_selection") or push_status == "needs_path_selection":
+                detail_msg = str(push_payload.get("message") or "").strip()
+                reason = f"推送 CD2 需选择目录（{detail_msg[:100]}）" if detail_msg else "推送 CD2 需选择保存目录（未命中 momo 路径规则）"
+                results[msg_id] = {
+                    "status": "failed",
+                    "actor_names": actor_names,
+                    "magnet_id": magnet_id,
+                    "reason": reason,
+                }
+                continue
+
+            if push_payload.get("uncertain") or push_status == "uncertain":
+                detail_msg = str(push_payload.get("message") or "").strip()
+                reason = f"推送 CD2 结果未确认：{detail_msg[:100]}" if detail_msg else "推送 CD2 结果未确认，请人工核对"
+                results[msg_id] = {
+                    "status": "failed",
+                    "actor_names": actor_names,
+                    "magnet_id": magnet_id,
+                    "reason": reason,
+                }
+                continue
+
+            if push_payload.get("skipped") or push_status == "skipped":
+                detail_msg = str(push_payload.get("message") or push_payload.get("reason") or "").strip()
+                results[msg_id] = {
+                    "status": "skipped",
+                    "actor_names": actor_names,
+                    "magnet_id": magnet_id,
+                    "reason": detail_msg[:140] if detail_msg else "momo 已跳过推送 CD2",
+                }
+                continue
+
             push_data = push_payload.get("data") if isinstance(push_payload.get("data"), dict) else {}
-            save_path = str(push_data.get("save_path") or push_payload.get("save_path") or "").strip()
+            save_path = str(
+                push_data.get("save_path")
+                or push_data.get("target_path")
+                or push_payload.get("save_path")
+                or push_payload.get("target_path")
+                or ""
+            ).strip()
 
             # 推送成功后同步调用 mark-pushed 写入 momo 订阅已推送历史
             movie_id = str(movie.get("id") or "").strip()

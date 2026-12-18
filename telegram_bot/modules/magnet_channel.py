@@ -776,6 +776,13 @@ def _batch_import_outcome(data: dict[str, Any], kept_count: int, label: str) -> 
     return "imported", summary
 
 
+def _parse_csv_bool(value: Any) -> bool:
+    """兼容 Python（True/False）与 momo v2.0.0 PostgreSQL COPY（t/f）导出的布尔值。"""
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in {"true", "t", "1", "yes"}
+
+
 def _row_history_entry(
     row: dict[str, Any],
     *,
@@ -790,7 +797,7 @@ def _row_history_entry(
         "code": str(row.get("code") or "").strip(),
         "title": str(row.get("title") or "").strip()[:200],
         "size": str(row.get("size") or "").strip(),
-        "is_uncensored": str(row.get("is_uncensored") or "").lower() == "true",
+        "is_uncensored": _parse_csv_bool(row.get("is_uncensored")),
         "status": status,
         "mode": mode,
         "url": str(row.get("url") or "").strip(),
@@ -830,7 +837,7 @@ def extract_channel_history_from_csv(
             "code": str(row.get("code") or "").strip(),
             "title": str(row.get("title") or "").strip()[:200],
             "size": str(row.get("size") or "").strip(),
-            "is_uncensored": str(row.get("is_uncensored") or "").lower() == "true",
+            "is_uncensored": _parse_csv_bool(row.get("is_uncensored")),
             "status": "imported",
             "mode": "backfill",
             "url": url,

@@ -1298,3 +1298,160 @@ def test_auto_push_subscribed_actors_sync_protocol_and_filters(monkeypatch) -> N
     assert res[5]["status"] == "not_matched"
     assert res[6]["status"] == "skipped" and "RD" in res[6]["reason"]
     assert res[7]["status"] == "skipped" and "VR" in res[7]["reason"]
+
+
+def test_extract_channel_history_parses_postgres_copy_boolean_flags() -> None:
+    from telegram_bot.modules.magnet_channel import extract_channel_history_from_csv
+
+    out = io.StringIO()
+    writer = csv.DictWriter(out, fieldnames=CSV_COLUMNS)
+    writer.writeheader()
+    cases = [
+        (1, "t", True),
+        (2, "f", False),
+        (3, "T", True),
+        (4, "1", True),
+        (5, "True", True),
+        (6, "False", False),
+        (7, "", False),
+    ]
+    for mid, flag, _ in cases:
+        writer.writerow(
+            {
+                "id": str(1000 + mid),
+                "source_site": "sample",
+                "url": f"https://t.me/example_channel/{mid}",
+                "code": f"CODE-{mid}",
+                "title": f"片名 {mid}",
+                "size": "4.00 GB",
+                "is_uncensored": flag,
+                "created_at": "2026-12-18 09:00:00",
+            }
+        )
+
+    items = extract_channel_history_from_csv(out.getvalue(), "sample", "https://t.me/example_channel")
+    by_id = {item["message_id"]: item["is_uncensored"] for item in items}
+    assert by_id == {mid: expected for mid, _, expected in cases}
+
+
+def test_auto_push_handles_momo_v2_path_selection_uncertain_skipped_and_dict_detail(monkeypatch) -> None:
+    import httpx
+    from telegram_bot.shared.magnetboard_api import auto_push_subscribed_actors_sync
+
+    marked_requests: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        params = dict(request.url.params)
+        if path == "/api/auth/login":
+            return httpx.Response(200, json={"success": True})
+        if path == "/api/javdb/subscriptions":
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "page": 1,
+                    "total_pages": 1,
+                    "subscriptions": [{"id": 10, "actor_id": "A1", "actor_name": "测试女优", "enabled": True, "auto_push": True}],
+                },
+            )
+        if path == "/api/javdb/subscription-config":
+            return httpx.Response(200, json={"success": True, "config": {}})
+        if path == "/api/javdb/search/movies":
+            kw = params.get("keyword", "").upper()
+            return httpx.Response(200, json={"success": True, "data": {"movies": [{"id": f"id-{kw}", "number": kw}]}})
+        if path.startswith("/api/javdb/movies/"):
+            mid = path.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {
+                        "movie": {
+                            "id": mid,
+                            "title": mid,
+                            "actors": [{"id": "A1", "name": "测试女优"}],
+                            "tags": [],
+                            "in_emby": False,
+                            "emby_badges": [],
+                        }
+                    },
+                },
+            )
+        if path == "/api/magnets":
+            q = params.get("q", "").upper()
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "data": {
+                        "data": [
+                            {
+                                "id": 500,
+                                "code": q,
+                                "source_site": "sample",
+                                "url": f"https://t.me/example/{q}",
+                                "magnets": [f"ed2k://|file|{q}.mp4|1000|AAAA|/"],
+                                "is_downloaded": False,
+                                "in_emby": False,
+                                "emby_badges": [],
+                            }
+                        ]
+                    },
+                },
+            )
+        if path == "/api/downloader/push-magnet-to-clouddrive":
+            body = json.loads(request.content.decode("utf-8"))
+            title = body.get("title", "")
+            if "CASE-409" in title:
+                return httpx.Response(
+                    409,
+                    json={"detail": {"code": "PUSH_PATH_REQUIRED", "message": "未命中推送路径规则"}},
+                )
+            if "CASE-SEL" in title:
+                return httpx.Response(
+                    200,
+                    json={"success": True, "status": "needs_path_selection", "needs_path_selection": True, "message": "请先选择目录"},
+                )
+            if "CASE-UNC" in title:
+                return httpx.Response(
+                    200,
+                    json={"success": True, "uncertain": True, "message": "下载器回报超时"},
+                )
+            if "CASE-SKP" in title:
+                return httpx.Response(
+                    200,
+                    json={"success": True, "skipped": True, "status": "skipped", "message": "已在下载队列"},
+                )
+            raise AssertionError(f"Unexpected title: {title}")
+        if path == "/api/javdb/subscriptions/mark-pushed":
+            marked_requests.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"success": True})
+        raise AssertionError(f"Unexpected request: {request.method} {request.url}")
+
+    real_client = httpx.Client
+
+    def fake_client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", fake_client)
+    rows = [
+        {"id": 1, "code": "CASE-409", "title": "CASE-409", "url": "https://t.me/example/CASE-409", "magnets": ["ed2k://|file|CASE-409.mp4|1000|AAAA|/"]},
+        {"id": 2, "code": "CASE-SEL", "title": "CASE-SEL", "url": "https://t.me/example/CASE-SEL", "magnets": ["ed2k://|file|CASE-SEL.mp4|1000|AAAA|/"]},
+        {"id": 3, "code": "CASE-UNC", "title": "CASE-UNC", "url": "https://t.me/example/CASE-UNC", "magnets": ["ed2k://|file|CASE-UNC.mp4|1000|AAAA|/"]},
+        {"id": 4, "code": "CASE-SKP", "title": "CASE-SKP", "url": "https://t.me/example/CASE-SKP", "magnets": ["ed2k://|file|CASE-SKP.mp4|1000|AAAA|/"]},
+    ]
+    res = auto_push_subscribed_actors_sync(
+        "http://127.0.0.1:8022",
+        "admin",
+        "secret",
+        rows,
+        source_site="sample",
+        request_delay=0.0,
+    )
+    assert marked_requests == []
+    assert res[1]["status"] == "failed" and "未命中推送路径规则（PUSH_PATH_REQUIRED）" in res[1]["reason"]
+    assert res[2]["status"] == "failed" and "需选择目录" in res[2]["reason"]
+    assert res[3]["status"] == "failed" and "未确认" in res[3]["reason"]
+    assert res[4]["status"] == "skipped" and "已在下载队列" in res[4]["reason"]
